@@ -373,8 +373,7 @@ async fn a_leftover_live_file_is_deleted_at_the_next_prompt() {
             content: content.clone(),
         })
         .collect();
-    let committed =
-        history::turn_from_live_file(payload, &fixture.live_path(), Utc::now()).unwrap();
+    let committed = history::turn_from_live_file(payload, &fixture.live_path()).unwrap();
     std::fs::remove_file(fixture.live_path()).unwrap();
     fixture
         .server

@@ -1357,9 +1357,7 @@ impl PersistStore {
                         .await
                     {
                         live_turn::LiveFinish::Renamed => true,
-                        live_turn::LiveFinish::NotLive | live_turn::LiveFinish::KeepDurable => {
-                            false
-                        }
+                        live_turn::LiveFinish::NotLive => false,
                         live_turn::LiveFinish::Blocked(error) => return Err(error),
                     },
                 };
