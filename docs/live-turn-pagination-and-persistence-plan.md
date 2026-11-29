@@ -383,7 +383,9 @@ server would be wrong about every in-flight turn.
   next send. An already-running external turn blocks the thread through the existing persistence
   failure path. Continuing would need a second live file at the same path.
 - **Odd files.** A live file whose turn the index already names is a leftover and is deleted. One whose
-  prologue is incomplete, a birth that never finished, is deleted. One that declares a newer format is left
+  prologue is incomplete, a birth that never finished, is deleted. One past its prologue that lost its
+  prompt is shown and committed under a placeholder prompt; one that lost its header cannot name its
+  turn and is set aside as `live.jsonl.corrupt-<ts>`. One that declares a newer format is left
   alone, so recovery fails and the thread's turns are refused until a build that reads it runs.
 - **Operator surface.** `giskard-admin validate` lists an unrecovered live file as information
   without failing. P1 adds no admin recovery command.

@@ -266,6 +266,23 @@ pub struct TurnPayload {
     /// The file's last readable `usage` record, if any. Only a live turn file has one. A recovery
     /// input: see [`PayloadUsage`].
     pub usage: Option<PayloadUsage>,
+    /// Whether [`UNREADABLE_PROMPT`] stands in for a prompt the file does not readably hold. Only
+    /// [`parse_live_turn_payload`] can set it: [`parse_turn_payload`] fails such a file.
+    pub prompt_missing: bool,
+}
+
+/// What a crashed live turn shows as its prompt when its file has no readable `user_input`
+/// record. Text no user would be taken to have typed, so the turn cannot read as one submitted
+/// blank; recovery writes it into the file, so the committed payload reads the same way.
+pub const UNREADABLE_PROMPT: &str = "[This turn's prompt could not be read]";
+
+/// What a payload file without a readable `user_input` record parses to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingPrompt {
+    /// A committed payload: the turn fails, `Corrupt`.
+    Fail,
+    /// A live turn file: [`UNREADABLE_PROMPT`] stands in, so the items still show.
+    Substitute,
 }
 
 impl HistoryHeader {
@@ -392,7 +409,7 @@ pub fn payload_file_bytes_with_diffs(
     let projected = turn_with_inline_diffs(turn, captured)?;
     let turn = &projected;
     let mut out = header_line(turn.id, None)?;
-    out.push_str(&user_input_line(&turn.user_input)?);
+    out.push_str(&payload_user_input_line(&turn.user_input)?);
     out.push_str(&payload_status_line(&turn.status)?);
     for (index, item) in turn.items.iter().enumerate() {
         out.push_str(&payload_item_line_indexed(index, item)?);
@@ -418,7 +435,7 @@ pub fn live_turn_prologue(
     started_at: DateTime<Utc>,
 ) -> Result<Vec<u8>, PersistError> {
     let mut out = header_line(turn_id, Some((model, mode, started_at)))?;
-    out.push_str(&user_input_line(user_input)?);
+    out.push_str(&payload_user_input_line(user_input)?);
     Ok(out.into_bytes())
 }
 
@@ -435,7 +452,9 @@ fn header_line(
     })
 }
 
-fn user_input_line(user_input: &UserInput) -> Result<String, PersistError> {
+/// One `user_input` record: the prompt. Second in every payload file, and appended by live turn
+/// recovery when it has to put [`UNREADABLE_PROMPT`] where the prompt cannot be read.
+pub fn payload_user_input_line(user_input: &UserInput) -> Result<String, PersistError> {
     line_of(&PayloadLine::UserInput { user_input })
 }
 
@@ -748,6 +767,24 @@ pub fn parse_history_index(path: &Path, data: &str) -> Result<Vec<TurnRecord>, P
 /// commit writes the header and the prompt atomically, before any amendment line can exist — so
 /// reaching them means the file lost its prologue.
 pub fn parse_turn_payload(path: &Path, data: &str) -> Result<TurnPayload, PersistError> {
+    parse_payload(path, data, MissingPrompt::Fail)
+}
+
+/// [`parse_turn_payload`] for a live turn file, which is read to show whatever a crash left.
+///
+/// The one difference: a file with no readable `user_input` record still parses, with
+/// [`UNREADABLE_PROMPT`] as its prompt and [`TurnPayload::prompt_missing`] set. A committed
+/// payload fails there because its turn has an index record to say so against; a crashed turn
+/// has nothing else, and its items are worth more than the rule. A newer format still fails.
+pub fn parse_live_turn_payload(path: &Path, data: &str) -> Result<TurnPayload, PersistError> {
+    parse_payload(path, data, MissingPrompt::Substitute)
+}
+
+fn parse_payload(
+    path: &Path,
+    data: &str,
+    missing_prompt: MissingPrompt,
+) -> Result<TurnPayload, PersistError> {
     let mut skipped_records: u32 = 0;
     let mut user_input = None;
     let mut status = None;
@@ -955,11 +992,25 @@ pub fn parse_turn_payload(path: &Path, data: &str) -> Result<TurnPayload, Persis
     // that reads as one the user submitted blank. `Corrupt`, so the caller quarantines it: a
     // commit writes the prompt before anything can be appended, so a file that reaches here has
     // lost records it was written with, and the bytes are worth keeping aside for inspection.
-    let Some(user_input) = user_input else {
-        return Err(PersistError::Corrupt(format!(
-            "{}: turn payload has no user_input record",
-            path.display()
-        )));
+    //
+    // A live turn file is the exception: it is read to show what a crash left, and nothing else
+    // on disk describes its turn, so a labelled stand-in keeps its items visible.
+    let prompt_missing = user_input.is_none();
+    let user_input = match (user_input, missing_prompt) {
+        (Some(user_input), _) => user_input,
+        (None, MissingPrompt::Substitute) => {
+            tracing::warn!(
+                path = %path.display(),
+                "live turn file has no readable user_input record; showing a placeholder prompt"
+            );
+            UserInput::text(UNREADABLE_PROMPT)
+        }
+        (None, MissingPrompt::Fail) => {
+            return Err(PersistError::Corrupt(format!(
+                "{}: turn payload has no user_input record",
+                path.display()
+            )));
+        }
     };
 
     for (_, item) in &mut items {
@@ -1041,6 +1092,7 @@ pub fn parse_turn_payload(path: &Path, data: &str) -> Result<TurnPayload, Persis
         skipped_records,
         header,
         usage,
+        prompt_missing,
     })
 }
 
@@ -1110,10 +1162,10 @@ pub fn effective_model(payload: &TurnPayload) -> TurnModel {
 ///   thread that died days ago look recent.
 ///
 /// Usage is the last `usage` record's, else zero; the model is [`effective_model`]. A file with no
-/// readable header cannot name its turn and is `Corrupt`, like one that lost its prompt. A header
-/// without a readable `started_at` is not one a live file is born with, so the file is `Invalid`
-/// and left alone, as a newer format is: nothing else on disk says when the turn started, and a
-/// stand-in would be invented.
+/// readable header cannot name its turn and is `Corrupt`: nothing can address a turn without an
+/// id, so this is the one damage that cannot be shown around. A header without a readable
+/// `started_at` is `Invalid`: nothing in the payload says when the turn started, and this function
+/// reads no file. The store fills such a header from the file's birth time before calling.
 pub fn turn_from_live_file(payload: TurnPayload, path: &Path) -> Result<Turn, PersistError> {
     let Some(header) = payload.header.clone() else {
         return Err(PersistError::Corrupt(format!(
@@ -2038,13 +2090,14 @@ mod live_turn_tests {
         assert_eq!(turn.completed_at, Some(started));
     }
 
-    /// A live file's header always carries `started_at`, and nothing else on disk says when the
-    /// turn started: a header without it is left alone as `Invalid`, never given an invented time.
-    /// A missing model or mode only reads as unknown. A file with no header cannot name its turn.
+    /// A live file's header always carries `started_at`, and nothing in the payload says when the
+    /// turn started: a header without it is `Invalid` here, and the store fills it from the file's
+    /// birth before it asks. A missing model or mode only reads as unknown. A file with no header
+    /// cannot name its turn.
     #[test]
     fn a_header_without_a_start_time_is_invalid_and_no_header_is_corrupt() {
         let turn_id = TurnId::new();
-        let prompt = user_input_line(&UserInput::text("go")).unwrap();
+        let prompt = payload_user_input_line(&UserInput::text("go")).unwrap();
         let started = at("2026-10-20T10:00:00Z");
 
         let timed = format!(
@@ -2075,6 +2128,49 @@ mod live_turn_tests {
         ));
     }
 
+    /// A live file with no readable prompt still parses, with a placeholder no user typed and the
+    /// fact recorded; a committed payload in the same state still fails as corrupt.
+    #[test]
+    #[traced_test]
+    fn a_live_file_without_a_prompt_parses_with_a_placeholder() {
+        let turn_id = TurnId::new();
+        let started = at("2026-10-20T10:00:00Z");
+        let prologue = String::from_utf8(
+            live_turn_prologue(
+                turn_id,
+                &UserInput::text("go"),
+                &TurnModel::Unknown,
+                TurnMode::Known(Mode::Build),
+                started,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let item = payload_item_line_indexed(0, &message(ItemId::new(), "a", started)).unwrap();
+        // The prompt record in a shape this build cannot read.
+        let damaged = format!(
+            "{}{}\n{item}",
+            prologue.lines().next().unwrap().to_owned() + "\n",
+            r#"{"kind":"user_input","user_input":{"a_later_shape":true}}"#
+        );
+        let path = Path::new("live.jsonl");
+
+        assert!(matches!(
+            parse_turn_payload(path, &damaged),
+            Err(PersistError::Corrupt(_))
+        ));
+        let payload = parse_live_turn_payload(path, &damaged).unwrap();
+        assert!(payload.prompt_missing);
+        assert_eq!(payload.user_input, UserInput::text(UNREADABLE_PROMPT));
+        assert_eq!(payload.items.len(), 1);
+        assert_eq!(payload.skipped_records, 1);
+        assert!(logs_contain("showing a placeholder prompt"));
+
+        let whole = parse_live_turn_payload(path, &format!("{prologue}{item}")).unwrap();
+        assert!(!whole.prompt_missing);
+        assert_eq!(whole.user_input, UserInput::text("go"));
+    }
+
     /// A live-only header field this build cannot read, such as a mode a later build added,
     /// costs that field and nothing else: the record still yields its turn id, nothing is counted
     /// as skipped, and the format check still applies.
@@ -2082,7 +2178,7 @@ mod live_turn_tests {
     #[traced_test]
     fn an_unreadable_header_field_costs_the_field_not_the_record() {
         let turn_id = TurnId::new();
-        let prompt = user_input_line(&UserInput::text("go")).unwrap();
+        let prompt = payload_user_input_line(&UserInput::text("go")).unwrap();
         let header = |format: u32| {
             format!(
                 r#"{{"kind":"turn_header","format":{format},"turn_id":"{turn_id}","model":{{"provider":7}},"mode":"review","started_at":"not a time"}}"#

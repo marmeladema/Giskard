@@ -383,13 +383,20 @@
   died inside. Every history read shows it after the indexed turns as an `Interrupted` turn,
   reassembled from the file without reading the clock (its completion time is its latest item's),
   and writes nothing. Aggregate repair and the orphan sweep read the index alone. A late
-  completion for that turn amends the live file. A file whose prologue never completed is not a
-  turn and is not shown.
+  completion for that turn amends the live file. The file is read best effort, like any payload:
+  a record that cannot be read costs that record. A prompt that cannot be read shows as a
+  placeholder prompt, and a header that lost its start time takes the file's birth time, never
+  later than its earliest item. A file whose prologue never completed (fewer than its two
+  complete lines) is not a turn and is not shown; neither is one with no readable header, which
+  cannot name its turn.
 - **LF6:** The thread's next turn start commits a crashed live file before anything else, with the
   repair recency rule, so an old thread does not jump to the top of the list, and credits its last
-  recorded usage to the thread, project and global ledgers. A file whose prologue never completed,
-  or a leftover whose turn the index already names, is deleted. If the file cannot be read (a newer
-  format included) or moved into `turns/`, it stays in place and the commit fails: a turn Giskard
+  recorded usage to the thread, project and global ledgers. A placeholder prompt is written into
+  the file first, so the committed payload reads as the turn was shown. A file whose prologue never
+  completed, or a leftover whose turn the index already names, is deleted. A file past its prologue
+  with no readable header is set aside as `live.jsonl.corrupt-<timestamp>`, its bytes kept, and the
+  new turn proceeds. If the file cannot be read (a newer format included) or moved into `turns/`, it
+  stays in place and the commit fails: a turn Giskard
   starts is then refused before it reaches the harness, with `turn_persistence_blocked`, and an
   external turn that is already running blocks the thread.
 - **LF7:** The `turn_header` gains optional `model`, `mode` and `started_at`, and the payload
@@ -3020,7 +3027,9 @@ there is one source of truth to correct if needed.
   disables it for the turn and the commit writes the payload whole. A live file with no registered
   writer and a complete prologue is a turn the process died inside: reads show it as `Interrupted`
   without writing anything, and the thread's next turn start commits it with the repair recency
-  rule and credits its last usage to the ledgers. A failed recovery refuses the new turn, since a
+  rule and credits its last usage to the ledgers. The file is read best effort, an unreadable
+  prompt showing as a placeholder (LF5); one with no readable header cannot name its turn and is
+  set aside as `live.jsonl.corrupt-<timestamp>`. A failed recovery refuses the new turn, since a
   new live file cannot be born over the old one.
 - **Format identification.** Three independent version numbers, each describing exactly what it
   governs: `thread.json` → `version` (the metadata record schema), the `history.jsonl` header →
