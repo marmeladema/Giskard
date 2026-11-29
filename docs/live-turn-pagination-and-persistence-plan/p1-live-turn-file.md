@@ -338,7 +338,14 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   that skips it; otherwise every normal commit would log a warning.
 
   A whole-file write remains the path for a turn with no usable live file: flat layout, failed
-  writer, or a turn whose forwarder never attached.
+  writer, a turn whose forwarder never attached, or a live file whose items are not exactly the
+  turn's. The entry records the item each display index was written with, and the commit compares
+  that with `turn.items` before finishing the file.
+
+  The rename never replaces what is already at `turns/<turn_id>.jsonl` (`renameat2` with
+  `NOREPLACE`). If that path holds this turn's readable payload, the durable payload is kept, as on
+  a retry, and the live file discarded. If it holds anything else, the live file stays, the entry
+  stays registered (failed, so readers still treat the file as owned), and the commit fails.
 
 - **D6. Failure while writing is contained to the live file.**
   - **Failed birth.** Leaves `{ failed: true, file: None }` registered and logs once at `warn` with
@@ -349,8 +356,11 @@ one property the milestone exists to deliver: finishing a turn is a rename.
     "append_live_item"` / `"append_live_usage"`). It then **deletes `live.jsonl`** (best effort,
     with a second `warn` if that fails) and closes the handle. A file missing items must not be
     finished into a payload, so the commit sees no usable live file and writes whole.
+  - **Lost handle.** An entry that is registered and not failed but has no handle lost it to a
+    cancelled append or commit. Its next append treats it as a failed append.
   - **Turn-id mismatch at commit.** A commit whose live entry names a different turn id discards the
-    file the same way and logs at `warn`.
+    file the same way and logs at `warn`. Birth releases any other turn's entry first (D7, step 1
+    covers the same case), so this only ever sees the forwarder's own file.
   - **Deletes need the handle.** The deletes apply only to an entry still holding its handle (D4),
     so nothing here can remove a file this process did not write.
 
@@ -387,7 +397,9 @@ one property the milestone exists to deliver: finishing a turn is a rename.
     becomes unowned while a forwarder runs (an abandoned writer, below) is not in that set, so
     recovery inserts the recovered id into the calling forwarder's `seen_turn_ids`.
   - One helper resolves a turn's payload path: `turns/<id>.jsonl` first, else `live.jsonl` when its
-    header names that turn. `assemble_turn_record`, `load_turn_items`, `load_captured_diff` and
+    header names that turn, including when the committed path is occupied by something
+    unreadable. A live payload's `status` record is ignored, so a process that died between the
+    commit's status write and its rename still reads as `Interrupted`. `assemble_turn_record`, `load_turn_items`, `load_captured_diff` and
     `amend_turn_item` use it, so the item, output, diff and live-page routes serve the crashed turn.
     A late completion amends the file in place.
 
@@ -403,9 +415,15 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   1. An entry for a turn other than `incoming` is dropped, and its file is treated as crashed. An
      entry for `incoming` itself, an external re-attach of the same turn, discards the file and
      returns: the new forwarder's `CurrentTurnItems` restarts at index 0, and continuing the file
-     would collide slots. A late append from the old forwarder hits D4's mismatch rule.
-  2. No file: done. If `turns/<turn_id>.jsonl` already exists, the file is a leftover: delete it,
-     log at `warn`, done.
+     would collide slots. A late append from the old forwarder hits D4's mismatch rule. If that
+     delete fails, the entry is put back and the recovery fails, so the retry discards the file
+     too instead of recovering it as a crashed turn of its own.
+  2. No file: done. If the index already names its turn and its committed payload is readable, the
+     file is a leftover: delete it, log at `warn`, done. If the payload is missing, the live file is
+     the only copy and is moved into its place. If it is unreadable, the live file stays and the
+     recovery fails. Only the index makes a turn committed: something at `turns/<turn_id>.jsonl` that
+     the index does not name makes the rename in step 4 fail, and the recovery with it, instead of
+     costing the crashed turn its only copy.
   3. A file whose prologue is incomplete is a birth that never finished (D2): delete it, log at
      `warn`, done. A file that declares a newer format is left alone and logged, as a newer
      committed payload is. Any other failure to read it does the same. Both are recovery failures,
@@ -605,7 +623,8 @@ one property the milestone exists to deliver: finishing a turn is a rename.
       usage in `thread.json` is credited to the effective model, or unattributed when none is named.
     - `completed_at` is the latest item `created_at`, and `updated_at` does not advance past it.
     - A torn tail costs one record and `skipped_records` is 1.
-    - A file whose turn is already in `turns/` is deleted.
+    - A file whose turn the index already names is deleted. One whose `turns/<turn_id>.jsonl`
+      path is occupied but not indexed fails the recovery and stays in place.
     - A file with an incomplete prologue is deleted, and the new turn proceeds. One with format 2 is
       left in place and the recovery fails.
     - An entry for another turn is recovered, and an entry for `incoming` is discarded.
