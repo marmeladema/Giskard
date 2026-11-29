@@ -1414,8 +1414,21 @@ mod tests {
         let fixture = Fixture::new().await;
         let (change, body) = file_change(at("2026-10-19T09:01:00Z"));
         let reply = message("done", at("2026-10-19T09:02:00Z"));
-        let turn = turn(vec![change.clone(), reply.clone()]);
-        let captured = vec![body.clone()];
+        // The turn's own diff, as Codex reports it: a descriptor in the turn, its body captured.
+        // It is never appended while the turn runs, so only the commit's tail can carry it.
+        let (turn_diff, turn_diff_body) =
+            giskard_core::capture_structured_diff(giskard_core::FileDiff {
+                path: PathBuf::new(),
+                change: FileChangeKind::Modified,
+                old_text: None,
+                new_text: Some("@@ -1 +1 @@\n-old\n+new\n".into()),
+                hunks: vec![],
+                binary: false,
+                captured: None,
+            });
+        let mut turn = turn(vec![change.clone(), reply.clone()]);
+        turn.diffs = vec![turn_diff];
+        let captured = vec![body.clone(), turn_diff_body];
         fixture.begin(&turn).await;
         fixture.append(turn.id, 0, &change, &[body]).await;
         fixture
@@ -1444,6 +1457,11 @@ mod tests {
         renamed.header = whole.header.clone();
         renamed.usage = None;
         assert_eq!(renamed, whole);
+        assert_eq!(
+            renamed.diffs.len(),
+            1,
+            "the commit appended the turn's diff"
+        );
 
         let all = fixture
             .store
@@ -1777,6 +1795,54 @@ mod tests {
         assert_eq!(birth.await, LiveTurnOutcome::Begun);
     }
 
+    /// The reader's half of the same rule: it opens the file while still holding the mutex its
+    /// lookup took. A named pipe at the live path makes the open block, so the reader is held
+    /// exactly between its lookup and the end of its open, and a birth must be waiting behind it.
+    /// A reader that released the mutex before opening would let the birth through.
+    #[tokio::test]
+    async fn a_reader_holds_the_registry_from_its_lookup_through_its_open() {
+        let fixture = Fixture::new().await;
+        let path = fixture.paths().await.live_turn();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+
+        let reader = fixture
+            .store
+            .crashed_live_turn(fixture.project, fixture.thread);
+        tokio::pin!(reader);
+        let reading = tokio::time::timeout(std::time::Duration::from_millis(50), &mut reader).await;
+        let next = turn(vec![]);
+        let birth = fixture.begin(&next);
+        tokio::pin!(birth);
+        let born = tokio::time::timeout(std::time::Duration::from_millis(100), &mut birth).await;
+
+        // Let the open finish before asserting anything: a blocked open cannot be cancelled, and
+        // would hold the test's runtime open. Opening the pipe's other end and closing it gives
+        // the reader an empty file.
+        let other_end = path.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new().write(true).open(other_end)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(reading.is_err(), "the reader is inside its open");
+        assert!(
+            born.is_err(),
+            "a birth cannot register while a reader is between its lookup and its open"
+        );
+        assert!(reader.await.is_none(), "an empty file is not a turn");
+        // Released, the birth runs, and refuses the path the pipe still occupies.
+        assert_eq!(birth.await, LiveTurnOutcome::Failed);
+    }
+
     #[tokio::test]
     async fn a_late_completion_amends_the_crashed_file() {
         let fixture = Fixture::new().await;
@@ -1929,6 +1995,20 @@ mod tests {
             TokenUsage::new(10, 1),
             "the torn record was the last usage"
         );
+
+        // The status record starts on a line of its own, so it is not lost to the torn one: the
+        // payload carries the recovered status itself, not only the index's capped copy.
+        let committed = fixture.paths().await.turn_payload(turn.id);
+        let payload = history::parse_turn_payload(
+            &committed,
+            &tokio::fs::read_to_string(&committed).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            payload.status.map(|status| status.kind),
+            Some(TurnStatusKind::Interrupted)
+        );
+        assert_eq!(payload.skipped_records, 1);
     }
 
     #[tokio::test]
@@ -2010,18 +2090,48 @@ mod tests {
     }
 
     /// If the index append fails after the rename, the file goes back to the live path so the
-    /// next attempt finds it.
+    /// next attempt finds it. The index is readable but cannot be appended to, so recovery gets
+    /// past its leftover check and the rename before it fails.
     #[tokio::test]
+    #[traced_test]
     async fn an_index_failure_puts_the_file_back() {
+        use std::os::unix::fs::PermissionsExt;
         let fixture = Fixture::new().await;
         let turn = crashed(&fixture).await;
         let paths = fixture.paths().await;
-        tokio::fs::remove_file(paths.history()).await.unwrap();
-        tokio::fs::create_dir(paths.history()).await.unwrap();
+        let index = paths.history();
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new()
+            .append(true)
+            .open(&index)
+            .is_ok()
+        {
+            // Running as root: permissions cannot make the append fail here.
+            std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
 
-        assert!(fixture.recover(None).await.is_err());
-        assert!(fixture.live_bytes().await.is_some());
+        let failed = fixture.recover(None).await;
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(failed.is_err());
+        assert!(
+            paths.turns_dir().exists(),
+            "the failure came after the rename, not before it"
+        );
         assert!(!paths.turn_payload(turn.id).exists());
+        assert!(!logs_contain("could not move the recovered payload back"));
+        let shown = fixture
+            .store
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(shown.len(), 1, "still read from the live file");
+        assert_eq!(shown[0].id, turn.id);
+
+        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        assert_eq!(recovered.turn_id, turn.id);
+        assert!(fixture.live_bytes().await.is_none());
+        assert!(paths.turn_payload(turn.id).exists());
     }
 
     /// An entry left by a writer that never committed: for another turn, its file is recovered;
@@ -2139,6 +2249,101 @@ mod tests {
         assert!(fixture.live_bytes().await.is_none());
     }
 
+    /// A live file left beside its committed turn is not a second turn: every read deduplicates
+    /// it against the index until the next recovery deletes it.
+    #[tokio::test]
+    async fn a_leftover_live_file_is_not_a_second_turn_in_any_read() {
+        let fixture = Fixture::new().await;
+        let (store, project, thread) = (&fixture.store, fixture.project, fixture.thread);
+        let turn = crashed(&fixture).await;
+        store.append_turn(project, thread, &turn).await.unwrap();
+        assert!(fixture.live_bytes().await.is_some());
+
+        let records = store.load_turn_records(project, thread).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].status.kind,
+            TurnStatusKind::Completed,
+            "the index record, not the live file's interrupted view"
+        );
+        let (page, _) = store.load_history(project, thread, None, 10).await.unwrap();
+        assert_eq!(page.len(), 1);
+        let all = store.load_all_turns(project, thread).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status.kind, TurnStatusKind::Completed);
+    }
+
+    /// An append that names another turn than the registered one is a caller bug: it is logged
+    /// and nothing is written, so the registered turn's file stays exactly its own.
+    #[tokio::test]
+    #[traced_test]
+    async fn an_append_for_another_turn_is_ignored() {
+        let fixture = Fixture::new().await;
+        let turn = turn(vec![]);
+        fixture.begin(&turn).await;
+        let before = fixture.live_bytes().await.unwrap();
+
+        let stray = message("stray", Utc::now());
+        fixture.append(TurnId::new(), 0, &stray, &[]).await;
+        fixture
+            .usage(TurnId::new(), TokenUsage::new(1, 1), None)
+            .await;
+        assert!(logs_contain(
+            "live turn append names another turn than the registered one"
+        ));
+        assert_eq!(fixture.live_bytes().await.as_deref(), Some(before.as_str()));
+        // The stray item was not recorded as written either: the commit still finishes the file.
+        fixture.commit(&turn, &[]).await;
+        assert!(fixture.live_bytes().await.is_none());
+        assert!(!logs_contain("are not the committing turn's"));
+    }
+
+    /// A readable payload of *another* turn at `turns/<turn_id>.jsonl` is not this turn's durable
+    /// copy: the commit fails and keeps the live file, as for anything else in the way.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_commit_onto_another_turns_payload_fails_and_keeps_the_live_file() {
+        let fixture = Fixture::new().await;
+        let reply = message("done", Utc::now());
+        let turn = turn(vec![reply.clone()]);
+        fixture.begin(&turn).await;
+        fixture.append(turn.id, 0, &reply, &[]).await;
+        let paths = fixture.paths().await;
+        let other = self::turn(vec![message("someone else's", Utc::now())]);
+        let foreign = history::payload_file_bytes(&other).unwrap();
+        tokio::fs::create_dir_all(paths.turns_dir()).await.unwrap();
+        tokio::fs::write(paths.turn_payload(turn.id), &foreign)
+            .await
+            .unwrap();
+
+        let result = fixture
+            .store
+            .append_turn_with_diffs_and_update_aggregates(
+                fixture.project,
+                fixture.thread,
+                &turn,
+                &[],
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(logs_contain("a payload of another turn"));
+        assert!(fixture.live_bytes().await.is_some());
+        assert!(fixture.registered().await);
+        assert_eq!(
+            tokio::fs::read(paths.turn_payload(turn.id)).await.unwrap(),
+            foreign,
+            "never replaced"
+        );
+        assert!(
+            fixture
+                .store
+                .load_index_records_unlocked(fixture.project, fixture.thread)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     // ---- Operator surface and deletion ----
 
     #[tokio::test]
@@ -2202,6 +2407,31 @@ mod tests {
         assert_eq!(recovery_inputs_disagree(&record, &unknown), None);
         let differs = payload_with(&TurnModel::Known(other_model()), None);
         assert!(recovery_inputs_disagree(&record, &differs).is_some());
+
+        // The header's mode is compared the same way: a different known mode is damage, an
+        // unknown one on either side is not.
+        let with_mode = |mode: TurnMode| {
+            let data = history::live_turn_prologue(
+                turn.id,
+                &turn.user_input,
+                &turn.model,
+                mode,
+                turn.started_at,
+            )
+            .unwrap();
+            history::parse_turn_payload(Path::new("x"), &String::from_utf8(data).unwrap()).unwrap()
+        };
+        assert_eq!(record.mode, TurnMode::Known(Mode::Build));
+        let planned = with_mode(TurnMode::Known(Mode::Plan));
+        let reported = recovery_inputs_disagree(&record, &planned).unwrap();
+        assert!(reported.contains("mode"), "{reported}");
+        assert_eq!(
+            recovery_inputs_disagree(&record, &with_mode(TurnMode::Unknown)),
+            None
+        );
+        let mut unknown_record = record.clone();
+        unknown_record.mode = TurnMode::Unknown;
+        assert_eq!(recovery_inputs_disagree(&unknown_record, &planned), None);
     }
 
     #[tokio::test]
@@ -2214,6 +2444,20 @@ mod tests {
             .await
             .unwrap();
         assert!(!fixture.registered().await);
+    }
+
+    /// Deleting the project drops the writers of all its threads with its directory, so a later
+    /// project or thread reusing an id does not inherit a claim on a live file.
+    #[tokio::test]
+    async fn deleting_the_project_drops_its_entries() {
+        let fixture = Fixture::new().await;
+        let turn = turn(vec![]);
+        fixture.begin(&turn).await;
+        assert!(fixture.registered().await);
+
+        fixture.store.delete_project(fixture.project).await.unwrap();
+        assert!(!fixture.registered().await);
+        assert!(fixture.live_bytes().await.is_none());
     }
 
     /// A delete that fails before the thread directory moves leaves the running turn's writer as
