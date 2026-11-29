@@ -96,7 +96,9 @@ By design (spec §5.4, H5), persisted state advances only on `TurnCompleted`. Th
 - every completed item, and the model, mode and start time the index record would need;
 - the live token usage (`live_usage`), so the ledger never sees what the turn consumed.
 
-After restart the thread looks as if the prompt was never sent.
+After restart the thread looks as if the prompt was never sent. P1 restores all three: the prompt and items from the live file,
+and the usage, credited to the turn's model in `thread.json` and the project and global ledgers,
+when the crashed turn is committed at the thread's next turn start.
 
 ## 4. Design principles carried over
 
@@ -283,6 +285,8 @@ persisted rendering matches.
 
 ### P1 — The live turn file (durable format change, own review)
 
+**Status: planned; revised at `db033c3` after a pre-implementation review.**
+
 Detailed plan: [`live-turn-pagination-and-persistence-plan/p1-live-turn-file.md`](live-turn-pagination-and-persistence-plan/p1-live-turn-file.md).
 Where it refines what follows, it wins.
 
@@ -295,84 +299,116 @@ threads/<thread_id>/
 └── turns/<turn_id>.jsonl          # committed payloads, exactly as today
 ```
 
-One file, not a directory: a thread has at most one live turn (the turn gate admits one owner), and
-every payload names its own turn in its first record (`{"kind":"turn_header", …, "turn_id":"…"}`),
-so recovery reads the id from the file and commit knows it from the forwarder. A fixed path keeps
-the recovery check to one `stat`, leaves `sweep-orphan-payloads` and validation untouched (both
-look at `turns/` and the index), and makes "`turns/` holds only committed payloads" visible on disk.
+**Why one file, not a directory.**
+- **One live turn per thread.** The turn gate admits one owner, and every payload names its own turn
+  in its first record (`{"kind":"turn_header", …, "turn_id":"…"}`).
+- **Cheap checks.** A fixed path keeps the check to one `stat`, and leaves `sweep-orphan-payloads`
+  and validation untouched.
+- **Visible invariant.** It makes "`turns/` holds only committed payloads" visible on disk.
+- **Recovery first.** A crashed file and a new turn's file cannot coexist, so the crashed one must
+  be committed before a new turn starts.
+
 It is JSONL in the payload format, never a rewritten whole-file JSON: a rewrite per item is
 quadratic, and the point of the milestone is that finishing a turn is a rename.
 
-**Birth.** When the forwarder attaches to a turn, the store writes `live.jsonl` with temp + fsync +
-rename, containing the `turn_header` and the `user_input` record. From that moment a crash can no
-longer lose the prompt. The header gains optional bounded fields the index record will need and
-the payload does not carry — `model`, `mode`, `started_at` — written only for a live file and
-ignored by every reader but recovery; format stays 1, and the whole-file writer's output is
-byte-identical to today.
+**Birth.** When the forwarder attaches to a turn, the store registers the turn as the file's owner,
+then creates `live.jsonl` directly (refusing an existing file) and writes and fsyncs the
+`turn_header` and the `user_input` record. From that moment a crash can no longer lose the prompt. The header gains optional bounded fields that the index record will need
+and the payload does not carry: `model`, `mode`, and `started_at` (stamped at attach). They are
+written only for a live file. Format stays 1, and the whole-file writer's output is byte-identical
+to today.
 
-**Extension.** One appended `item` record per `ItemCompleted`, with its display `index`, exactly
-the record the whole-file writer produces and `amend_turn_item` appends — one `write_all`, no fsync
-(LA5). A repeat completion folds into its slot. One appended `usage` record (a new bounded
-last-wins singleton kind) per `TurnUsageUpdated`, carrying the model the event names when it names
-one, so recovery can credit the ledger to the right model: the forwarder adopts that model into a
-turn that started without one, and the index record it would have written names it. Deltas are
-never written: the spec makes them transient, and `ItemCompleted` carries the canonical form. Diffs
-are written at commit, as today.
+**Extension.**
+- **Items.** One appended `item` record per `ItemCompleted`, with its display `index` and its diff
+  bodies inlined, as the whole-file writer projects them. One `write_all`, no fsync (LA5). A repeat
+  completion folds into its slot.
+- **Usage.** One appended `usage` record (a new bounded last-wins singleton kind) per
+  `TurnUsageUpdated`. It carries the model the forwarder has **resolved** for the turn after its
+  adoption rules, which is what the index record would have named, so recovery credits the right
+  model.
+- **Not written.** Deltas are never written: the spec makes them transient, and `ItemCompleted`
+  carries the canonical form. The turn diff (Codex's aggregated diff since the turn started,
+  re-sent whole on every change) is written once, at commit, as today.
 
 **Authority.** The header fields and the `usage` records duplicate what the index record carries
-once the turn commits. For a turn the index references, the index record is the **sole** authority
-for `model`, `mode`, `usage`, `started_at` and `completed_at`, as `TurnRecord::into_turn` already
-behaves; the header fields and `usage` records are recovery inputs, read only to build the index
-record a crash prevented and by `validate`, and never by `into_turn`, `load_turns`,
-`recompute_aggregates` or a wire read. `validate` reports a header whose known model or mode
-differs from its record's as damage; it does not treat a header without a model beside a record
-with one (the adopted-model case), or the interim `usage` records, as disagreement.
+once the turn commits.
+- **For an indexed turn,** the index record is the **sole** authority for `model`, `mode`, `usage`,
+  `started_at` and `completed_at`, as `TurnRecord::into_turn` already behaves.
+- **Recovery inputs.** The header fields and `usage` records are read only to build the turn a crash
+  prevented and by `validate`. They are never read by `into_turn`, `load_turns`,
+  `recompute_aggregates` or a wire read of an indexed turn.
+- **Validation.** `validate` compares the file's effective model (the last `usage` record's, else
+  the header's) and mode with the record's. `Unknown` on either side is not a disagreement.
 
-**Commit.** The store's existing commit path learns one more case: when this thread's registered
-live file is for the turn being committed, it appends the `status` and `diff` records, fsyncs,
-renames `live.jsonl` → `turns/<turn_id>.jsonl`, and falls into the branch it already has for a
-payload that exists, which appends the index record. Payload first, index last, unchanged; the
-forwarder's commit code does not change. For a large turn this is cheaper than today's whole-file
-serialization. A file built incrementally parses to the same `TurnPayload` as the whole write would
-have produced, and a test asserts it.
+**Commit.** The store's existing commit path learns one more case. When this thread's registered
+live file is for the turn being committed, it:
+1. appends the `status` and `diff` records;
+2. fsyncs;
+3. renames `live.jsonl` → `turns/<turn_id>.jsonl`;
+4. falls into the branch it already has for a payload that exists, which appends the index record.
 
-**Failure policy.** The live file is best effort and never makes commit less reliable than today.
-A failed birth or append is logged at `warn` once per turn, the writer is marked failed, a partial
-file is deleted so it cannot be finished into a payload missing items, and commit writes whole as
-it does now. A thread on the flat layout has no per-turn files and gets no live file, reported
-like LA4.
+Payload first, index last, unchanged, and the forwarder's commit code does not change. For a large
+turn this is cheaper than today's whole-file serialization. A file built incrementally parses to the
+same `TurnPayload` as the whole write would have produced (the recovery-only header fields and
+`usage` records aside), and a test asserts it.
+
+**Failure while writing.** The live file is best effort and never makes commit less reliable than
+today. A failed birth or append is logged at `warn` once per turn, and the writer is marked failed.
+A partial file it wrote is deleted, so it cannot be finished into a payload missing items, and
+commit writes whole as it does now. A thread on the flat layout has no per-turn files and gets no
+live file, reported like LA4.
 
 **Writer ownership.** The store owns the open file handle, one per thread at most, registered at
-birth and removed at commit or discard. The forwarder, already the single owner of the turn's items
-and the caller of `persist_turn`, calls `begin`, `append_item` and `append_usage` through
-`ThreadMetadataService`. The registry of open handles is what tells recovery a live file is in use
-rather than stale.
+birth and removed at commit or discard. The forwarder is already the single owner of the turn's
+items and the caller of `persist_turn`; it calls `recover`, `begin`, `append_item` and
+`append_usage` through `ThreadMetadataService`. A registered entry is what marks the file as in use
+rather than crashed. A reader looks the entry up and opens the file as one step under the registry's
+mutex, so a turn starting meanwhile is never read as a crash. That registry is per process, which is
+why no read may act on a file it thinks is unowned: a read-only admin command beside a running
+server would be wrong about every in-flight turn.
 
-**Recovery.** A `live.jsonl` with no registered writer is a crashed turn. Recovery runs once per
-process per thread, under the thread lock, from the same gate every read and write path already
-passes (beside `ensure_migrated`), and birth runs it first, so it always precedes the first turn
-this process runs on that thread and the recovered record lands in the index before any newer
-turn's. It parses the file best-effort, builds a `Turn` with status `Interrupted` and a bounded
-message, usage from the last `usage` record, the model by the forwarder's adoption rule (the
-header's when known, else the last `usage` record's), `completed_at` = the last recovered item's
-`created_at`, else `started_at` — never the recovery wall clock, so a thread that crashed days ago
-does not jump to the top of the list (spec §5.4 repair recency rule) — and commits it through the
-normal path with `RestoreActivity`. A live file whose turn is already in `turns/` is a leftover and
-is deleted; one that lost its prologue is quarantined to `.corrupt-<ts>`. `giskard-admin validate`
-reports an unrecovered live file; `recover-live-turns` recovers them under the data-directory lock.
+**A crashed turn: shown at once, committed at the next turn start.**
+- **Read view.** A `live.jsonl` that no entry owns is a crashed turn, and history reads show it
+  straight away as an `Interrupted` turn built by one pure function. That function never reads the
+  clock: `completed_at` is the latest `created_at` among the recovered items, else `started_at`, so a thread
+  that crashed days ago does not jump to the top of the list (spec §5.4 repair recency rule). The
+  item, output and diff routes serve the turn from the file. Nothing is written, and the browser
+  sees an ordinary persisted turn.
+- **Commit.** The turn is committed only when the thread's next turn starts, through the normal path
+  with `RestoreActivity`. A Giskard-started turn is checked at admission, before the prompt reaches
+  the harness. An external turn is checked when the forwarder attaches to it. Because recovery
+  happens in the forwarder, the ledger is credited and the metadata change published as for any
+  commit.
+- **Failure refuses the turn.** A Giskard-started turn is rejected with an error and retried on the
+  next send. An already-running external turn blocks the thread through the existing persistence
+  failure path. Continuing would need a second live file at the same path.
+- **Odd files.** A live file whose turn is already in `turns/` is a leftover and is deleted. One whose
+  prologue is incomplete, a birth that never finished, is deleted. One that declares a newer format is left
+  alone, so recovery fails and the thread's turns are refused until a build that reads it runs.
+- **Operator surface.** `giskard-admin validate` lists an unrecovered live file as information
+  without failing. P1 adds no admin recovery command.
 
-**Documentation that must move in the same change.** Spec §5.2 (layout), §5.4 (a third appended
-file; commit as rename; recovery rule; the header fields and the `usage` kind under format
-identification), §5.5 (admin), a 1.102 changelog; `README.md` storage layout and admin commands;
-`AGENTS.md` conventions ("Two files are appended to… Nothing else appends" becomes three, and the
-commit rule gains the rename).
+**Documentation that must move in the same change.**
+- **Spec:** §5.2 (layout); §5.4 (a third appended file, commit as rename, the read view and
+  recovery rule, and the header fields and the `usage` kind under format identification); §5.5
+  (`validate`); a 1.107 changelog (LF1–LF8).
+- **`README.md`:** storage layout.
+- **`AGENTS.md`:** the conventions "Two files are appended to… Nothing else appends" becomes three,
+  and the commit rule gains the rename.
 
-Tests: store tests for birth atomicity, append, repeat completion, usage last-wins, commit rename
-plus index, fold equality with the whole-file write, torn tail, recovery (items, usage, adopted
-model, `completed_at` rule, recency), lost prologue, leftover file, write-failure fallback, flat
-layout, `into_turn` ignoring header and `usage` records, validate (including the header/record
-disagreement) and the admin command; forwarder tests with the fake harness; an integration test that
-starts a server on a directory prepared the way a crash leaves it and asserts the recovered turn.
+Tests: the detailed plan lists them per layer. They cover the following:
+- birth atomicity, append, repeat completion, and usage last-wins;
+- commit rename plus index, and fold equality with the whole-file write, inline diff bodies
+  included;
+- torn tail, incomplete prologue, newer format, leftover file, write-failure fallback, and flat layout;
+- the read view across every history read, with nothing written;
+- recovery at admission and at external attach (items, usage, resolved model, `completed_at`,
+  recency, ledger), including the refusal and retry;
+- an abandoned writer in a running process;
+- `into_turn` ignoring the header and `usage` records, and `validate`, including the
+  effective-model comparison;
+- an integration test that starts a server on a directory prepared the way a crash leaves it,
+  reads the crashed turn, then starts a turn and asserts the commit.
 
 ### L3 — Bounded persisted turns (optional, extends L2)
 
@@ -415,12 +451,18 @@ reconciliation plan asked for amendments.
   text. RP1 must be amended to say so. A reconnect therefore shows less of a completed note than the
   session that watched it stream, which is already true today for any note older than the live turn.
 - **Default tail size.** 100 items renders quickly and exceeds most turns; tune after measuring.
-- **Header fields vs. a `live` record (P1).** Decide at review; both are backward compatible.
+- **Header fields vs. a `live` record (P1).** Decided: optional header fields (P1 D2).
 - **fsync at commit (P1).** One fsync of the live file before the rename is required to keep the
   payload durable before its index record exists; it replaces today's fsync of the temp file.
 - **Disk churn.** One small write per completed item. Thousands of items over days is nothing; a
   pathological burst is bounded by the blocking pool, not the forwarder.
-- **Writer and recovery coexistence.** A crashed live file and a new turn's live file for the same
-  thread can coexist for the moment between process start and the first store access; the
-  once-per-process gate and the writer registry handle it, and a test must cover it.
+- **Writer and recovery coexistence.** The two can never coexist: the path is fixed, and a turn
+  may not start until its thread's crashed file is committed or set aside. What remains is a writer
+  abandoned inside a running process (a forwarder that exited without committing). The next turn's
+  recovery treats its entry as crashed, or discards it when the same turn is re-attached (P1 D7),
+  and a test covers it.
+- **A crashed thread that never starts another turn.** Its file stays and reads correctly. Only the
+  thread's token total, `updated_at` and the ledgers wait for the commit. Accepted.
+- **A recovery that keeps failing refuses turns on that thread.** The refusal names the path, and
+  the next send retries. This is preferred over running a turn that cannot have a live file.
 - **The days-long open tab** accumulates DOM regardless of these changes; out of scope.
