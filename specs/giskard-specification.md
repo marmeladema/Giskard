@@ -372,13 +372,21 @@
   diff bodies inline. Each `TurnUsageUpdated` appends one `usage` record carrying the usage and the
   model the server has resolved for the turn. Appends are one write each with no fsync, like a
   payload amendment. Deltas are never written, and the turn's diff is written at commit.
-- **LF3:** The commit finishes the file in place: it appends the `status` and `diff` records,
-  fsyncs, renames the file into `turns/<turn_id>.jsonl` without replacing anything already there,
-  and only then releases the writer. The index record is appended last, as before. A file built
-  this way reads exactly as a whole write of the same turn would.
-- **LF4:** Writing the live file is best effort. A failed birth or append disables it for the turn,
-  deletes what that writer wrote, and the commit writes the payload whole, as before. So does a
-  file that does not hold exactly the committing turn's items.
+- **LF3:** The commit finishes the file in place: it appends any item an append failed to write,
+  then the turn's final `usage`, its `status` and its `diff` records, fsyncs, and moves the file to
+  `turns/<turn_id>.jsonl` without replacing anything already there (a hard link to the new name,
+  then an unlink of the old one; a move a crash cut between the two is finished at the next
+  attempt). The index record is appended last, as before, and only
+  then is the writer released. A file built this way reads exactly as a whole write of the same
+  turn would.
+- **LF4:** Writing the live file is best effort, and a live file that holds a turn is never
+  deleted or replaced by a whole write. A failed append leaves the file as it is and the commit
+  appends what it lacks. A commit that cannot finish or rename the file fails and leaves it in
+  place, and one whose index record cannot be appended moves the payload back to `live.jsonl`: the
+  thread is blocked as for any failed commit, and after a restart the file is a crashed turn (LF5,
+  LF6), read as `Interrupted`. If `turns/<turn_id>.jsonl` already holds this turn's payload, that
+  one is kept and the live file is set aside as `live.jsonl.superseded-<timestamp>`. Only a turn
+  with no live file of its own, after a failed birth or on a flat-layout thread, is written whole.
 - **LF5:** A live file with no registered writer and a complete prologue is a turn the process
   died inside. Every history read shows it after the indexed turns as an `Interrupted` turn,
   reassembled from the file without reading the clock (its completion time is its latest item's),
@@ -3021,10 +3029,12 @@ there is one source of truth to correct if needed.
   `<thread_id>/live.jsonl`, a third appended file. Birth registers the thread's writer, creates the
   file only if none exists, and writes and fsyncs the `turn_header` and the prompt. Each completion
   appends an `item` record with its diff bodies inline, and each usage update a `usage` record, one
-  write each with no fsync. The commit appends the `status` and `diff` records, fsyncs, renames the
-  file into `turns/<turn_id>.jsonl` without replacing anything there, releases the writer, and
-  appends the index record: payload first, index last, unchanged. Any failure to write the live file
-  disables it for the turn and the commit writes the payload whole. A live file with no registered
+  write each with no fsync. The commit appends what the file still lacks (an item a failed append
+  missed, the `status` and `diff` records), fsyncs, renames the file into `turns/<turn_id>.jsonl`
+  without replacing anything there, appends the index record, and releases the writer: payload
+  first, index last, unchanged. A live file that holds a turn is never deleted or replaced by a
+  whole write: a commit that cannot finish or index it fails and leaves it at `live.jsonl`, to be
+  recovered after a restart (LF4). A live file with no registered
   writer and a complete prologue is a turn the process died inside: reads show it as `Interrupted`
   without writing anything, and the thread's next turn start commits it with the repair recency
   rule and credits its last usage to the ledgers. The file is read best effort, an unreadable

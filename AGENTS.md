@@ -145,7 +145,10 @@ Cargo workspace with 9 crates under `crates/`:
   extended afterwards, one appended record per amendment. Never add an agent-driven field
   to a turn record: the index staying small no matter what the agent did is the property the split
   exists to create. A turn commits payload first, index last, and a live turn's file is finished
-  and renamed into place before its index record.
+  and renamed into place before its index record. Neither a live file's writer nor its commit ever
+  deletes a file that holds a turn, or replaces it by a whole write: it is completed and moved, or
+  left in place for recovery. Recovery alone removes a live file, in the cases the spec lists
+  (LF6) and when a turn is re-attached.
 - Every on-disk format states its own version in the file it governs (the `history.jsonl` header for
   the layout, each payload header for that turn). Unknown `kind` values are skipped with a warning;
   a newer payload format fails that turn only; a newer history format fails the thread.

@@ -1336,7 +1336,10 @@ impl PersistStore {
         let paths = self.thread_paths(project, thread).await;
         let path = paths.history();
 
-        let line = match paths.layout() {
+        // `Some` for a flat-layout thread, whose one line holds the whole turn. `renamed` is whether
+        // the payload was moved into `turns/` from the thread's live file, by this commit or by
+        // the recovery calling it.
+        let (flat_line, renamed) = match paths.layout() {
             // A thread whose format 1 history could not be migrated (an unparseable interior line)
             // keeps behaving exactly as it does today rather than losing the append.
             ThreadLayout::Flat => {
@@ -1344,12 +1347,15 @@ impl PersistStore {
                 let mut line = serde_json::to_string(&persisted)
                     .map_err(|e| PersistError::Serialize(e.to_string()))?;
                 line.push('\n');
-                line
+                (Some(line), false)
             }
             ThreadLayout::Directory => {
                 let payload_path = paths.turn_payload(turn.id);
                 // A turn with a live file is finished in place: its records are already on disk,
-                // so the commit appends status and diffs and renames the file to `payload_path`.
+                // so the commit appends what the file still lacks, the status and diffs and any
+                // item an append missed, and renames it to `payload_path`. A file that cannot
+                // be finished fails the commit and stays where it is: it is never replaced by
+                // a whole write, which would mean deleting the one copy already durable.
                 let renamed = match source {
                     PayloadSource::InPlace => true,
                     PayloadSource::Write => match self
@@ -1392,8 +1398,45 @@ impl PersistStore {
                     )
                     .await?;
                 }
+                (None, renamed)
+            }
+        };
+
+        let indexed = self
+            .append_index_line_unlocked(project, thread, turn, &path, flat_line)
+            .await;
+        if renamed {
+            match &indexed {
+                // The turn is committed: its live file is its payload, and the writer is done.
+                Ok(()) => self.release_live_turn(project, thread).await,
+                // The payload goes back to the live path, where the thread's next start, in this
+                // process or the next, finds it. Left in `turns/` no index record would name it
+                // and no read would show it. A committing writer's entry stays registered, so
+                // the file reads as owned while the turn is blocked in memory.
+                Err(_) => {
+                    self.return_payload_to_live(project, thread, &paths, turn.id)
+                        .await
+                }
+            }
+        }
+        indexed
+    }
+
+    /// Append a turn's index record, with the header first when the index is new, and update the
+    /// parsed cache. `flat_line` is the whole line of a flat-layout thread, which has no index.
+    async fn append_index_line_unlocked(
+        &self,
+        project: ProjectId,
+        thread: ThreadId,
+        turn: &Turn,
+        path: &Path,
+        flat_line: Option<String>,
+    ) -> Result<(), PersistError> {
+        let line = match flat_line {
+            Some(line) => line,
+            None => {
                 let mut line = String::new();
-                if !path_exists(&path).await {
+                if !path_exists(path).await {
                     line.push_str(&HistoryHeader::new(thread, turn.started_at).line()?);
                 }
                 line.push_str(&TurnRecord::from_turn(turn).line()?);
@@ -1409,8 +1452,8 @@ impl PersistStore {
                 .map_err(|e| PersistError::Io(e.to_string()))?;
         }
 
-        let meta_before = self.history_file_meta(&path).await.ok().flatten();
-        let write_path = path.clone();
+        let meta_before = self.history_file_meta(path).await.ok().flatten();
+        let write_path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()
@@ -1423,7 +1466,7 @@ impl PersistStore {
         .map_err(|e| PersistError::Io(e.to_string()))?
         .map_err(|e| PersistError::Io(e.to_string()))?;
 
-        let meta_after = self.history_file_meta(&path).await.ok().flatten();
+        let meta_after = self.history_file_meta(path).await.ok().flatten();
         self.update_history_cache_after_append(
             project,
             thread,

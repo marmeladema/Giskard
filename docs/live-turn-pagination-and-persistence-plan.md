@@ -352,11 +352,12 @@ turn this is cheaper than today's whole-file serialization. A file built increme
 same `TurnPayload` as the whole write would have produced (the recovery-only header fields and
 `usage` records aside), and a test asserts it.
 
-**Failure while writing.** The live file is best effort and never makes commit less reliable than
-today. A failed birth or append is logged at `warn` once per turn, and the writer is marked failed.
-A partial file it wrote is deleted, so it cannot be finished into a payload missing items, and
-commit writes whole as it does now. A thread on the flat layout has no per-turn files and gets no
-live file, reported like LA4.
+**Failure while writing.** The live file is best effort, and a file that holds a turn is never
+deleted. A failed append is logged at `warn` and leaves the file as it is; the commit appends the
+items it lacks before finishing it. A commit that cannot finish or rename the file fails and leaves
+it in place, and one whose index record cannot be appended moves the payload back, so a restart
+recovers the turn. Only a turn with no live file of its own (a failed birth, a thread on the flat
+layout, reported like LA4) is written whole.
 
 **Writer ownership.** The store owns the open file handle, one per thread at most, registered at
 birth and removed at commit or discard. The forwarder is already the single owner of the turn's
