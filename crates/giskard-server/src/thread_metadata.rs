@@ -9,8 +9,8 @@ use giskard_core::thread::ThreadKind;
 use giskard_core::turn::{Turn, TurnMode, TurnModel};
 use giskard_persist::PersistError;
 use giskard_persist::store::{
-    AmendOutcome, PersistStore, ThreadFile, ThreadGitWorkspace, ThreadMutation, ThreadRecency,
-    TurnCommitOutcome,
+    AmendOutcome, LiveTurnOutcome, PersistStore, RecoveredTurn, ThreadFile, ThreadGitWorkspace,
+    ThreadMutation, ThreadRecency, TurnCommitOutcome,
 };
 use giskard_proto::{ThreadMetadata, ThreadState};
 
@@ -103,6 +103,78 @@ impl ThreadMetadataService {
             self.publish(project_id, mutation).await;
         }
         Ok(outcome)
+    }
+
+    /// Commit the thread's crashed live turn, if it has one, before a new turn starts (spec LF6).
+    /// The committed metadata is published like any turn commit's; the caller credits the
+    /// ledgers with the returned usage.
+    pub(crate) async fn recover_live_turn(
+        &self,
+        project_id: ProjectId,
+        thread_id: ThreadId,
+        incoming: Option<TurnId>,
+    ) -> Result<Option<RecoveredTurn>, PersistError> {
+        let recovered = self
+            .store
+            .recover_live_turn(project_id, thread_id, incoming)
+            .await?;
+        if let Some(RecoveredTurn {
+            commit: TurnCommitOutcome::MetadataMutation(mutation),
+            ..
+        }) = &recovered
+        {
+            self.publish(project_id, mutation).await;
+        }
+        Ok(recovered)
+    }
+
+    /// Begin the turn's live file. Nothing is published: a live file changes no aggregate the
+    /// catalog shows until its turn commits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn begin_live_turn(
+        &self,
+        project_id: ProjectId,
+        thread_id: ThreadId,
+        turn: TurnId,
+        user_input: &giskard_core::user_input::UserInput,
+        model: &TurnModel,
+        mode: TurnMode,
+        started_at: DateTime<Utc>,
+    ) -> LiveTurnOutcome {
+        self.store
+            .begin_live_turn(
+                project_id, thread_id, turn, user_input, model, mode, started_at,
+            )
+            .await
+    }
+
+    /// Append a completed item to the turn's live file, its diff bodies inline.
+    pub(crate) async fn append_live_item(
+        &self,
+        project_id: ProjectId,
+        thread_id: ThreadId,
+        turn: TurnId,
+        index: usize,
+        item: &giskard_core::item::Item,
+        captured: &[CapturedDiffRecord],
+    ) {
+        self.store
+            .append_live_item(project_id, thread_id, turn, index, item, captured)
+            .await;
+    }
+
+    /// Append the turn's latest usage, credited to the model the turn has resolved to.
+    pub(crate) async fn append_live_usage(
+        &self,
+        project_id: ProjectId,
+        thread_id: ThreadId,
+        turn: TurnId,
+        usage: &giskard_core::token::TokenUsage,
+        model: Option<&giskard_core::model::ModelRef>,
+    ) {
+        self.store
+            .append_live_usage(project_id, thread_id, turn, usage, model)
+            .await;
     }
 
     /// Record an item that settled after its turn was persisted.

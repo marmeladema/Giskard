@@ -1682,7 +1682,7 @@ impl PersistStore {
     ) -> Result<Vec<TurnRecord>, PersistError> {
         let mut records = self.load_index_records_unlocked(project, thread).await?;
         // A turn the process died inside reads as an `Interrupted` turn after the indexed ones
-        // until the next turn start commits it (P1 plan, D7). Nothing is written to show it.
+        // until the next turn start commits it (spec LF5). Nothing is written to show it.
         if let Some(turn) = self.crashed_live_turn(project, thread).await
             && !records.iter().any(|record| record.turn_id == turn.id)
         {
@@ -1956,7 +1956,7 @@ impl PersistStore {
     ) -> Result<Vec<Turn>, PersistError> {
         self.ensure_migrated(project, thread).await;
         let mut turns = self.load_all_turns_unlocked(project, thread).await?;
-        // The same crashed-turn view as the index reads (P1 plan, D7). The cache behind
+        // The same crashed-turn view as the index reads (spec LF5). The cache behind
         // `load_all_turns_unlocked` stays index-only, so it never has to be told about the file.
         if let Some(turn) = self.crashed_live_turn(project, thread).await
             && !turns.iter().any(|candidate| candidate.id == turn.id)

@@ -9,7 +9,20 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.106
+**Version:** 1.107
+
+> **Amendment — the live turn file (1.107).** A turn in flight now accumulates its payload in
+> `threads/<thread_id>/live.jsonl`, in the payload format, so a process crash, OOM or `kill -9`
+> after the turn's first event no longer loses its prompt or its completed items. Before that event
+> the turn has no file yet, and item appends are not fsynced, so a host crash or power loss can still
+> lose recent items. The file is born when the server attaches to the turn, holding the header and
+> the prompt; each completion and usage update appends one record;
+> the commit appends the status and diffs and **renames** the file into `turns/<turn_id>.jsonl`,
+> then appends the index record as before. A live file no running writer owns is a turn the process
+> died inside: history reads show it as an `Interrupted` turn without writing anything, and the
+> thread's next turn start commits it, crediting its last usage to the model it ran on, before the
+> new turn can begin. If that commit fails, a turn Giskard starts is refused before it reaches the
+> harness. Payload format stays 1. See the changelog (LF1–LF8) and §5.4.
 
 > **Amendment — background thread deletion (1.106).** `DELETE` on a thread runs its subtree
 > preflight (liveness, worktree impact, retirement, graph reload, final leaf-first order) in the
@@ -348,6 +361,44 @@
 > the intended frontend for the foreseeable future; treat every Dioxus/WASM/`giskard-ui` reference
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
+
+**Changelog (1.106 → 1.107), the live turn file:**
+- **LF1:** While a turn runs, its payload accumulates in `threads/<thread_id>/live.jsonl`. When the
+  server attaches to a turn it registers the thread's live writer, then creates the file, only if
+  none exists, and writes and fsyncs its prologue: the `turn_header` and the `user_input` record.
+  A flat-layout thread gets no live file. A registered writer is what marks the file as owned by a
+  running turn; a reader looks the writer up and opens the file as one step.
+- **LF2:** Each `ItemCompleted` appends one `item` record at the item's display index, with its
+  diff bodies inline. Each `TurnUsageUpdated` appends one `usage` record carrying the usage and the
+  model the server has resolved for the turn. Appends are one write each with no fsync, like a
+  payload amendment. Deltas are never written, and the turn's diff is written at commit.
+- **LF3:** The commit finishes the file in place: it appends the `status` and `diff` records,
+  fsyncs, renames the file into `turns/<turn_id>.jsonl` without replacing anything already there,
+  and only then releases the writer. The index record is appended last, as before. A file built
+  this way reads exactly as a whole write of the same turn would.
+- **LF4:** Writing the live file is best effort. A failed birth or append disables it for the turn,
+  deletes what that writer wrote, and the commit writes the payload whole, as before. So does a
+  file that does not hold exactly the committing turn's items.
+- **LF5:** A live file with no registered writer and a complete prologue is a turn the process
+  died inside. Every history read shows it after the indexed turns as an `Interrupted` turn,
+  reassembled from the file without reading the clock (its completion time is its latest item's),
+  and writes nothing. Aggregate repair and the orphan sweep read the index alone. A late
+  completion for that turn amends the live file. A file whose prologue never completed is not a
+  turn and is not shown.
+- **LF6:** The thread's next turn start commits a crashed live file before anything else, with the
+  repair recency rule, so an old thread does not jump to the top of the list, and credits its last
+  recorded usage to the thread, project and global ledgers. A file whose prologue never completed,
+  or a leftover whose turn the index already names, is deleted. If the file cannot be read (a newer
+  format included) or moved into `turns/`, it stays in place and the commit fails: a turn Giskard
+  starts is then refused before it reaches the harness, with `turn_persistence_blocked`, and an
+  external turn that is already running blocks the thread.
+- **LF7:** The `turn_header` gains optional `model`, `mode` and `started_at`, and the payload
+  format gains the `usage` record kind. Both are written only into live files. Older builds ignore
+  the fields and skip the kind, so payload format stays 1. `giskard-admin validate` lists every live
+  file as information, without failing.
+- **LF8:** For a turn the index references, the index record is the sole authority for `model`,
+  `mode`, `usage`, `started_at` and `completed_at`. The live-only header fields and `usage` records
+  are recovery inputs: read only to reassemble a turn a crash left unindexed, and by `validate`.
 
 **Changelog (1.102 → 1.103), a background sub-agent runs beside its parent:**
 - **BS1:** In the Claude Code adapter a `result` always ends the turn it closes. A backgrounded
@@ -2766,6 +2817,7 @@ giskard/
 │       │   └── <thread_id>/            # a thread is a directory (§5.4)
 │       │       ├── thread.json         # thread metadata, permission preset, token cache — no history
 │       │       ├── history.jsonl       # bounded turn index: header line, then one record per turn
+│       │       ├── live.jsonl          # the in-flight turn's payload, renamed into turns/ at commit
 │       │       ├── turns/
 │       │       │   └── <turn_id>.jsonl # that turn's payload, written atomically (§5.4)
 │       │       └── legacy/             # pre-migration originals, retained (§5.4)
@@ -2956,13 +3008,28 @@ there is one source of truth to correct if needed.
   resident memory per open thread stays unbounded as before: the bounded index makes a
   bounded-residency cache *possible*, but claiming it means caching only the parsed index, which
   waits on the bounded read APIs. Transient attachment bytes are redacted before a
-  turn is added to this cache.
+  turn is added to this cache. For a turn the index references, its index record is the sole
+  authority for `model`, `mode`, `usage`, `started_at` and `completed_at` (LF8).
+- **Live turn file (LF1–LF6).** The in-flight turn's payload accumulates in
+  `<thread_id>/live.jsonl`, a third appended file. Birth registers the thread's writer, creates the
+  file only if none exists, and writes and fsyncs the `turn_header` and the prompt. Each completion
+  appends an `item` record with its diff bodies inline, and each usage update a `usage` record, one
+  write each with no fsync. The commit appends the `status` and `diff` records, fsyncs, renames the
+  file into `turns/<turn_id>.jsonl` without replacing anything there, releases the writer, and
+  appends the index record: payload first, index last, unchanged. Any failure to write the live file
+  disables it for the turn and the commit writes the payload whole. A live file with no registered
+  writer and a complete prologue is a turn the process died inside: reads show it as `Interrupted`
+  without writing anything, and the thread's next turn start commits it with the repair recency
+  rule and credits its last usage to the ledgers. A failed recovery refuses the new turn, since a
+  new live file cannot be born over the old one.
 - **Format identification.** Three independent version numbers, each describing exactly what it
   governs: `thread.json` → `version` (the metadata record schema), the `history.jsonl` header →
   `format` (the directory layout and index schema, written once — at thread creation, or by the
   first append for a thread the store never saw created — and never rewritten), and each
   `turns/<id>.jsonl` header → `format` (that turn's payload schema, written once when the turn
-  commits and never rewritten by the amendment records appended after it). The layout version lives
+  commits and never rewritten by the amendment records appended after it; a live turn file's header
+  also carries optional `model`, `mode` and `started_at`, and the file carries `usage` records, both
+  recovery inputs that older builds ignore, LF7). The layout version lives
   in the history header rather than in `thread.json` because
   `thread.json` is rewritten on every metadata mutation, and because a file that carries its own
   format claim has no cross-file consistency for a crash to break. Payload headers are per-file so a
@@ -3001,7 +3068,9 @@ exposes a small maintenance API used by a `giskard-admin` binary (or hidden UI p
 - `list_projects`, `list_threads(project)` (including active/archived status),
   `dump_thread(id)` (pretty JSON to stdout),
 - `delete_thread(id)`, `delete_project(id)` (with confirmation),
-- `validate_all` (parse every file, report corruption — per turn for an unreadable payload),
+- `validate_all` (parse every file, report corruption — per turn for an unreadable payload). The
+  `validate` command also lists every live turn file as information without failing: under a
+  running server it is a turn in flight, otherwise one the thread's next turn start will commit,
 - `compact_thread(id)` (rewrite/prune the jsonl log),
 - `migrate-storage` (bulk format 1 → format 2, with `--dry-run`),
 - `prune-legacy` (delete the retained pre-migration originals — the one command here that can

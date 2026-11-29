@@ -477,6 +477,7 @@ impl From<HarnessError> for WireHarnessError {
             HarnessError::ThreadBusy { .. } => "thread_turn_active",
             HarnessError::ThreadReadOnly { .. } => "thread_read_only",
             HarnessError::Timeout(_) => "harness_timeout",
+            HarnessError::TurnRecoveryBlocked { .. } => "turn_persistence_blocked",
         };
         Self {
             code: code.into(),
