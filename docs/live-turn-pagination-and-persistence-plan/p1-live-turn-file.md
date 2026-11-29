@@ -294,7 +294,7 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   // the thread's live file belongs to a running turn, not a crashed one.
   live_turns: Mutex<HashMap<ThreadId, LiveTurnFile>>,
 
-  struct LiveTurnFile { turn_id: TurnId, file: Option<std::fs::File>, failed: bool }
+  struct LiveTurnFile { turn_id: TurnId, file: Option<Arc<std::fs::File>> }
   ```
 
   The forwarder calls these through `ThreadMetadataService`:
@@ -310,9 +310,12 @@ one property the milestone exists to deliver: finishing a turn is a rename.
 
   **"A turn owns the live file" means the thread has an entry.** Readers ask the registry, and
   they ask it and open the file as one step under the registry's mutex (D7, Races), so the answer
-  holds for the file they read. **Only an entry holding its handle may delete a file**: that is the
-  entry that wrote it. A failed birth never held one, so it can never remove a file it did not
-  create. Keeping the handle open also saves an open per item.
+  holds for the file they read. **Only a writer holding the handle may delete a file**: that is the
+  writer that created it. A failed birth never held one, so it can never remove a file it did not
+  create. An entry without a handle writes nothing more: its birth or an append failed, or its
+  commit took the handle to finish the file. An append shares the handle with its blocking write
+  and never takes it out of the entry, so the entry cannot lose it between two appends. Keeping the
+  handle open also saves an open per item.
 
   There is no once-per-process recovery set and no recovery gate in any read path. Recovery has
   exactly one trigger (D7).
@@ -343,26 +346,27 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   that with `turn.items` before finishing the file.
 
   The rename never replaces what is already at `turns/<turn_id>.jsonl` (`renameat2` with
-  `NOREPLACE`). If that path holds this turn's readable payload, the durable payload is kept, as on
-  a retry, and the live file discarded. If it holds anything else, the live file stays, the entry
-  stays registered (failed, so readers still treat the file as owned), and the commit fails.
+  `NOREPLACE`). If that path holds this turn's readable payload, the live file is discarded and the
+  commit takes its existing "payload exists" branch, warning included: the durable payload is kept,
+  as on a retry. If it holds anything else, the live file stays, the entry stays registered
+  (without its handle, so readers still treat the file as owned), and the commit fails.
 
 - **D6. Failure while writing is contained to the live file.**
-  - **Failed birth.** Leaves `{ failed: true, file: None }` registered and logs once at `warn` with
+  - **Failed birth.** Leaves an entry without a handle registered and logs once at `warn` with
     `project_id`, `thread_id`, `turn_id`, `action = "begin_live_turn"` and the error. If it had
     already created the file, it still holds that handle, so it deletes the file (best effort)
     before closing it. Every later append for the turn is a silent no-op.
-  - **Failed append.** Marks the entry `failed` and logs once at `warn` (`action =
+  - **Failed append.** Drops the entry's handle and logs once at `warn` (`action =
     "append_live_item"` / `"append_live_usage"`). It then **deletes `live.jsonl`** (best effort,
-    with a second `warn` if that fails) and closes the handle. A file missing items must not be
-    finished into a payload, so the commit sees no usable live file and writes whole.
-  - **Lost handle.** An entry that is registered and not failed but has no handle lost it to a
-    cancelled append or commit. Its next append treats it as a failed append.
+    with a second `warn` if that fails). A file missing items must not be finished into a payload,
+    so the commit sees no usable live file and writes whole.
   - **Turn-id mismatch at commit.** A commit whose live entry names a different turn id discards the
-    file the same way and logs at `warn`. Birth releases any other turn's entry first (D7, step 1
-    covers the same case), so this only ever sees the forwarder's own file.
-  - **Deletes need the handle.** The deletes apply only to an entry still holding its handle (D4),
-    so nothing here can remove a file this process did not write.
+    file the same way and logs at `warn`. Birth releases any entry still registered first, logged
+    at `error` since recovery removes the entry before every birth (D7, step 1), so this only ever
+    sees the forwarder's own file.
+  - **Deletes need the handle.** Every delete here is made by the writer holding the handle (D4),
+    so nothing can remove a file this process did not write. An entry without one appends nothing
+    and deletes nothing.
 
   The commit is therefore never less reliable than today. Birth and appends happen after the harness
   has the prompt, so they stay best effort; only recovery (D7) can refuse a turn.
@@ -372,13 +376,14 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   next turn starts. A complete prologue is a readable `turn_header` and a `user_input` record; a
   file without one is a birth that never finished (D2).
 
-  **Read view (no writes).** `turn_from_live_file(payload, path, file_mtime)` is one pure function
+  **Read view (no writes).** `turn_from_live_file(payload, path)` is one pure function
   shared with the commit below, so committing changes nothing a client has already seen. It builds
   the turn with:
   - `status: Interrupted`, message `"Giskard stopped before this turn completed; <n> items
     recovered"`;
-  - `turn_id`, `mode` and `started_at` from the header (a header without them, which only a
-    hand-edited file can produce, reads as `TurnMode::Unknown` and the file's modification time);
+  - `turn_id`, `mode` and `started_at` from the header. A header without a readable mode reads as
+    `TurnMode::Unknown`. One without `started_at`, which birth always writes, makes the file
+    `Invalid`: it is left alone like a newer format (step 3), never given an invented time;
   - `usage` from the last `usage` record, else zero;
   - `model` as the **effective model**: the last `usage` record's model, else the header's, else
     `Unknown`;
@@ -416,8 +421,9 @@ one property the milestone exists to deliver: finishing a turn is a rename.
      entry for `incoming` itself, an external re-attach of the same turn, discards the file and
      returns: the new forwarder's `CurrentTurnItems` restarts at index 0, and continuing the file
      would collide slots. A late append from the old forwarder hits D4's mismatch rule. If that
-     delete fails, the entry is put back and the recovery fails, so the retry discards the file
-     too instead of recovering it as a crashed turn of its own.
+     delete fails, the recovery fails and the entry is not put back: the external attach that
+     asked blocks the thread, and the file, now unowned, reads as the interrupted turn it holds
+     until the thread's next turn start commits it.
   2. No file: done. If the index already names its turn and its committed payload is readable, the
      file is a leftover: delete it, log at `warn`, done. If the payload is missing, the live file is
      the only copy and is moved into its place. If it is unreadable, the live file stays and the
@@ -457,8 +463,8 @@ one property the milestone exists to deliver: finishing a turn is a rename.
     `Err(ForwarderExitReason::PersistenceBlocked)`. That is the existing path that blocks the thread.
 
   Birth then always finds the path free. A file still there is a bug: birth's `create_new` fails,
-  it logs at `error`, leaves the file alone, registers `failed`, and the turn commits whole. The
-  failed entry hides that file from readers until the turn ends. Since every commit follows
+  it logs at `error`, leaves the file alone, keeps its entry without a handle, and the turn commits
+  whole. That entry hides the file from readers until the turn ends. Since every commit follows
   an attach and every attach follows recovery, the recovered record lands in the index before any
   newer turn's. A thread that never starts another turn keeps its file indefinitely, which is a
   normal resting state: it reads correctly, and only the thread's token total and `updated_at` wait.
@@ -557,8 +563,9 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   `payload_file_bytes_with_diffs` is rewritten over these, so one writer produces both files.
 - `item_with_inline_diffs(&Item, &[CapturedDiffRecord]) -> Result<Item>` is split out of
   `turn_with_inline_diffs`, which now maps it over the items.
-- `turn_from_live_file(TurnPayload, &Path, file_mtime) -> Result<Turn>` (`Corrupt` without a
-  header, which cannot name its turn) and `effective_model(&TurnPayload)` (D7, D10).
+- `turn_from_live_file(TurnPayload, &Path) -> Result<Turn>` (`Corrupt` without a header, which
+  cannot name its turn; `Invalid` without the header's `started_at`) and
+  `effective_model(&TurnPayload)` (D7, D10).
 - Tests:
   - The whole-file writer's bytes are unchanged for a turn (compared against a literal).
   - A file built as prologue + items + usage + status + diffs parses to the same `TurnPayload` as
@@ -570,14 +577,14 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   - `into_turn` of a record over a payload whose header and `usage` record name a different model,
     mode and usage than the record yields the record's (D10).
   - `turn_from_live_file` takes the model from the last `usage` record over the header, takes
-    `completed_at` as the latest item `created_at` and never from the clock, and falls back to the
-    mtime for a bare header.
+    `completed_at` as the latest item `created_at` and never from the clock, and rejects a header
+    without `started_at`.
 
 ### C. `crates/giskard-persist/src/store.rs` (+320, tests +380)
 
 - The `live_turns` field of D4 with its `ENTITY-AUTHORITY-EXCEPTION` comment.
-- `begin_live_turn`, `append_live_item`, `append_live_usage` and `discard_live_turn(project,
-  thread)` per D4/D6, all under the thread lock with `ensure_migrated` first.
+- `begin_live_turn`, `append_live_item` and `append_live_usage` per D4/D6, all under the thread
+  lock with `ensure_migrated` first.
 - `recover_live_turn` per D7, returning `RecoveredTurn`.
 - The read view per D7:
   - an index-only `load_index_records_unlocked`, used by `recompute_aggregates` and
@@ -606,7 +613,7 @@ one property the milestone exists to deliver: finishing a turn is a rename.
     - A failed append (a directory in the file's place) marks the writer failed and the commit
       writes whole; `#[traced_test]` asserts one `warn`.
     - A mismatched turn id at commit discards the live file and writes whole.
-    - A failed entry, which holds no handle, never deletes a file.
+    - An entry without its handle appends nothing and never deletes a file.
   - **Read view.**
     - An unowned file shows up in `load_history`, `load_turns_after`, `load_all_turns`,
       `load_turn_items` and `load_captured_diff` as the `Interrupted` turn, and the file is untouched.
@@ -773,7 +780,7 @@ Three more tests:
 - A recovered thread moves to the top of the thread list: `RecordActivity` was used instead of
   `RestoreActivity`.
 - A commit after a failed append produces a turn with fewer items than the forwarder had: the live
-  file was finished despite `failed`, instead of being discarded for a whole write.
+  file was finished despite the failed append, instead of being discarded for a whole write.
 - A committed file change shows no diff, or `validate` reports a missing diff body: the live item
   was appended without `item_with_inline_diffs`.
 - The `item_count` in the index record disagrees with the payload for a turn that was never

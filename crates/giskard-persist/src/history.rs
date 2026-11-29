@@ -1103,28 +1103,31 @@ pub fn effective_model(payload: &TurnPayload) -> TurnModel {
 /// and recovery, which commits it. Committing therefore changes nothing a client has already seen.
 /// It never reads the clock, so neither does the turn's timeline:
 ///
-/// - `started_at` comes from the header, and `file_mtime` stands in only for a header without one,
-///   which only a hand-edited file can produce.
+/// - `started_at` comes from the header, which every live file is born with.
 /// - `completed_at` is the latest `created_at` among the items, never earlier than `started_at`.
 ///   The harness adapters stamp `created_at` when they build the completed item, so this is close
 ///   to the last completion the file recorded. The wall clock at recovery would instead make a
 ///   thread that died days ago look recent.
 ///
 /// Usage is the last `usage` record's, else zero; the model is [`effective_model`]. A file with no
-/// readable header cannot name its turn and is `Corrupt`, like one that lost its prompt.
-pub fn turn_from_live_file(
-    payload: TurnPayload,
-    path: &Path,
-    file_mtime: DateTime<Utc>,
-) -> Result<Turn, PersistError> {
+/// readable header cannot name its turn and is `Corrupt`, like one that lost its prompt. A header
+/// without a readable `started_at` is not one a live file is born with, so the file is `Invalid`
+/// and left alone, as a newer format is: nothing else on disk says when the turn started, and a
+/// stand-in would be invented.
+pub fn turn_from_live_file(payload: TurnPayload, path: &Path) -> Result<Turn, PersistError> {
     let Some(header) = payload.header.clone() else {
         return Err(PersistError::Corrupt(format!(
             "{}: live turn file has no turn_header record",
             path.display()
         )));
     };
+    let Some(started_at) = header.started_at else {
+        return Err(PersistError::Invalid(format!(
+            "{}: live turn file's header has no readable started_at",
+            path.display()
+        )));
+    };
     let model = effective_model(&payload);
-    let started_at = header.started_at.unwrap_or(file_mtime);
     let completed_at = payload
         .items
         .iter()
@@ -1861,7 +1864,7 @@ mod live_turn_tests {
         );
         assert!(live.items.is_empty());
 
-        let mut turn = turn_from_live_file(live, Path::new("live.jsonl"), Utc::now()).unwrap();
+        let mut turn = turn_from_live_file(live, Path::new("live.jsonl")).unwrap();
         turn.status = TurnStatus {
             kind: TurnStatusKind::Completed,
             message: None,
@@ -1957,7 +1960,7 @@ mod live_turn_tests {
             &payload_usage_line(&TokenUsage::new(40, 4), Some(&model("reported"))).unwrap(),
         );
 
-        let turn = turn_from_live_file(parse(&live), Path::new("live.jsonl"), Utc::now()).unwrap();
+        let turn = turn_from_live_file(parse(&live), Path::new("live.jsonl")).unwrap();
         assert_eq!(turn.status.kind, TurnStatusKind::Interrupted);
         assert_eq!(
             turn.status.message.as_deref(),
@@ -1992,19 +1995,13 @@ mod live_turn_tests {
 
         let mut with_header_model = prologue(&TurnModel::Known(model("header")));
         with_header_model.push_str(&payload_usage_line(&TokenUsage::new(2, 2), None).unwrap());
-        let turn = turn_from_live_file(
-            parse(&with_header_model),
-            Path::new("live.jsonl"),
-            Utc::now(),
-        )
-        .unwrap();
+        let turn = turn_from_live_file(parse(&with_header_model), Path::new("live.jsonl")).unwrap();
         assert_eq!(turn.model, TurnModel::Known(model("header")));
         assert_eq!(turn.usage, TokenUsage::new(2, 2));
 
         let turn = turn_from_live_file(
             parse(&prologue(&TurnModel::Unknown)),
             Path::new("live.jsonl"),
-            Utc::now(),
         )
         .unwrap();
         assert_eq!(turn.model, TurnModel::Unknown);
@@ -2016,26 +2013,39 @@ mod live_turn_tests {
         );
     }
 
-    /// A header without the live fields, which only a hand edit produces, takes its start from the
-    /// file's modification time. A file with no header cannot name its turn at all.
+    /// A live file's header always carries `started_at`, and nothing else on disk says when the
+    /// turn started: a header without it is left alone as `Invalid`, never given an invented time.
+    /// A missing model or mode only reads as unknown. A file with no header cannot name its turn.
     #[test]
-    fn a_bare_header_uses_the_file_time_and_no_header_is_corrupt() {
+    fn a_header_without_a_start_time_is_invalid_and_no_header_is_corrupt() {
         let turn_id = TurnId::new();
-        let mtime = at("2026-10-20T10:00:00Z");
-        let bare = format!(
-            "{}{}",
-            header_line(turn_id, None).unwrap(),
-            user_input_line(&UserInput::text("go")).unwrap()
+        let prompt = user_input_line(&UserInput::text("go")).unwrap();
+        let started = at("2026-10-20T10:00:00Z");
+
+        let timed = format!(
+            "{}\n{prompt}",
+            serde_json::json!({
+                "kind": "turn_header",
+                "format": TURN_PAYLOAD_FORMAT,
+                "turn_id": turn_id,
+                "started_at": started,
+            })
         );
-        let turn = turn_from_live_file(parse(&bare), Path::new("live.jsonl"), mtime).unwrap();
+        let turn = turn_from_live_file(parse(&timed), Path::new("live.jsonl")).unwrap();
         assert_eq!(turn.id, turn_id);
-        assert_eq!(turn.started_at, mtime);
+        assert_eq!(turn.started_at, started);
         assert_eq!(turn.mode, TurnMode::Unknown);
         assert_eq!(turn.model, TurnModel::Unknown);
 
-        let headless = user_input_line(&UserInput::text("go")).unwrap();
+        // The header a committed payload is written with: no live fields at all.
+        let bare = format!("{}{prompt}", header_line(turn_id, None).unwrap());
         assert!(matches!(
-            turn_from_live_file(parse(&headless), Path::new("live.jsonl"), mtime),
+            turn_from_live_file(parse(&bare), Path::new("live.jsonl")),
+            Err(PersistError::Invalid(_))
+        ));
+
+        assert!(matches!(
+            turn_from_live_file(parse(&prompt), Path::new("live.jsonl")),
             Err(PersistError::Corrupt(_))
         ));
     }
@@ -2121,7 +2131,7 @@ mod live_turn_tests {
         live.push_str(
             &payload_item_line_indexed(0, &message(ItemId::new(), "a", Utc::now())).unwrap(),
         );
-        let turn = turn_from_live_file(parse(&live), Path::new("live.jsonl"), Utc::now()).unwrap();
+        let turn = turn_from_live_file(parse(&live), Path::new("live.jsonl")).unwrap();
         assert_eq!(
             turn.status.message.as_deref(),
             Some("Giskard stopped before this turn completed; 1 item recovered")
