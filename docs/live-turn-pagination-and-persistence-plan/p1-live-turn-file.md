@@ -373,8 +373,22 @@ one property the milestone exists to deliver: finishing a turn is a rename.
 
 - **D7. Recovery.** A `live.jsonl` whose thread has no entry in the registry (D4), and whose
   prologue is complete, is a crashed turn. It is readable at once and committed when the thread's
-  next turn starts. A complete prologue is a readable `turn_header` and a `user_input` record; a
-  file without one is a birth that never finished (D2).
+  next turn starts. A complete prologue is two complete lines: birth writes the `turn_header` and
+  the `user_input` record in one write before anything else, so a file with fewer is a birth that
+  never finished (D2). It is judged by shape, never by whether those two records parse: a file
+  past its prologue is a turn, however damaged its first lines are. The shape is this format's:
+  a header declaring a newer format is left alone whatever the file's length (step 3).
+
+  **Best effort.** The file is read like any payload: a record that cannot be read costs that
+  record and is counted. The two records a committed payload cannot do without are handled so
+  that the turn's items still show:
+  - **No readable prompt.** The turn shows a placeholder prompt (`UNREADABLE_PROMPT`, text no user
+    would be taken to have typed, so the turn cannot read as one submitted blank). Recovery writes
+    that placeholder into the file before committing it, since the committed reader fails a
+    payload without a prompt.
+  - **No readable header.** Nothing names the turn, and every route, cursor and index record keys
+    on its id, so this is the one damage that cannot be shown around. The view skips the file and
+    recovery sets it aside (step 3).
 
   **Read view (no writes).** `turn_from_live_file(payload, path)` is one pure function
   shared with the commit below, so committing changes nothing a client has already seen. It builds
@@ -382,8 +396,11 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   - `status: Interrupted`, message `"Giskard stopped before this turn completed; <n> items
     recovered"`;
   - `turn_id`, `mode` and `started_at` from the header. A header without a readable mode reads as
-    `TurnMode::Unknown`. One without `started_at`, which birth always writes, makes the file
-    `Invalid`: it is left alone like a newer format (step 3), never given an invented time;
+    `TurnMode::Unknown`. One without `started_at`, which birth always writes, takes the file's
+    birth time (its modification time where the filesystem records none): the file is created at
+    attach, when the header's time is stamped. A copied or restored file is born after its turn,
+    so the stand-in is never later than the earliest item. The store fills it in, with one stat
+    of the path and only for such a header, so `turn_from_live_file` itself stays pure;
   - `usage` from the last `usage` record, else zero;
   - `model` as the **effective model**: the last `usage` record's model, else the header's, else
     `Unknown`;
@@ -410,8 +427,9 @@ one property the milestone exists to deliver: finishing a turn is a rename.
 
   No read path writes, takes the thread lock, or quarantines. The only lock a read takes is the
   registry's mutex, for the lookup and the `open` (Races). A read-only admin command therefore
-  cannot disturb a turn a running server owns. A file with an incomplete prologue, or one that
-  fails to parse, is skipped by the view, logged at `debug`, and left for recovery. The browser receives an ordinary `Interrupted`
+  cannot disturb a turn a running server owns. A file with an incomplete prologue, one with no
+  readable header, and one that fails to parse (a newer format) are skipped by the view, logged at
+  `debug`, and left for recovery. The browser receives an ordinary `Interrupted`
   `WireTurn`, so neither the wire nor `app.js` changes.
 
   **Commit (the only trigger).** `recover_live_turn` runs under the thread lock. It is called only
@@ -431,10 +449,12 @@ one property the milestone exists to deliver: finishing a turn is a rename.
      the index does not name makes the rename in step 4 fail, and the recovery with it, instead of
      costing the crashed turn its only copy.
   3. A file whose prologue is incomplete is a birth that never finished (D2): delete it, log at
-     `warn`, done. A file that declares a newer format is left alone and logged, as a newer
-     committed payload is. Any other failure to read it does the same. Both are recovery failures,
-     so turns on the thread are refused until a build that reads it runs, or the file is dealt
-     with.
+     `warn`, done. A file past its prologue with no readable header is renamed to
+     `live.jsonl.corrupt-<ts>`, as an unreadable committed payload is, and logged at `error`: its
+     bytes are kept, its turn is not recovered, and the new turn proceeds. A file that declares a
+     newer format is left alone and logged, as a newer committed payload is. Any other failure to
+     read it does the same. Both are recovery failures, so turns on the thread are refused until
+     a build that reads it runs, or the file is dealt with.
   4. Otherwise it builds `turn_from_live_file`, appends the newline guard and the `status` record,
      fsyncs, renames into `turns/`, and appends the index record. The `status` record is skipped
      when the file's last one already is it: an attempt that failed on the rename or the index
@@ -634,6 +654,9 @@ one property the milestone exists to deliver: finishing a turn is a rename.
     - A torn tail costs one record and `skipped_records` is 1.
     - A file whose turn the index already names is deleted. One whose `turns/<turn_id>.jsonl`
       path is occupied but not indexed fails the recovery and stays in place.
+    - A file with no readable header is set aside with its bytes, one with no readable prompt is
+      shown and committed under the placeholder, and a header without `started_at` starts at the
+      file's birth.
     - A file with an incomplete prologue is deleted, and the new turn proceeds. One with format 2 is
       left in place and the recovery fails.
     - An entry for another turn is recovered, and an entry for `incoming` is discarded.

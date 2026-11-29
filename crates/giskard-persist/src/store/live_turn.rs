@@ -537,8 +537,8 @@ impl PersistStore {
             tracing::debug!(path = %path.display(), %error, "cannot read live turn file");
             return None;
         }
-        match crashed_turn_of(&path, &data) {
-            Ok((turn, _)) => Some(turn),
+        match crashed_turn_of(&path, &data).await {
+            Ok(crashed) => crashed.map(|crashed| crashed.turn),
             Err(error) => {
                 tracing::debug!(
                     path = %path.display(),
@@ -558,10 +558,16 @@ impl PersistStore {
     /// restart at index 0 and would collide with the file's slots. Any other entry is dropped and
     /// its file treated as crashed.
     ///
-    /// `Ok(None)` when there is nothing to commit, including a file whose prologue never completed
-    /// (a birth the process died inside, deleted) and a leftover whose turn the index already
-    /// names (deleted). `Err` when the file cannot be recovered, a newer format included: the file is
-    /// left in place and the caller refuses the turn, so a new live file is never born over it.
+    /// The file is read best effort, like any payload: a record that cannot be read costs that
+    /// record, and a prompt that cannot be read is replaced by a placeholder, written into the
+    /// file before it is committed.
+    ///
+    /// `Ok(None)` when there is nothing to commit: no file, a file whose prologue never completed
+    /// (a birth the process died inside, deleted), a leftover whose turn the index already names
+    /// (deleted), and a file past its prologue with no readable header, which cannot name its
+    /// turn and is set aside as `live.jsonl.corrupt-<ts>`. `Err` when the file cannot be
+    /// recovered or moved, a newer format included: it is left in place and the caller refuses
+    /// the turn, so a new live file is never born over it.
     pub async fn recover_live_turn(
         &self,
         project: ProjectId,
@@ -619,20 +625,38 @@ impl PersistStore {
         let Some(data) = data else {
             return Ok(None);
         };
-        let (turn, recorded_status) = match crashed_turn_of(&path, &data) {
-            Ok(crashed) => crashed,
-            // `Corrupt` is a missing prompt or header: the prologue never completed, so the
-            // process died during birth and nothing of the turn was saved.
-            Err(PersistError::Corrupt(reason)) => {
+        let CrashedTurn {
+            turn,
+            recorded_status,
+            prompt_missing,
+        } = match crashed_turn_of(&path, &data).await {
+            Ok(Some(crashed)) => crashed,
+            // The process died during birth: nothing of the turn was saved.
+            Ok(None) => {
                 tracing::warn!(
                     %project,
                     %thread,
                     path = %path.display(),
-                    %reason,
                     action = "recover_live_turn",
                     "live turn file never completed its prologue; deleting it"
                 );
                 remove_file_strict(&path).await?;
+                return Ok(None);
+            }
+            // `Corrupt` is a file past its prologue with no readable header, the one damage that
+            // cannot be read around: nothing names the turn. Its records are set aside, never
+            // deleted, and the thread's next turn may start.
+            Err(PersistError::Corrupt(reason)) => {
+                let quarantined = quarantine_live_file(&path).await?;
+                tracing::error!(
+                    %project,
+                    %thread,
+                    path = %path.display(),
+                    quarantine_path = %quarantined.display(),
+                    %reason,
+                    action = "recover_live_turn",
+                    "live turn file cannot name its turn; set aside, and its turn is not recovered"
+                );
                 return Ok(None);
             }
             Err(error) => {
@@ -646,6 +670,14 @@ impl PersistStore {
                 );
                 return Err(error);
             }
+        };
+        // A prompt the file does not readably hold is written into it as the placeholder the
+        // read view showed, before the file becomes a committed payload: that reader fails a
+        // payload without a prompt, where this one stood in for it.
+        let prompt_repair = if prompt_missing {
+            Some(history::payload_user_input_line(&turn.user_input)?)
+        } else {
+            None
         };
 
         let committed = paths.turn_payload(turn.id);
@@ -684,8 +716,7 @@ impl PersistStore {
                     let (live, turns_dir, target) =
                         (path.clone(), paths.turns_dir(), committed.clone());
                     tokio::task::spawn_blocking(move || {
-                        std::fs::create_dir_all(&turns_dir)?;
-                        rename_noreplace(&live, &target)
+                        finish_crashed_file(&live, prompt_repair.as_deref(), &turns_dir, &target)
                     })
                     .await
                     .map_err(|e| PersistError::Io(e.to_string()))?
@@ -716,12 +747,16 @@ impl PersistStore {
         } else {
             Some(history::payload_status_line(&turn.status)?)
         };
+        let tail = match (prompt_repair, status) {
+            (None, None) => None,
+            (prompt, status) => Some(prompt.unwrap_or_default() + &status.unwrap_or_default()),
+        };
         {
             let live = path.clone();
             let turns_dir = paths.turns_dir();
             let committed = committed.clone();
             tokio::task::spawn_blocking(move || {
-                finish_crashed_file(&live, status.as_deref(), &turns_dir, &committed)
+                finish_crashed_file(&live, tail.as_deref(), &turns_dir, &committed)
             })
             .await
             .map_err(|e| PersistError::Io(e.to_string()))?
@@ -793,13 +828,31 @@ impl PersistStore {
                     continue;
                 }
                 let path = paths.live_turn();
-                let report = match read_payload_strict(&path).await {
-                    Ok(None) => continue,
+                let data = match tokio::fs::read_to_string(&path).await {
+                    Ok(data) => data,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        reports.push(LiveTurnFileReport {
+                            path,
+                            turn_id: None,
+                            items: 0,
+                            error: Some(e.to_string()),
+                        });
+                        continue;
+                    }
+                };
+                let report = match live_payload_of(&path, &data) {
                     Ok(Some(payload)) => LiveTurnFileReport {
                         turn_id: payload.header.as_ref().map(|header| header.turn_id),
                         items: payload.items.len(),
                         error: None,
                         path,
+                    },
+                    Ok(None) => LiveTurnFileReport {
+                        path,
+                        turn_id: None,
+                        items: 0,
+                        error: Some("its prologue never completed".into()),
                     },
                     Err(e) => LiveTurnFileReport {
                         path,
@@ -834,14 +887,17 @@ pub(super) async fn read_turn_payload_of(
         Err(error) => Some(error),
     };
     let live = paths.live_turn();
-    let from_live = match read_payload_strict(&live).await {
-        Ok(Some(mut payload))
-            if payload.header.as_ref().map(|header| header.turn_id) == Some(turn) =>
-        {
-            payload.status = None;
-            Some(payload)
-        }
-        _ => None,
+    let from_live = match tokio::fs::read_to_string(&live).await {
+        Ok(data) => match live_payload_of(&live, &data) {
+            Ok(Some(mut payload))
+                if payload.header.as_ref().map(|header| header.turn_id) == Some(turn) =>
+            {
+                payload.status = None;
+                Some(payload)
+            }
+            _ => None,
+        },
+        Err(_) => None,
     };
     match (from_live, committed_error) {
         (Some(payload), _) => Ok(Some((live, payload))),
@@ -850,7 +906,7 @@ pub(super) async fn read_turn_payload_of(
     }
 }
 
-/// Read and parse a payload file, committed or live, without quarantining it: the caller decides
+/// Read and parse a committed payload without quarantining it: recovery and the commit decide
 /// what to do about a damaged one. `Ok(None)` when nothing is there.
 async fn read_payload_strict(path: &Path) -> Result<Option<TurnPayload>, PersistError> {
     match tokio::fs::read_to_string(path).await {
@@ -961,13 +1017,15 @@ fn create_live_file_with(
     Ok(file)
 }
 
-/// Append the recovered turn's `status` record to its crashed file, unless the file already ends
-/// its status records with that one (`status` is then `None`), fsync, and rename it into `turns/`.
-/// A crash mid-append can have torn the last line, so the record starts on a new line when it
-/// would otherwise merge with it; the torn tail is left as evidence, as an amendment does.
+/// Finish a crashed file into a committed payload: append `tail`, fsync, and rename it into
+/// `turns/`. `tail` is what recovery still has to write, if anything: the placeholder prompt of a
+/// file that lost its own, and the recovered turn's `status` record unless the file already ends
+/// its status records with that one. A crash mid-append can have torn the last line, so the tail
+/// starts on a new line when it would otherwise merge with it; the torn line is left as evidence,
+/// as an amendment does.
 fn finish_crashed_file(
     path: &Path,
-    status: Option<&str>,
+    tail: Option<&str>,
     turns_dir: &Path,
     committed: &Path,
 ) -> std::io::Result<()> {
@@ -976,9 +1034,9 @@ fn finish_crashed_file(
         .read(true)
         .append(true)
         .open(path)?;
-    if let Some(status) = status {
+    if let Some(tail) = tail {
         let len = file.metadata()?.len();
-        let mut buffer = Vec::with_capacity(status.len() + 1);
+        let mut buffer = Vec::with_capacity(tail.len() + 1);
         if len > 0 {
             file.seek(SeekFrom::End(-1))?;
             let mut last = [0u8; 1];
@@ -987,10 +1045,10 @@ fn finish_crashed_file(
                 buffer.push(b'\n');
             }
         }
-        buffer.extend_from_slice(status.as_bytes());
+        buffer.extend_from_slice(tail.as_bytes());
         file.write_all(&buffer)?;
     }
-    // Always, even with nothing to write: the attempt that wrote the record may be the one whose
+    // Always, even with nothing to write: the attempt that wrote the tail may be the one whose
     // fsync failed.
     file.sync_all()?;
     drop(file);
@@ -1021,16 +1079,89 @@ fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::remove_file(from)
 }
 
-/// The `Interrupted` turn a crashed live file's bytes hold: what the read view shows and what
-/// recovery commits, so the two cannot disagree. With it, the file's last `status` record, which
-/// the turn never takes its status from: recovery needs it to know whether its own is written.
-fn crashed_turn_of(path: &Path, data: &str) -> Result<(Turn, Option<TurnStatus>), PersistError> {
-    let payload = history::parse_turn_payload(path, data)?;
+/// What a crashed live file holds, as the read view shows it and recovery commits it.
+struct CrashedTurn {
+    turn: Turn,
+    /// The file's last `status` record, which the turn never takes its status from: recovery
+    /// needs it to know whether its own is already written.
+    recorded_status: Option<TurnStatus>,
+    /// The turn's prompt is the placeholder, which recovery has to write into the file.
+    prompt_missing: bool,
+}
+
+/// Whether a live file holds its whole prologue. Birth writes the `turn_header` and the prompt as
+/// two complete lines in one write, before anything else, so a file with fewer is a birth the
+/// process died inside: nothing of the turn was saved. Judged by shape, never by whether the two
+/// records parse: a file past its prologue is a turn, however damaged its first lines are.
+fn prologue_is_complete(data: &str) -> bool {
+    data.bytes().filter(|byte| *byte == b'\n').count() >= 2
+}
+
+/// Parse a live file's bytes, best effort. `Ok(None)` for a birth that never finished.
+fn live_payload_of(path: &Path, data: &str) -> Result<Option<TurnPayload>, PersistError> {
+    let parsed = history::parse_live_turn_payload(path, data);
+    if !prologue_is_complete(data) {
+        // The two-line prologue is this format's shape. A header declaring a newer format
+        // belongs to a build whose births may look different, so it is still left alone.
+        return match parsed {
+            Err(error @ PersistError::Invalid(_)) => Err(error),
+            _ => Ok(None),
+        };
+    }
+    parsed.map(Some)
+}
+
+/// The `Interrupted` turn a crashed live file's bytes hold: one function for the read view and
+/// for recovery, so the two cannot disagree. `Ok(None)` for a birth that never finished, and
+/// `Corrupt` for a file past its prologue that cannot name its turn.
+async fn crashed_turn_of(path: &Path, data: &str) -> Result<Option<CrashedTurn>, PersistError> {
+    let Some(mut payload) = live_payload_of(path, data)? else {
+        return Ok(None);
+    };
+    if let Some(header) = payload.header.as_mut()
+        && header.started_at.is_none()
+    {
+        let earliest = payload.items.iter().map(|item| item.created_at).min();
+        header.started_at = Some(start_from_file(path, earliest).await?);
+    }
     let recorded_status = payload.status.clone();
-    Ok((
-        history::turn_from_live_file(payload, path)?,
+    let prompt_missing = payload.prompt_missing;
+    Ok(Some(CrashedTurn {
+        turn: history::turn_from_live_file(payload, path)?,
         recorded_status,
-    ))
+        prompt_missing,
+    }))
+}
+
+/// The start of a turn whose header lost its `started_at`, which birth always writes: the file's
+/// birth time, since the file is created when the turn is attached and the header's time stamped
+/// then, or its modification time where the filesystem records no birth. A copied or restored
+/// file is born after its turn ran, so the result is never later than the earliest item.
+///
+/// The one stat a crashed turn can cost, and only for such a header. By path, while a reader's
+/// bytes came from a handle: the two differ only for a read racing the recovery that moves the
+/// file, and such a read may already miss the turn once.
+async fn start_from_file(
+    path: &Path,
+    earliest_item: Option<DateTime<Utc>>,
+) -> Result<DateTime<Utc>, PersistError> {
+    let born = tokio::fs::metadata(path)
+        .await
+        .and_then(|meta| meta.created().or_else(|_| meta.modified()))
+        .map(DateTime::<Utc>::from)
+        .map_err(|e| PersistError::Io(format!("{}: {e}", path.display())))?;
+    Ok(earliest_item.map_or(born, |earliest| earliest.min(born)))
+}
+
+/// Set a live file aside as `live.jsonl.corrupt-<ts>`, as an unreadable committed payload is:
+/// the bytes stay on disk for inspection and the path is free for the thread's next turn.
+async fn quarantine_live_file(path: &Path) -> Result<PathBuf, PersistError> {
+    let ts = Utc::now().format("%Y%m%dT%H%M%S");
+    let quarantined = PathBuf::from(format!("{}.corrupt-{ts}", path.display()));
+    tokio::fs::rename(path, &quarantined)
+        .await
+        .map_err(|e| PersistError::Io(format!("{}: {e}", path.display())))?;
+    Ok(quarantined)
 }
 
 /// Delete a live file this process wrote, best effort: the turn is committed whole either way,
@@ -1781,17 +1912,23 @@ mod tests {
         fixture.crash().await;
         let path = fixture.paths().await.live_turn();
         let header = fixture.live_bytes().await.unwrap();
-        tokio::fs::write(&path, header.lines().next().unwrap())
-            .await
-            .unwrap();
-        assert!(
-            store
-                .load_all_turns(project, thread)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(path.exists(), "a read never deletes");
+        let mut lines = header.lines();
+        let (header_line, prompt_line) = (lines.next().unwrap(), lines.next().unwrap());
+        // The same birth cut at each point: inside the header, and inside the prompt.
+        for unfinished in [
+            header_line.to_owned(),
+            format!("{header_line}\n{}", &prompt_line[..20]),
+        ] {
+            tokio::fs::write(&path, unfinished).await.unwrap();
+            assert!(
+                store
+                    .load_all_turns(project, thread)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(path.exists(), "a read never deletes");
+        }
     }
 
     /// The lookup and the open are one step under the registry's mutex: while a reader holds it, a
@@ -2051,6 +2188,183 @@ mod tests {
         assert!(fixture.recover(None).await.unwrap().is_none());
         assert!(logs_contain("never completed its prologue"));
         assert!(fixture.live_bytes().await.is_none());
+
+        // A whole header and a prompt cut short is the same unfinished birth: the prologue is one
+        // write, and nothing after it exists yet. It is deleted, not set aside.
+        let mut lines = bytes.lines();
+        let torn = format!(
+            "{}\n{}",
+            lines.next().unwrap(),
+            &lines.next().unwrap()[..20]
+        );
+        tokio::fs::write(paths.live_turn(), torn).await.unwrap();
+        assert!(fixture.recover(None).await.unwrap().is_none());
+        assert!(fixture.live_bytes().await.is_none());
+        assert!(std::fs::read_dir(paths.dir()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("corrupt")
+        }));
+    }
+
+    /// A file past its prologue whose header cannot be read cannot name its turn, so nothing can
+    /// show it. Recovery sets it aside with every byte, never deletes it, and the thread's next
+    /// turn starts.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_file_that_lost_its_header_is_set_aside_not_deleted() {
+        let fixture = Fixture::new().await;
+        let turn = crashed(&fixture).await;
+        let paths = fixture.paths().await;
+        let damaged =
+            fixture
+                .live_bytes()
+                .await
+                .unwrap()
+                .replacen(&turn.id.to_string(), "not-a-turn-id", 1);
+        tokio::fs::write(paths.live_turn(), &damaged).await.unwrap();
+
+        assert!(
+            fixture
+                .store
+                .load_all_turns(fixture.project, fixture.thread)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fixture.live_bytes().await.as_deref(),
+            Some(damaged.as_str())
+        );
+
+        assert!(fixture.recover(None).await.unwrap().is_none());
+        assert!(logs_contain("live turn file cannot name its turn"));
+        assert!(fixture.live_bytes().await.is_none());
+        let aside: Vec<_> = std::fs::read_dir(paths.dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("live.jsonl.corrupt-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), damaged);
+
+        let next = self::turn(vec![]);
+        assert_eq!(fixture.begin(&next).await, LiveTurnOutcome::Begun);
+    }
+
+    /// A file whose prompt record cannot be read still shows its turn, under a placeholder
+    /// prompt, and commits as shown: recovery writes the placeholder into the file, since a
+    /// committed payload without a prompt fails to read.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_file_that_lost_its_prompt_is_shown_and_committed_with_a_placeholder() {
+        let fixture = Fixture::new().await;
+        let (store, project, thread) = (&fixture.store, fixture.project, fixture.thread);
+        let turn = crashed(&fixture).await;
+        let paths = fixture.paths().await;
+        let mut lines: Vec<String> = fixture
+            .live_bytes()
+            .await
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines[1] = r#"{"kind":"user_input","user_input":{"a_later_shape":true}}"#.into();
+        tokio::fs::write(paths.live_turn(), lines.join("\n") + "\n")
+            .await
+            .unwrap();
+        let placeholder = UserInput::text(history::UNREADABLE_PROMPT);
+
+        let shown = store.load_all_turns(project, thread).await.unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, turn.id);
+        assert_eq!(shown[0].user_input, placeholder);
+        assert_eq!(shown[0].items, turn.items);
+        assert_eq!(shown[0].skipped_records, 1);
+        let (page, _) = store.load_history(project, thread, None, 10).await.unwrap();
+        assert_eq!(page[0].user_input, placeholder);
+        assert_eq!(page[0].items.len(), 2);
+
+        // A refused attempt writes the placeholder once, like the status record.
+        tokio::fs::create_dir_all(paths.turn_payload(turn.id))
+            .await
+            .unwrap();
+        assert!(fixture.recover(None).await.is_err());
+        let after_first = fixture.live_bytes().await.unwrap();
+        assert!(fixture.recover(None).await.is_err());
+        assert_eq!(
+            fixture.live_bytes().await.as_deref(),
+            Some(after_first.as_str())
+        );
+        tokio::fs::remove_dir(paths.turn_payload(turn.id))
+            .await
+            .unwrap();
+
+        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        assert_eq!(recovered.turn_id, turn.id);
+        assert_eq!(recovered.items, 2);
+        // A fresh store reads the committed payload from disk, through the strict reader.
+        let restarted = PersistStore::new(fixture._tmp.path().to_path_buf());
+        let committed = restarted.load_all_turns(project, thread).await.unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].user_input, placeholder);
+        assert_eq!(committed[0].items, turn.items);
+        assert_eq!(committed[0].status, shown[0].status);
+        assert!(paths.turn_payload(turn.id).exists(), "not quarantined");
+    }
+
+    /// A header that lost its `started_at` takes the file's birth time, stable from one read to
+    /// the next and the same in the committed record, and never later than the earliest item.
+    #[tokio::test]
+    async fn a_header_without_a_start_time_starts_at_the_files_birth() {
+        let fixture = Fixture::new().await;
+        let (store, project, thread) = (&fixture.store, fixture.project, fixture.thread);
+        let paths = fixture.paths().await;
+        let turn_id = TurnId::new();
+        let prologue = format!(
+            "{}\n{}",
+            serde_json::json!({ "kind": "turn_header", "format": 1, "turn_id": turn_id }),
+            history::payload_user_input_line(&UserInput::text("go")).unwrap()
+        );
+        let before = Utc::now() - chrono::Duration::seconds(5);
+        tokio::fs::write(paths.live_turn(), &prologue)
+            .await
+            .unwrap();
+
+        let first = store.load_all_turns(project, thread).await.unwrap();
+        assert_eq!(first[0].id, turn_id);
+        assert!(first[0].started_at >= before && first[0].started_at <= Utc::now());
+        // An append moves the file's modification time, not its birth.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let old = message("long ago", at("2026-10-19T09:01:00Z"));
+        let mut grown = prologue.clone();
+        grown.push_str(&history::payload_usage_line(&TokenUsage::new(1, 1), None).unwrap());
+        tokio::fs::write(paths.live_turn(), &grown).await.unwrap();
+        let second = store.load_all_turns(project, thread).await.unwrap();
+        if std::fs::metadata(paths.live_turn())
+            .unwrap()
+            .created()
+            .is_ok()
+        {
+            assert_eq!(second[0].started_at, first[0].started_at);
+        }
+
+        // With an item older than the file, as after a restore, the item bounds the start.
+        grown.push_str(&history::payload_item_line_indexed(0, &old).unwrap());
+        tokio::fs::write(paths.live_turn(), &grown).await.unwrap();
+        let third = store.load_all_turns(project, thread).await.unwrap();
+        assert_eq!(third[0].started_at, old.created_at);
+
+        fixture.recover(None).await.unwrap().unwrap();
+        let records = store.load_turn_records(project, thread).await.unwrap();
+        assert_eq!(records[0].started_at, old.created_at);
     }
 
     /// A newer format, or a disk that will not take the rename, fails the recovery and leaves the
@@ -2102,6 +2416,28 @@ mod tests {
                 .await
                 .unwrap()
                 .contains(r#""format":2"#)
+        );
+
+        // Even a newer-format file of one line, which in this format would be an unfinished
+        // birth to delete: a later build's prologue may be shaped differently.
+        let header_only = format!(
+            "{}\n",
+            bytes
+                .replacen(r#""format":1"#, r#""format":2"#, 1)
+                .lines()
+                .next()
+                .unwrap()
+        );
+        tokio::fs::write(paths.live_turn(), &header_only)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fixture.recover(None).await,
+            Err(PersistError::Invalid(_))
+        ));
+        assert_eq!(
+            fixture.live_bytes().await.as_deref(),
+            Some(header_only.as_str())
         );
     }
 
