@@ -436,7 +436,9 @@ one property the milestone exists to deliver: finishing a turn is a rename.
      so turns on the thread are refused until a build that reads it runs, or the file is dealt
      with.
   4. Otherwise it builds `turn_from_live_file`, appends the newline guard and the `status` record,
-     fsyncs, renames into `turns/`, and appends the index record. This goes through the
+     fsyncs, renames into `turns/`, and appends the index record. The `status` record is skipped
+     when the file's last one already is it: an attempt that failed on the rename or the index
+     append left it there, and retries must not pile up copies. This goes through the
      `_unlocked(recency)` half of `append_turn_with_diffs_and_update_aggregates` with
      `ThreadRecency::RestoreActivity(completed_at)`, the repair rule of §5.4: a thread that died days
      ago does not jump to the top of the list. If the index append fails after the rename, the file
