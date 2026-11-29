@@ -28,6 +28,9 @@ version = "0.10"
 [dependencies.rpassword]
 version = "7"
 
+[dev-dependencies]
+tracing-test = { workspace = true }
+
 [[bin]]
 name = "giskard-admin"
 path = "src/bin/giskard_admin.rs"

@@ -17,8 +17,9 @@ use giskard_core::PersistError;
 use giskard_core::diff::{CapturedDiffContent, CapturedDiffRecord, FileDiff};
 use giskard_core::ids::{DiffId, ItemId, ThreadId, TurnId};
 use giskard_core::item::{Item, ItemPayload};
+use giskard_core::model::ModelRef;
 use giskard_core::token::TokenUsage;
-use giskard_core::turn::{Turn, TurnMode, TurnModel, TurnStatus};
+use giskard_core::turn::{Turn, TurnMode, TurnModel, TurnStatus, TurnStatusKind};
 use giskard_core::user_input::{AttachmentKind, UserInput};
 
 use crate::layout::{HISTORY_FORMAT, TURN_PAYLOAD_FORMAT};
@@ -124,6 +125,15 @@ enum PayloadLine<'a> {
     TurnHeader {
         format: u32,
         turn_id: TurnId,
+        /// The three fields below are written only into a live turn file, where they stand in for
+        /// the index record a crash may prevent (see [`PayloadHeader`]). `skip_serializing_if`
+        /// keeps every header the whole-file writer produces byte-identical to before they existed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<&'a TurnModel>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<TurnMode>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
     },
     UserInput {
         user_input: &'a UserInput,
@@ -143,13 +153,68 @@ enum PayloadLine<'a> {
         index: usize,
         diff: &'a FileDiff,
     },
+    /// Only ever written into a live turn file, once per usage update; see [`PayloadUsage`].
+    Usage {
+        usage: &'a TokenUsage,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<&'a ModelRef>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct PayloadTurnHeader {
     format: u32,
-    #[allow(dead_code)]
     turn_id: TurnId,
+    /// The live-only fields are read as raw JSON and parsed one by one in [`parse_turn_payload`],
+    /// so a value this build cannot read costs that field and never the record. Losing the record
+    /// would also lose the format check and the turn id, the two things every reader needs from it.
+    /// `TurnMode` and `TurnModel` are closed shapes a later build may extend.
+    #[serde(default)]
+    model: Option<serde_json::Value>,
+    #[serde(default)]
+    mode: Option<serde_json::Value>,
+    #[serde(default)]
+    started_at: Option<serde_json::Value>,
+}
+
+/// What a payload's `turn_header` record says about its turn beyond its format.
+///
+/// A **recovery input**, never an authority. A committed payload is described by its index
+/// record, which is the sole source of `model`, `mode` and `started_at` for a turn the index
+/// references: [`TurnRecord::into_turn`] must never read this. The three optional fields are
+/// written only into a live turn file, so that a turn the process died inside can be reassembled
+/// without the index record a crash prevented ([`turn_from_live_file`]). A header that survives
+/// into a committed file through the commit's rename is redundant and ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadHeader {
+    pub turn_id: TurnId,
+    pub model: Option<TurnModel>,
+    pub mode: Option<TurnMode>,
+    pub started_at: Option<DateTime<Utc>>,
+}
+
+/// The last `usage` record of a live turn file: the turn's token usage so far.
+///
+/// A **recovery input**, like [`PayloadHeader`], and interim by nature: a committed turn's usage
+/// is the completion event's, carried by its index record, so nothing reads this once one exists.
+/// `model` is the model the forwarder had *resolved* for the turn when it wrote the record, after
+/// its adoption rules ran, not the one the usage event named. That makes the last record's model
+/// exactly what the index record would have carried.
+///
+/// # Superseded records stay in committed payloads, by design
+///
+/// A live file gets one `usage` record per usage update, roughly one per model request, and only
+/// the last is ever read. The commit finishes the live file by renaming it into `turns/` rather
+/// than rewriting it, so every earlier `usage` record remains in the committed payload: about 100
+/// bytes of dead weight per model request, read by nothing once the index record exists. A build
+/// that predates this kind logs one "skipping unknown record kind" warning per such line when it
+/// reads the turn. Both are accepted: dropping them would mean a rewrite at commit, which is
+/// exactly what the rename exists to avoid.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PayloadUsage {
+    pub usage: TokenUsage,
+    #[serde(default)]
+    pub model: Option<ModelRef>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -196,6 +261,11 @@ pub struct TurnPayload {
     /// each one is logged with its line and error, and this is what a reader can carry to a
     /// browser without letting an error string of unbounded length onto the wire.
     pub skipped_records: u32,
+    /// The file's last readable `turn_header`, if any. A recovery input: see [`PayloadHeader`].
+    pub header: Option<PayloadHeader>,
+    /// The file's last readable `usage` record, if any. Only a live turn file has one. A recovery
+    /// input: see [`PayloadUsage`].
+    pub usage: Option<PayloadUsage>,
 }
 
 impl HistoryHeader {
@@ -321,26 +391,71 @@ pub fn payload_file_bytes_with_diffs(
 ) -> Result<Vec<u8>, PersistError> {
     let projected = turn_with_inline_diffs(turn, captured)?;
     let turn = &projected;
-    let mut out = line_of(&PayloadLine::TurnHeader {
-        format: TURN_PAYLOAD_FORMAT,
-        turn_id: turn.id,
-    })?;
-    out.push_str(&line_of(&PayloadLine::UserInput {
-        user_input: &turn.user_input,
-    })?);
-    out.push_str(&line_of(&PayloadLine::Status {
-        status: &turn.status,
-    })?);
+    let mut out = header_line(turn.id, None)?;
+    out.push_str(&user_input_line(&turn.user_input)?);
+    out.push_str(&payload_status_line(&turn.status)?);
     for (index, item) in turn.items.iter().enumerate() {
-        out.push_str(&line_of(&PayloadLine::Item {
-            index: Some(index),
-            item,
-        })?);
+        out.push_str(&payload_item_line_indexed(index, item)?);
     }
-    for (index, diff) in turn.diffs.iter().enumerate() {
-        out.push_str(&line_of(&PayloadLine::Diff { index, diff })?);
-    }
+    out.push_str(&diff_lines(&turn.diffs)?);
     Ok(out.into_bytes())
+}
+
+/// The first two records of a live turn file: a `turn_header` carrying the turn's model, mode and
+/// start time, and the prompt.
+///
+/// Written in one `write_all` and fsynced when the forwarder attaches to the turn, into a file
+/// created for it and only if none exists. From then on the file is only extended, one record at a
+/// time, exactly like an amended payload. A crash before the prologue is complete leaves a file
+/// that is not a turn yet: readers ignore it and recovery deletes it. The header's extra fields are recovery inputs (see
+/// [`PayloadHeader`]), present because a crash can leave a live file with no index record to
+/// carry them.
+pub fn live_turn_prologue(
+    turn_id: TurnId,
+    user_input: &UserInput,
+    model: &TurnModel,
+    mode: TurnMode,
+    started_at: DateTime<Utc>,
+) -> Result<Vec<u8>, PersistError> {
+    let mut out = header_line(turn_id, Some((model, mode, started_at)))?;
+    out.push_str(&user_input_line(user_input)?);
+    Ok(out.into_bytes())
+}
+
+fn header_line(
+    turn_id: TurnId,
+    live: Option<(&TurnModel, TurnMode, DateTime<Utc>)>,
+) -> Result<String, PersistError> {
+    line_of(&PayloadLine::TurnHeader {
+        format: TURN_PAYLOAD_FORMAT,
+        turn_id,
+        model: live.map(|(model, _, _)| model),
+        mode: live.map(|(_, mode, _)| mode),
+        started_at: live.map(|(_, _, started_at)| started_at),
+    })
+}
+
+fn user_input_line(user_input: &UserInput) -> Result<String, PersistError> {
+    line_of(&PayloadLine::UserInput { user_input })
+}
+
+/// One `status` record. The whole-file writer puts it third; a live turn file gets it appended
+/// when the turn commits, since only then is the outcome known.
+pub fn payload_status_line(status: &TurnStatus) -> Result<String, PersistError> {
+    line_of(&PayloadLine::Status { status })
+}
+
+/// One `item` record at display position `index`: what the whole-file writer emits per item, and
+/// what a live turn file appends per completion. A repeat completion carries the same index and
+/// folds into its slot.
+///
+/// The item must already carry its diff bodies inline (see [`item_with_inline_diffs`]): a
+/// descriptor written to disk resolves to nothing once the runtime that held its body is gone.
+pub fn payload_item_line_indexed(index: usize, item: &Item) -> Result<String, PersistError> {
+    line_of(&PayloadLine::Item {
+        index: Some(index),
+        item,
+    })
 }
 
 /// One `item` record for appending to a payload file that already exists.
@@ -350,6 +465,37 @@ pub fn payload_file_bytes_with_diffs(
 /// the end of the file, so folding it by file order would drop it to the bottom of the turn.
 pub fn payload_item_line(item: &Item) -> Result<String, PersistError> {
     line_of(&PayloadLine::Item { index: None, item })
+}
+
+/// One `usage` record for a live turn file. `model` is the model the turn has resolved to, not the
+/// one the usage event named; see [`PayloadUsage`].
+pub fn payload_usage_line(
+    usage: &TokenUsage,
+    model: Option<&ModelRef>,
+) -> Result<String, PersistError> {
+    line_of(&PayloadLine::Usage { usage, model })
+}
+
+/// The `diff` records of a turn, bodies inline, as the whole-file writer emits them: what a live
+/// turn file gets appended when the turn commits.
+pub fn payload_diff_lines(
+    turn: &Turn,
+    captured: &[CapturedDiffRecord],
+) -> Result<String, PersistError> {
+    let contents = contents_by_id(captured);
+    let mut diffs = turn.diffs.clone();
+    for diff in &mut diffs {
+        inline_turn_diff(diff, &contents)?;
+    }
+    diff_lines(&diffs)
+}
+
+fn diff_lines(diffs: &[FileDiff]) -> Result<String, PersistError> {
+    let mut out = String::new();
+    for (index, diff) in diffs.iter().enumerate() {
+        out.push_str(&line_of(&PayloadLine::Diff { index, diff })?);
+    }
+    Ok(out)
 }
 
 /// Reconstruct the unchanged format-1 representation from a bounded runtime projection.
@@ -362,40 +508,71 @@ pub(crate) fn turn_with_inline_diffs(
     captured: &[CapturedDiffRecord],
 ) -> Result<Turn, PersistError> {
     let mut projected = turn.clone();
-    let contents: HashMap<DiffId, CapturedDiffContent> = captured
-        .iter()
-        .map(|record| (record.id.clone(), record.content.clone()))
-        .collect();
+    let contents = contents_by_id(captured);
     for item in &mut projected.items {
-        if let ItemPayload::FileChange { changes, .. } = &mut item.payload {
-            for change in changes {
-                if let Some(descriptor) = change.captured_diff.take() {
-                    let Some(CapturedDiffContent::Unified { text }) = contents.get(&descriptor.id)
-                    else {
-                        return Err(PersistError::Invalid(format!(
-                            "diff descriptor {} has no unified content",
-                            descriptor.id
-                        )));
-                    };
-                    change.diff = Some(text.clone());
-                }
+        inline_item_diffs(item, &contents)?;
+    }
+    for diff in &mut projected.diffs {
+        inline_turn_diff(diff, &contents)?;
+    }
+    Ok(projected)
+}
+
+/// One item with its file-change diff bodies put back inline: the projection
+/// `turn_with_inline_diffs` applies to every item at commit, for a live turn file that writes
+/// each item as it completes. `captured` needs to hold only this item's records.
+pub fn item_with_inline_diffs(
+    item: &Item,
+    captured: &[CapturedDiffRecord],
+) -> Result<Item, PersistError> {
+    let mut item = item.clone();
+    inline_item_diffs(&mut item, &contents_by_id(captured))?;
+    Ok(item)
+}
+
+fn contents_by_id(captured: &[CapturedDiffRecord]) -> HashMap<&DiffId, &CapturedDiffContent> {
+    captured
+        .iter()
+        .map(|record| (&record.id, &record.content))
+        .collect()
+}
+
+fn inline_item_diffs(
+    item: &mut Item,
+    contents: &HashMap<&DiffId, &CapturedDiffContent>,
+) -> Result<(), PersistError> {
+    if let ItemPayload::FileChange { changes, .. } = &mut item.payload {
+        for change in changes {
+            if let Some(descriptor) = change.captured_diff.take() {
+                let Some(CapturedDiffContent::Unified { text }) = contents.get(&descriptor.id)
+                else {
+                    return Err(PersistError::Invalid(format!(
+                        "diff descriptor {} has no unified content",
+                        descriptor.id
+                    )));
+                };
+                change.diff = Some(text.clone());
             }
         }
     }
-    for diff in &mut projected.diffs {
-        if let Some(descriptor) = diff.captured.take() {
-            let Some(CapturedDiffContent::Structured { diff: content }) =
-                contents.get(&descriptor.id)
-            else {
-                return Err(PersistError::Invalid(format!(
-                    "diff descriptor {} has no structured content",
-                    descriptor.id
-                )));
-            };
-            *diff = content.clone();
-        }
+    Ok(())
+}
+
+fn inline_turn_diff(
+    diff: &mut FileDiff,
+    contents: &HashMap<&DiffId, &CapturedDiffContent>,
+) -> Result<(), PersistError> {
+    if let Some(descriptor) = diff.captured.take() {
+        let Some(CapturedDiffContent::Structured { diff: content }) = contents.get(&descriptor.id)
+        else {
+            return Err(PersistError::Invalid(format!(
+                "diff descriptor {} has no structured content",
+                descriptor.id
+            )));
+        };
+        *diff = content.clone();
     }
-    Ok(projected)
+    Ok(())
 }
 
 /// Derive lazy content records from a format-1 turn whose full bodies are inline.
@@ -550,6 +727,9 @@ pub fn parse_history_index(path: &Path, data: &str) -> Result<Vec<TurnRecord>, P
 ///   Last-wins because a late `status` is the amendment case this format is meant to absorb; the
 ///   warning because nothing today writes a payload file twice, so a duplicate is a corruption
 ///   signal and must not vanish silently.
+/// - **`usage`** folds last-wins **silently**. Only a live turn file carries it, one record per
+///   usage update, so repetition is how it is written. Like the header's live-only fields it is a
+///   recovery input, surfaced in [`TurnPayload::usage`] and never part of a committed turn.
 ///
 /// The history index folds turn records *last*-wins, which answers a different question — which
 /// record describes the bytes now on disk after an amendment — and does not arise inside a payload
@@ -578,7 +758,8 @@ pub fn parse_turn_payload(path: &Path, data: &str) -> Result<TurnPayload, Persis
     let mut item_slots: HashMap<ItemId, usize> = HashMap::new();
     let mut diffs: Vec<(usize, FileDiff)> = Vec::new();
     let mut diff_slots: HashMap<PathBuf, usize> = HashMap::new();
-    let mut header_seen = false;
+    let mut header: Option<PayloadHeader> = None;
+    let mut usage: Option<PayloadUsage> = None;
     let mut diff_contents = HashMap::new();
 
     /// Deserialize one record of a known kind, or skip it: a record whose shape this build cannot
@@ -637,12 +818,12 @@ pub fn parse_turn_payload(path: &Path, data: &str) -> Result<TurnPayload, Persis
 
         match record_kind(&value) {
             Some("turn_header") => {
-                let header: PayloadTurnHeader =
+                let record: PayloadTurnHeader =
                     record_or_skip!(PayloadTurnHeader, value, "turn_header", i + 1);
                 // A payload newer than this build understands fails **that one turn**; the index
                 // and every other turn stay readable. That containment is the point of per-file
                 // headers.
-                if header_seen {
+                if header.is_some() {
                     tracing::warn!(
                         path = %path.display(),
                         line = i + 1,
@@ -650,14 +831,40 @@ pub fn parse_turn_payload(path: &Path, data: &str) -> Result<TurnPayload, Persis
                         "duplicate singleton record in turn payload; the last one wins"
                     );
                 }
-                if header.format > TURN_PAYLOAD_FORMAT {
+                if record.format > TURN_PAYLOAD_FORMAT {
                     return Err(PersistError::Invalid(format!(
                         "{}: turn payload format {} is newer than this build understands ({TURN_PAYLOAD_FORMAT})",
                         path.display(),
-                        header.format
+                        record.format
                     )));
                 }
-                header_seen = true;
+                /// Parse one optional header field, or drop it with a warning.
+                fn lenient<T: serde::de::DeserializeOwned>(
+                    path: &Path,
+                    line: usize,
+                    field: &'static str,
+                    value: Option<serde_json::Value>,
+                ) -> Option<T> {
+                    match serde_json::from_value(value?) {
+                        Ok(parsed) => Some(parsed),
+                        Err(e) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                line,
+                                field,
+                                error = %e,
+                                "ignoring unreadable turn_header field"
+                            );
+                            None
+                        }
+                    }
+                }
+                header = Some(PayloadHeader {
+                    turn_id: record.turn_id,
+                    model: lenient(path, i + 1, "model", record.model),
+                    mode: lenient(path, i + 1, "mode", record.mode),
+                    started_at: lenient(path, i + 1, "started_at", record.started_at),
+                });
             }
             Some("user_input") => {
                 let record: PayloadUserInput =
@@ -667,6 +874,12 @@ pub fn parse_turn_payload(path: &Path, data: &str) -> Result<TurnPayload, Persis
             Some("status") => {
                 let record: PayloadStatus = record_or_skip!(PayloadStatus, value, "status", i + 1);
                 set_singleton!(status, record.status, i + 1);
+            }
+            // Last-wins like the singletons, but silently: a live turn file appends one per usage
+            // update, so a repeat is the normal case rather than a corruption signal.
+            Some("usage") => {
+                let record: PayloadUsage = record_or_skip!(PayloadUsage, value, "usage", i + 1);
+                usage = Some(record);
             }
             Some("item") => {
                 let record: PayloadItem = record_or_skip!(PayloadItem, value, "item", i + 1);
@@ -713,7 +926,7 @@ pub fn parse_turn_payload(path: &Path, data: &str) -> Result<TurnPayload, Persis
         }
     }
 
-    if !header_seen {
+    if header.is_none() {
         tracing::warn!(
             path = %path.display(),
             "turn payload has no header; reading it as the current format"
@@ -826,6 +1039,8 @@ pub fn parse_turn_payload(path: &Path, data: &str) -> Result<TurnPayload, Persis
         diffs: diffs.into_iter().map(|(_, diff)| diff).collect(),
         diff_contents,
         skipped_records,
+        header,
+        usage,
     })
 }
 
@@ -860,6 +1075,82 @@ pub async fn read_turn_payload(path: &Path) -> Result<Option<TurnPayload>, Persi
             Err(e)
         }
     }
+}
+
+// ---- live.jsonl ----
+
+/// The model a live turn file says its turn ran on: the last `usage` record's model, else the
+/// header's, else `Unknown`.
+///
+/// The last `usage` record wins because each one carries the model the forwarder had resolved by
+/// then, after its adoption rules ran. An external turn legitimately replaces the model it was
+/// attached with, so the header's model is only the starting guess.
+pub fn effective_model(payload: &TurnPayload) -> TurnModel {
+    if let Some(model) = payload.usage.as_ref().and_then(|usage| usage.model.clone()) {
+        return TurnModel::Known(model);
+    }
+    payload
+        .header
+        .as_ref()
+        .and_then(|header| header.model.clone())
+        .unwrap_or(TurnModel::Unknown)
+}
+
+/// The `Interrupted` turn a live turn file holds when no running writer owns it: a turn the
+/// process died inside.
+///
+/// One pure function serves both the read view, which shows the turn before anything is written,
+/// and recovery, which commits it. Committing therefore changes nothing a client has already seen.
+/// It never reads the clock, so neither does the turn's timeline:
+///
+/// - `started_at` comes from the header, and `file_mtime` stands in only for a header without one,
+///   which only a hand-edited file can produce.
+/// - `completed_at` is the latest `created_at` among the items, never earlier than `started_at`.
+///   The harness adapters stamp `created_at` when they build the completed item, so this is close
+///   to the last completion the file recorded. The wall clock at recovery would instead make a
+///   thread that died days ago look recent.
+///
+/// Usage is the last `usage` record's, else zero; the model is [`effective_model`]. A file with no
+/// readable header cannot name its turn and is `Corrupt`, like one that lost its prompt.
+pub fn turn_from_live_file(
+    payload: TurnPayload,
+    path: &Path,
+    file_mtime: DateTime<Utc>,
+) -> Result<Turn, PersistError> {
+    let Some(header) = payload.header.clone() else {
+        return Err(PersistError::Corrupt(format!(
+            "{}: live turn file has no turn_header record",
+            path.display()
+        )));
+    };
+    let model = effective_model(&payload);
+    let started_at = header.started_at.unwrap_or(file_mtime);
+    let completed_at = payload
+        .items
+        .iter()
+        .map(|item| item.created_at)
+        .max()
+        .map_or(started_at, |latest| latest.max(started_at));
+    let recovered = payload.items.len();
+    Ok(Turn {
+        id: header.turn_id,
+        user_input: payload.user_input,
+        items: payload.items,
+        model,
+        mode: header.mode.unwrap_or(TurnMode::Unknown),
+        status: TurnStatus {
+            kind: TurnStatusKind::Interrupted,
+            message: Some(format!(
+                "Giskard stopped before this turn completed; {recovered} {} recovered",
+                if recovered == 1 { "item" } else { "items" }
+            )),
+        },
+        usage: payload.usage.map(|usage| usage.usage).unwrap_or_default(),
+        diffs: payload.diffs,
+        started_at,
+        completed_at: Some(completed_at),
+        skipped_records: payload.skipped_records,
+    })
 }
 
 #[cfg(test)]
@@ -1253,5 +1544,587 @@ mod amendment_tests {
             parse_turn_payload(Path::new("turn.jsonl"), &stripped),
             Err(PersistError::Corrupt(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod live_turn_tests {
+    use super::*;
+    use giskard_core::item::FileChangeEntry;
+    use giskard_core::item::FileChangeKind;
+    use giskard_core::turn::Mode;
+    use tracing_test::traced_test;
+
+    fn at(rfc3339: &str) -> DateTime<Utc> {
+        rfc3339.parse().unwrap()
+    }
+
+    fn model(name: &str) -> ModelRef {
+        ModelRef {
+            provider: "openai".into(),
+            model: name.into(),
+            reasoning_effort: None,
+        }
+    }
+
+    fn message(id: ItemId, text: &str, created_at: DateTime<Utc>) -> Item {
+        Item {
+            id,
+            harness_item_id: format!("harness-{id}"),
+            payload: ItemPayload::AgentMessage { text: text.into() },
+            created_at,
+        }
+    }
+
+    fn command(id: ItemId, status: &str, created_at: DateTime<Utc>) -> Item {
+        let completed = status == "completed";
+        Item {
+            id,
+            harness_item_id: format!("harness-{id}"),
+            payload: ItemPayload::CommandExecution {
+                description: None,
+                command: "cargo test".into(),
+                cwd: "/tmp/project".into(),
+                output: if completed {
+                    "all passed".into()
+                } else {
+                    String::new()
+                },
+                output_truncated: false,
+                output_original_bytes: None,
+                output_original_lines: None,
+                exit_code: completed.then_some(0),
+                status: Some(status.into()),
+                process_id: None,
+                duration_ms: completed.then_some(5),
+            },
+            created_at,
+        }
+    }
+
+    /// A file change as the forwarder holds it: the body already moved into runtime storage, the
+    /// item carrying only its descriptor.
+    fn captured_file_change(id: ItemId, created_at: DateTime<Utc>) -> (Item, CapturedDiffRecord) {
+        let (descriptor, record) = giskard_core::capture_unified_diff(
+            "src/lib.rs".into(),
+            FileChangeKind::Modified,
+            Some(id),
+            "@@ -1 +1 @@\n-old\n+new\n".into(),
+        );
+        let item = Item {
+            id,
+            harness_item_id: format!("harness-{id}"),
+            payload: ItemPayload::FileChange {
+                path: "src/lib.rs".into(),
+                change: FileChangeKind::Modified,
+                changes: vec![FileChangeEntry {
+                    path: "src/lib.rs".into(),
+                    change: FileChangeKind::Modified,
+                    diff: None,
+                    captured_diff: Some(descriptor),
+                }],
+                status: Some("completed".into()),
+            },
+            created_at,
+        };
+        (item, record)
+    }
+
+    fn parse(data: &str) -> TurnPayload {
+        parse_turn_payload(Path::new("live.jsonl"), data).unwrap()
+    }
+
+    /// The whole-file writer was rebuilt over the shared line helpers; its bytes must not move. The
+    /// literal was captured from the writer before that change.
+    #[test]
+    fn the_whole_file_writer_is_byte_identical_to_before() {
+        let started = at("2026-10-19T09:14:02Z");
+        let turn = Turn {
+            id: "01KAAAAAAAAAAAAAAAAAAAAAAA".parse().unwrap(),
+            user_input: UserInput::text("run it"),
+            items: vec![Item {
+                id: "01KBBBBBBBBBBBBBBBBBBBBBBB".parse().unwrap(),
+                harness_item_id: "harness-1".into(),
+                payload: ItemPayload::AgentMessage {
+                    text: "done".into(),
+                },
+                created_at: started,
+            }],
+            model: TurnModel::Known(model("gpt-5.5")),
+            mode: TurnMode::Known(Mode::Build),
+            status: TurnStatus {
+                kind: TurnStatusKind::Completed,
+                message: Some("ok".into()),
+            },
+            usage: TokenUsage::new(1, 2),
+            diffs: vec![FileDiff {
+                path: "".into(),
+                change: FileChangeKind::Modified,
+                old_text: None,
+                new_text: Some("@@ -1 +1 @@\n-a\n+b\n".into()),
+                hunks: vec![],
+                binary: false,
+                captured: None,
+            }],
+            started_at: started,
+            completed_at: Some(started),
+            skipped_records: 0,
+        };
+        let expected = concat!(
+            r#"{"kind":"turn_header","format":1,"turn_id":"01KAAAAAAAAAAAAAAAAAAAAAAA"}"#,
+            "\n",
+            r#"{"kind":"user_input","user_input":{"type":"text","text":"run it"}}"#,
+            "\n",
+            r#"{"kind":"status","status":{"kind":"completed","message":"ok"}}"#,
+            "\n",
+            r#"{"kind":"item","index":0,"item":{"id":"01KBBBBBBBBBBBBBBBBBBBBBBB","harness_item_id":"harness-1","payload":{"kind":"agent_message","text":"done"},"created_at":"2026-10-19T09:14:02Z"}}"#,
+            "\n",
+            r#"{"kind":"diff","index":0,"diff":{"path":"","change":"modified","new_text":"@@ -1 +1 @@\n-a\n+b\n","hunks":[],"binary":false}}"#,
+            "\n",
+        );
+        assert_eq!(
+            String::from_utf8(payload_file_bytes(&turn).unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    /// The property the milestone rests on: a live turn file built one record at a time and
+    /// finished with its status and diffs reads back as the same payload the whole-file writer
+    /// produces for the turn, so no reader needs to know which path wrote a file. Only the
+    /// recovery inputs differ, and only the live file has them.
+    #[test]
+    fn a_live_file_folds_to_the_payload_the_whole_writer_produces() {
+        let started = at("2026-10-19T09:14:02Z");
+        let running = ItemId::new();
+        let changed = ItemId::new();
+        let replied = ItemId::new();
+        let (file_change, file_change_body) =
+            captured_file_change(changed, at("2026-10-19T09:15:00Z"));
+        let (turn_diff, turn_diff_body) = giskard_core::capture_structured_diff(FileDiff {
+            path: PathBuf::new(),
+            change: FileChangeKind::Modified,
+            old_text: None,
+            new_text: Some("@@ -1 +1 @@\n-old\n+new\n".into()),
+            hunks: vec![],
+            binary: false,
+            captured: None,
+        });
+        let turn = Turn {
+            id: TurnId::new(),
+            user_input: UserInput::text("fix the bug"),
+            items: vec![
+                command(running, "completed", at("2026-10-19T09:14:10Z")),
+                file_change.clone(),
+                message(replied, "fixed", at("2026-10-19T09:16:00Z")),
+            ],
+            model: TurnModel::Known(model("gpt-5.5")),
+            mode: TurnMode::Known(Mode::Build),
+            status: TurnStatus {
+                kind: TurnStatusKind::Completed,
+                message: None,
+            },
+            usage: TokenUsage::new(30, 3),
+            diffs: vec![turn_diff],
+            started_at: started,
+            completed_at: Some(at("2026-10-19T09:16:05Z")),
+            skipped_records: 0,
+        };
+        let captured = vec![file_change_body.clone(), turn_diff_body];
+
+        let mut live = String::from_utf8(
+            live_turn_prologue(turn.id, &turn.user_input, &turn.model, turn.mode, started).unwrap(),
+        )
+        .unwrap();
+        live.push_str(
+            &payload_item_line_indexed(0, &command(running, "running", at("2026-10-19T09:14:10Z")))
+                .unwrap(),
+        );
+        live.push_str(
+            &payload_usage_line(&TokenUsage::new(10, 1), Some(&model("gpt-5.5"))).unwrap(),
+        );
+        live.push_str(
+            &payload_item_line_indexed(
+                1,
+                &item_with_inline_diffs(&file_change, &[file_change_body]).unwrap(),
+            )
+            .unwrap(),
+        );
+        // The running command settles: a repeat completion at its original index.
+        live.push_str(&payload_item_line_indexed(0, &turn.items[0]).unwrap());
+        live.push_str(&payload_item_line_indexed(2, &turn.items[2]).unwrap());
+        live.push_str(
+            &payload_usage_line(&TokenUsage::new(30, 3), Some(&model("gpt-5.5"))).unwrap(),
+        );
+        live.push_str(&payload_status_line(&turn.status).unwrap());
+        live.push_str(&payload_diff_lines(&turn, &captured).unwrap());
+
+        let whole = parse(
+            &String::from_utf8(payload_file_bytes_with_diffs(&turn, &captured).unwrap()).unwrap(),
+        );
+        let mut from_live = parse(&live);
+        assert_eq!(
+            from_live.usage,
+            Some(PayloadUsage {
+                usage: TokenUsage::new(30, 3),
+                model: Some(model("gpt-5.5")),
+            })
+        );
+        assert_eq!(
+            from_live.header.as_ref().and_then(|h| h.started_at),
+            Some(started)
+        );
+        from_live.header = whole.header.clone();
+        from_live.usage = None;
+        assert_eq!(from_live, whole);
+
+        // The file change's body travelled with the item: the descriptor the reader rebuilds
+        // resolves, exactly as it does for the whole write.
+        let ItemPayload::FileChange { changes, .. } = &whole.items[1].payload else {
+            panic!("expected the file change in its slot");
+        };
+        let descriptor = changes[0].captured_diff.as_ref().unwrap();
+        assert!(whole.diff_contents.contains_key(&descriptor.id));
+    }
+
+    /// An item whose descriptor has no body in hand cannot be written: the record would point at
+    /// nothing once the runtime is gone. The caller treats this as a failed append.
+    #[test]
+    fn an_item_without_its_diff_body_cannot_be_inlined() {
+        let (file_change, _) = captured_file_change(ItemId::new(), Utc::now());
+        assert!(matches!(
+            item_with_inline_diffs(&file_change, &[]),
+            Err(PersistError::Invalid(_))
+        ));
+    }
+
+    /// `usage` repeats on every model call, so it folds last-wins without the warning a repeated
+    /// singleton gets. A record without a model is read too.
+    #[test]
+    #[traced_test]
+    fn usage_records_fold_last_wins_without_a_warning() {
+        let mut live = String::from_utf8(
+            live_turn_prologue(
+                TurnId::new(),
+                &UserInput::text("go"),
+                &TurnModel::Unknown,
+                TurnMode::Unknown,
+                Utc::now(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        live.push_str(&payload_usage_line(&TokenUsage::new(1, 1), Some(&model("a"))).unwrap());
+        live.push_str(&payload_usage_line(&TokenUsage::new(5, 2), None).unwrap());
+
+        let payload = parse(&live);
+        assert_eq!(
+            payload.usage,
+            Some(PayloadUsage {
+                usage: TokenUsage::new(5, 2),
+                model: None,
+            })
+        );
+        assert!(!logs_contain("duplicate singleton record"));
+    }
+
+    /// The live header carries the three recovery fields; the whole-file writer's header does not,
+    /// and reads back with all three absent.
+    #[test]
+    fn the_live_header_round_trips_and_the_whole_header_has_no_extras() {
+        let turn_id = TurnId::new();
+        let started = at("2026-10-19T09:14:02Z");
+        let live = parse(
+            &String::from_utf8(
+                live_turn_prologue(
+                    turn_id,
+                    &UserInput::text("go"),
+                    &TurnModel::Known(model("gpt-5.5")),
+                    TurnMode::Known(Mode::Plan),
+                    started,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            live.header,
+            Some(PayloadHeader {
+                turn_id,
+                model: Some(TurnModel::Known(model("gpt-5.5"))),
+                mode: Some(TurnMode::Known(Mode::Plan)),
+                started_at: Some(started),
+            })
+        );
+        assert_eq!(
+            live.status, None,
+            "a live file has no status until it commits"
+        );
+        assert!(live.items.is_empty());
+
+        let mut turn = turn_from_live_file(live, Path::new("live.jsonl"), Utc::now()).unwrap();
+        turn.status = TurnStatus {
+            kind: TurnStatusKind::Completed,
+            message: None,
+        };
+        let whole = parse(&String::from_utf8(payload_file_bytes(&turn).unwrap()).unwrap());
+        assert_eq!(
+            whole.header,
+            Some(PayloadHeader {
+                turn_id,
+                model: None,
+                mode: None,
+                started_at: None,
+            })
+        );
+        assert_eq!(whole.usage, None);
+    }
+
+    /// For a turn the index references, the record is the sole authority for what the live file
+    /// duplicates: a header and a `usage` record that disagree with it change nothing.
+    #[test]
+    fn into_turn_reads_the_record_never_the_recovery_inputs() {
+        let turn_id = TurnId::new();
+        let started = at("2026-10-19T09:14:02Z");
+        let mut live = String::from_utf8(
+            live_turn_prologue(
+                turn_id,
+                &UserInput::text("go"),
+                &TurnModel::Known(model("header-model")),
+                TurnMode::Known(Mode::Plan),
+                at("2026-10-19T08:00:00Z"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        live.push_str(
+            &payload_usage_line(&TokenUsage::new(999, 999), Some(&model("usage-model"))).unwrap(),
+        );
+        let payload = parse(&live);
+
+        let record = TurnRecord {
+            turn_id,
+            model: TurnModel::Known(model("record-model")),
+            mode: TurnMode::Known(Mode::Build),
+            status: TurnStatus {
+                kind: TurnStatusKind::Completed,
+                message: None,
+            },
+            usage: TokenUsage::new(3, 4),
+            started_at: started,
+            completed_at: Some(started),
+            item_count: 0,
+            prompt_preview: "go".into(),
+            prompt_truncated: false,
+            attachments: Vec::new(),
+        };
+        let turn = record.into_turn(payload, Path::new("turns/x.jsonl"));
+        assert_eq!(turn.model, TurnModel::Known(model("record-model")));
+        assert_eq!(turn.mode, TurnMode::Known(Mode::Build));
+        assert_eq!(turn.usage, TokenUsage::new(3, 4));
+        assert_eq!(turn.started_at, started);
+    }
+
+    /// A crashed turn's reassembly: the resolved model from the last `usage` record over the
+    /// header's guess, the last usage, and a timeline taken from the file and never the clock.
+    #[test]
+    fn a_crashed_turn_is_interrupted_with_its_recorded_model_usage_and_times() {
+        let started = at("2026-10-19T09:14:02Z");
+        let mut live = String::from_utf8(
+            live_turn_prologue(
+                TurnId::new(),
+                &UserInput::text("go"),
+                &TurnModel::Known(model("thread-guess")),
+                TurnMode::Known(Mode::Build),
+                started,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // The latest-starting item is not the last one written: a long command started late and
+        // a reply completed after it.
+        live.push_str(
+            &payload_item_line_indexed(0, &message(ItemId::new(), "a", at("2026-10-19T09:20:00Z")))
+                .unwrap(),
+        );
+        live.push_str(
+            &payload_item_line_indexed(1, &message(ItemId::new(), "b", at("2026-10-19T09:18:00Z")))
+                .unwrap(),
+        );
+        live.push_str(
+            &payload_usage_line(&TokenUsage::new(1, 1), Some(&model("thread-guess"))).unwrap(),
+        );
+        live.push_str(
+            &payload_usage_line(&TokenUsage::new(40, 4), Some(&model("reported"))).unwrap(),
+        );
+
+        let turn = turn_from_live_file(parse(&live), Path::new("live.jsonl"), Utc::now()).unwrap();
+        assert_eq!(turn.status.kind, TurnStatusKind::Interrupted);
+        assert_eq!(
+            turn.status.message.as_deref(),
+            Some("Giskard stopped before this turn completed; 2 items recovered")
+        );
+        assert_eq!(turn.model, TurnModel::Known(model("reported")));
+        assert_eq!(turn.mode, TurnMode::Known(Mode::Build));
+        assert_eq!(turn.usage, TokenUsage::new(40, 4));
+        assert_eq!(turn.started_at, started);
+        assert_eq!(turn.completed_at, Some(at("2026-10-19T09:20:00Z")));
+        assert_eq!(turn.items.len(), 2);
+    }
+
+    /// Without a model in any `usage` record the header's stands; with neither the turn is
+    /// unattributed. With no items the turn ends when it started, and no usage is zero.
+    #[test]
+    fn a_crashed_turn_falls_back_to_the_header_then_to_unknown() {
+        let started = at("2026-10-19T09:14:02Z");
+        let prologue = |turn_model: &TurnModel| {
+            String::from_utf8(
+                live_turn_prologue(
+                    TurnId::new(),
+                    &UserInput::text("go"),
+                    turn_model,
+                    TurnMode::Unknown,
+                    started,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+
+        let mut with_header_model = prologue(&TurnModel::Known(model("header")));
+        with_header_model.push_str(&payload_usage_line(&TokenUsage::new(2, 2), None).unwrap());
+        let turn = turn_from_live_file(
+            parse(&with_header_model),
+            Path::new("live.jsonl"),
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(turn.model, TurnModel::Known(model("header")));
+        assert_eq!(turn.usage, TokenUsage::new(2, 2));
+
+        let turn = turn_from_live_file(
+            parse(&prologue(&TurnModel::Unknown)),
+            Path::new("live.jsonl"),
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(turn.model, TurnModel::Unknown);
+        assert_eq!(turn.usage, TokenUsage::default());
+        assert_eq!(turn.completed_at, Some(started));
+        assert_eq!(
+            turn.status.message.as_deref(),
+            Some("Giskard stopped before this turn completed; 0 items recovered")
+        );
+    }
+
+    /// A header without the live fields, which only a hand edit produces, takes its start from the
+    /// file's modification time. A file with no header cannot name its turn at all.
+    #[test]
+    fn a_bare_header_uses_the_file_time_and_no_header_is_corrupt() {
+        let turn_id = TurnId::new();
+        let mtime = at("2026-10-20T10:00:00Z");
+        let bare = format!(
+            "{}{}",
+            header_line(turn_id, None).unwrap(),
+            user_input_line(&UserInput::text("go")).unwrap()
+        );
+        let turn = turn_from_live_file(parse(&bare), Path::new("live.jsonl"), mtime).unwrap();
+        assert_eq!(turn.id, turn_id);
+        assert_eq!(turn.started_at, mtime);
+        assert_eq!(turn.mode, TurnMode::Unknown);
+        assert_eq!(turn.model, TurnModel::Unknown);
+
+        let headless = user_input_line(&UserInput::text("go")).unwrap();
+        assert!(matches!(
+            turn_from_live_file(parse(&headless), Path::new("live.jsonl"), mtime),
+            Err(PersistError::Corrupt(_))
+        ));
+    }
+
+    /// A live-only header field this build cannot read, such as a mode a later build added,
+    /// costs that field and nothing else: the record still yields its turn id, nothing is counted
+    /// as skipped, and the format check still applies.
+    #[test]
+    #[traced_test]
+    fn an_unreadable_header_field_costs_the_field_not_the_record() {
+        let turn_id = TurnId::new();
+        let prompt = user_input_line(&UserInput::text("go")).unwrap();
+        let header = |format: u32| {
+            format!(
+                r#"{{"kind":"turn_header","format":{format},"turn_id":"{turn_id}","model":{{"provider":7}},"mode":"review","started_at":"not a time"}}"#
+            )
+        };
+
+        let payload = parse(&format!("{}\n{prompt}", header(1)));
+        assert_eq!(payload.skipped_records, 0);
+        assert_eq!(
+            payload.header,
+            Some(PayloadHeader {
+                turn_id,
+                model: None,
+                mode: None,
+                started_at: None,
+            })
+        );
+        assert!(logs_contain("ignoring unreadable turn_header field"));
+
+        assert!(matches!(
+            parse_turn_payload(Path::new("live.jsonl"), &format!("{}\n{prompt}", header(9))),
+            Err(PersistError::Invalid(_))
+        ));
+    }
+
+    /// A torn or unreadable `usage` record is skipped and counted like any other record, and the
+    /// last readable one still stands.
+    #[test]
+    fn an_unreadable_usage_record_is_skipped_and_counted() {
+        let mut live = String::from_utf8(
+            live_turn_prologue(
+                TurnId::new(),
+                &UserInput::text("go"),
+                &TurnModel::Unknown,
+                TurnMode::Unknown,
+                Utc::now(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        live.push_str(&payload_usage_line(&TokenUsage::new(7, 1), Some(&model("a"))).unwrap());
+        live.push_str("{\"kind\":\"usage\",\"usage\":\"oops\"}\n");
+        let whole = payload_usage_line(&TokenUsage::new(9, 9), None).unwrap();
+        live.push_str(&whole[..whole.len() - 10]);
+
+        let payload = parse(&live);
+        assert_eq!(payload.skipped_records, 2);
+        assert_eq!(
+            payload.usage,
+            Some(PayloadUsage {
+                usage: TokenUsage::new(7, 1),
+                model: Some(model("a")),
+            })
+        );
+    }
+
+    /// One recovered item reads as such.
+    #[test]
+    fn the_recovery_message_counts_one_item_in_the_singular() {
+        let mut live = String::from_utf8(
+            live_turn_prologue(
+                TurnId::new(),
+                &UserInput::text("go"),
+                &TurnModel::Unknown,
+                TurnMode::Unknown,
+                Utc::now(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        live.push_str(
+            &payload_item_line_indexed(0, &message(ItemId::new(), "a", Utc::now())).unwrap(),
+        );
+        let turn = turn_from_live_file(parse(&live), Path::new("live.jsonl"), Utc::now()).unwrap();
+        assert_eq!(
+            turn.status.message.as_deref(),
+            Some("Giskard stopped before this turn completed; 1 item recovered")
+        );
     }
 }

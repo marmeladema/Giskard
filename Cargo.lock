@@ -813,6 +813,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "tracing-test",
  "ulid",
 ]
 
