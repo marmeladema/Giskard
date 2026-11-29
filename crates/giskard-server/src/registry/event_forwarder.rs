@@ -3244,6 +3244,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(saved[0].user_input, UserInput::text("/compact"));
+        assert!(
+            committed_by_rename(&services.store, project_id, thread_id, turn_id).await,
+            "a compaction turn has a live file and commits through it"
+        );
         log.close();
         handle.await.unwrap();
     }
@@ -5001,6 +5005,10 @@ mod tests {
         assert_eq!(saved[0].id, turn);
         assert!(matches!(saved[0].status.kind, TurnStatusKind::Interrupted));
         assert_eq!(saved[0].usage, live_usage);
+        assert!(
+            committed_by_rename(&store, project_id, thread_id, turn).await,
+            "a synthesized completion finishes the live file like any other"
+        );
         assert!(
             std::iter::from_fn(|| client_rx.try_recv().ok()).any(|message| matches!(
                 message,
@@ -7885,6 +7893,24 @@ mod tests {
             .join("live.jsonl")
     }
 
+    /// Whether a turn's committed payload was finished from its live file. Only that path leaves
+    /// the header's live fields in the payload: the whole-file write has none.
+    async fn committed_by_rename(
+        store: &PersistStore,
+        project: ProjectId,
+        thread: ThreadId,
+        turn: TurnId,
+    ) -> bool {
+        let live = live_turn_path(store, project, thread);
+        let committed = live.with_file_name("turns").join(format!("{turn}.jsonl"));
+        let data = tokio::fs::read_to_string(&committed).await.unwrap();
+        let payload = giskard_persist::history::parse_turn_payload(&committed, &data).unwrap();
+        !live.exists()
+            && payload
+                .header
+                .is_some_and(|header| header.started_at.is_some())
+    }
+
     async fn wait_for_live_lines(path: &std::path::Path, lines: usize) -> String {
         tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
             loop {
@@ -7910,7 +7936,8 @@ mod tests {
     ) -> TurnId {
         use giskard_persist::history;
         let turn = TurnId::new();
-        let started = Utc::now() - chrono::Duration::hours(1);
+        // Days ago, so a test can tell the crashed turn's own date from the day it is recovered.
+        let started = Utc::now() - chrono::Duration::days(3);
         let mut data = String::from_utf8(
             history::live_turn_prologue(
                 turn,
@@ -8083,7 +8110,16 @@ mod tests {
             .unwrap()
             .format("%Y-%m-%d")
             .to_string();
-        assert!(credited.by_day.contains_key(&crashed_day));
+        assert_ne!(crashed_day, Utc::now().format("%Y-%m-%d").to_string());
+        assert_eq!(
+            credited.by_day.get(&crashed_day).map(|usage| usage.total),
+            Some(44),
+            "the crashed turn's usage alone, on the day it stopped"
+        );
+        assert_eq!(
+            global.by_day.get(&crashed_day).map(|usage| usage.total),
+            Some(44)
+        );
     }
 
     /// If the crashed turn cannot be committed, the send is refused before the harness sees the
@@ -8275,17 +8311,32 @@ mod tests {
         let first_done = Utc::now();
         tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 
-        // A second turn the harness starts on its own: attached without an admitted intent.
-        assert!(log.append(AgentEvent::TurnStarted {
-            thread: thread_id,
-            turn: TurnId::new(),
-        }));
+        // A second turn the harness starts on its own: attached without an admitted intent, and
+        // on an item, so no `TurnStarted` ever re-stamps its start.
+        let second = TurnId::new();
+        let mut events = turn_events(thread_id, second, "second", "two", TokenUsage::new(1, 1));
+        events.remove(0);
+        let completed = events.pop().unwrap();
+        for event in events {
+            assert!(log.append(event));
+        }
         let payload = live_payload_once(&live_turn_path(&store, project_id, thread_id), 2).await;
         let started_at = payload.header.unwrap().started_at.unwrap();
         assert!(
             started_at >= first_done + chrono::Duration::milliseconds(250),
             "stamped at attach ({started_at}), not at the previous turn's end ({first_done})"
         );
+
+        // The turn itself starts then too: its index record carries the attach time, not the
+        // time the forwarder's turn state was last reset at.
+        assert!(log.append(completed));
+        wait_for_turn_count(&store, project_id, thread_id, 2).await;
+        let records = store
+            .load_turn_records(project_id, thread_id)
+            .await
+            .unwrap();
+        assert_eq!(records[1].turn_id, second);
+        assert_eq!(records[1].started_at, started_at);
     }
 
     /// A Giskard-started turn with no known model adopts the one a usage update names alongside a
@@ -8479,5 +8530,25 @@ mod tests {
         assert_eq!(records[0].turn_id, abandoned);
         assert_eq!(records[0].status.kind, TurnStatusKind::Interrupted);
         assert_eq!(records[0].item_count, 2);
+
+        // The recovered turn was hidden behind its writer when this forwarder started, so only
+        // the recovery could mark it persisted. An event replayed for it must take the late path:
+        // attaching it instead would spend the admitted intent on a turn already committed and
+        // leave the real turn's events dropped as cross-turn.
+        assert!(second_log.append(AgentEvent::TurnStarted {
+            thread: thread_id,
+            turn: abandoned,
+        }));
+        let next = TurnId::new();
+        for event in turn_events(thread_id, next, "after", "done", TokenUsage::new(1, 1)) {
+            assert!(second_log.append(event));
+        }
+        wait_for_turn_count(&store, project_id, thread_id, 2).await;
+        let records = store
+            .load_turn_records(project_id, thread_id)
+            .await
+            .unwrap();
+        assert_eq!(records[1].turn_id, next);
+        assert_eq!(records[1].prompt_preview, "after");
     }
 }

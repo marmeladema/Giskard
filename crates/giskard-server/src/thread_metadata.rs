@@ -553,6 +553,89 @@ mod tests {
         );
     }
 
+    /// Committing a crashed live turn changes the thread's tokens and restores its recency to the
+    /// turn's own time, so it is published like any turn commit: subscribers get the committed
+    /// metadata and the catalog is told to refresh.
+    #[tokio::test]
+    async fn recovering_a_crashed_turn_publishes_committed_metadata() {
+        use giskard_core::ids::TurnId;
+        use giskard_core::token::TokenUsage;
+        use giskard_core::user_input::UserInput;
+        use giskard_persist::history;
+
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PersistStore::new(temp.path().to_path_buf()));
+        let hub = Arc::new(Hub::new());
+        let service = ThreadMetadataService::new(store.clone(), hub.clone());
+        let project_id = ProjectId::new();
+        let thread_id = ThreadId::new();
+        // Last touched before the turn that crashed, as a thread is when its turn starts.
+        let crashed_at = Utc::now() - chrono::Duration::hours(1);
+        let mut thread_file = thread(project_id, thread_id);
+        thread_file.updated_at = crashed_at - chrono::Duration::days(2);
+        let model = thread_file.current_model.clone();
+        service.create(project_id, thread_file).await.unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let replacements = hub.register_client(1, tx.clone()).await;
+        assert!(hub.subscribe(thread_id, 1).await);
+
+        // What a process dying mid-turn leaves: a prologue and one usage update, no writer.
+        let crashed = TurnId::new();
+        let mut live = String::from_utf8(
+            history::live_turn_prologue(
+                crashed,
+                &UserInput::text("before the crash"),
+                &model,
+                TurnMode::Known(Mode::Build),
+                crashed_at,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        live.push_str(
+            &history::payload_usage_line(&TokenUsage::new(40, 4), model.as_known()).unwrap(),
+        );
+        let live_path = store
+            .data_dir()
+            .join("projects")
+            .join(project_id.to_string())
+            .join("threads")
+            .join(thread_id.to_string())
+            .join("live.jsonl");
+        tokio::fs::write(&live_path, live).await.unwrap();
+
+        let recovered = service
+            .recover_live_turn(project_id, thread_id, None)
+            .await
+            .unwrap()
+            .expect("the crashed turn is committed");
+        assert_eq!(recovered.turn_id, crashed);
+        let ServerMessage::ThreadState(committed) =
+            timeout(Duration::from_secs(2), replacements.recv())
+                .await
+                .expect("recovery should publish thread metadata")
+        else {
+            panic!("recovery should publish thread metadata first");
+        };
+        assert_eq!(committed.metadata.tokens.total.total, 44);
+        assert!(matches!(
+            timeout(Duration::from_secs(2), replacements.recv())
+                .await
+                .expect("recovery should refresh the catalog"),
+            ServerMessage::ThreadCatalogChanged
+        ));
+        assert!(!live_path.exists());
+        let saved = store
+            .load_thread(project_id, thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.updated_at, recovered.completed_at,
+            "the crashed turn's time, not the recovery's"
+        );
+    }
+
     #[tokio::test]
     async fn turn_commit_and_crash_repair_publish_committed_metadata() {
         use giskard_core::ids::TurnId;

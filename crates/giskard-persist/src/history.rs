@@ -2013,6 +2013,31 @@ mod live_turn_tests {
         );
     }
 
+    /// An item stamped before the turn's recorded start, as a harness clock or an item carried
+    /// over from before the attach can produce, never puts the turn's end before its start.
+    #[test]
+    fn a_crashed_turn_never_completes_before_it_started() {
+        let started = at("2026-10-19T09:14:02Z");
+        let mut live = String::from_utf8(
+            live_turn_prologue(
+                TurnId::new(),
+                &UserInput::text("go"),
+                &TurnModel::Unknown,
+                TurnMode::Known(Mode::Build),
+                started,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        live.push_str(
+            &payload_item_line_indexed(0, &message(ItemId::new(), "a", at("2026-10-19T09:00:00Z")))
+                .unwrap(),
+        );
+        let turn = turn_from_live_file(parse(&live), Path::new("live.jsonl")).unwrap();
+        assert_eq!(turn.started_at, started);
+        assert_eq!(turn.completed_at, Some(started));
+    }
+
     /// A live file's header always carries `started_at`, and nothing else on disk says when the
     /// turn started: a header without it is left alone as `Invalid`, never given an invented time.
     /// A missing model or mode only reads as unknown. A file with no header cannot name its turn.
