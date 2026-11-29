@@ -30,9 +30,11 @@ on disk, a new record kind, three new header fields, and a recovery path that wr
    - **When the next turn starts:** the turn is committed, crediting the last usage it recorded to
      the model the turn ran on. Its completion time comes from its items, never from the clock.
    - **If that commit fails:** a turn Giskard starts is refused.
-4. Writing the live file is best effort, never worse than today. Any failure to write it disables
-   it for that turn, and the commit falls back to the whole-file write that exists now. Only
-   *recovering* a crashed file is required, because a new live file cannot be born over it.
+4. Writing the live file is best effort, and a file that holds a turn is never deleted. A failed
+   append leaves the file as it is, and the commit appends what is missing. A commit that cannot
+   finish the file fails and leaves it for recovery. The whole-file write remains only for a turn
+   with no live file of its own. *Recovering* a crashed file is required, because a new live file
+   cannot be born over it.
 5. `giskard-admin validate` lists an unrecovered live file as information without failing. The
    change ships with spec 1.107, `README.md` and `AGENTS.md` updates, and tests at every layer.
 6. One rule covers the fields the file now duplicates. Once a turn has an index record, that record
@@ -321,55 +323,69 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   exactly one trigger (D7).
 
 - **D5. Commit is the store's business.** `append_turn_unlocked` learns a third case, before the two
-  it has. If `live_turns` holds this thread's entry for `turn.id`, not failed and holding its
-  handle, the store:
-  1. appends the `status` record and the `diff` records, through `turn_with_inline_diffs`, so bodies
-     are inline exactly as the whole-file writer puts them;
+  it has. If `live_turns` holds this thread's entry for `turn.id`, holding its handle, the store:
+  1. appends what the file still lacks: any item the entry did not record as written (D6), at its
+     display index, then a `usage` record with the turn's final usage and model, the `status`
+     record and the `diff` records, all with bodies inline exactly as the whole-file writer puts
+     them. The `usage` record is what recovery credits if this commit fails past this point;
   2. `sync_all`s the handle and closes it;
   3. creates `turns/` if needed and renames `live.jsonl` to `turns/<turn_id>.jsonl`;
-  4. only then removes the entry, under the registry's mutex, so the file is owned until it has
-     moved;
-  5. falls into the existing "payload exists" branch, which appends the index record.
+  4. appends the index record, through the existing branch;
+  5. only then removes the entry, under the registry's mutex.
 
-  Payload first, index last, with the cache update untouched. The entry outlives the rename, so a
-  reader never sees an unowned file for a turn that is committing. The forwarder's commit path does
-  not change: `persist_turn` → `append_turn_with_diffs` → store.
+  Payload first, index last, with the cache update untouched. The entry outlives the rename and the
+  index append, so a reader never sees an unowned file for a turn that is committing. The
+  forwarder's commit path does not change: `persist_turn` → `append_turn_with_diffs` → store.
+
+  **A file that holds a turn is never deleted, and never replaced by a whole write.** It is the one
+  copy already on disk, and a whole write would nearly always fail for the reason the finish did.
+  - If the file cannot be finished or renamed, it stays in place with its entry (without its handle,
+    so readers still treat it as owned) and the commit fails. The thread is blocked as for any failed
+    commit; after a restart the file is a crashed turn, shown and recovered (D7).
+  - If the index record cannot be appended after the rename, the payload is moved back to
+    `live.jsonl`, for the same outcome. Unreferenced in `turns/` nothing would show it. Recovery's
+    own commit goes through the same code.
+  - A turn recovered this way reads as `Interrupted` although it completed: a live file's `status`
+    record is ignored (D7).
 
   The comment on the "payload exists" branch (`store.rs:1321-1333`) must name the rename as its
   second producer. That branch's `warn` ("turn payload already exists; keeping the durable one")
   must stay specific to the retry case. A commit that has just renamed its own file passes a flag
   that skips it; otherwise every normal commit would log a warning.
 
-  A whole-file write remains the path for a turn with no usable live file: flat layout, failed
-  writer, a turn whose forwarder never attached, or a live file whose items are not exactly the
-  turn's. The entry records the item each display index was written with, and the commit compares
-  that with `turn.items` before finishing the file.
+  A whole-file write remains the path for a turn with no live file of its own: flat layout, a
+  failed birth, a turn whose forwarder never attached. A commit that finds another turn's entry
+  registered leaves it and its file alone and writes whole.
 
-  The rename never replaces what is already at `turns/<turn_id>.jsonl` (`renameat2` with
-  `NOREPLACE`). If that path holds this turn's readable payload, the live file is discarded and the
-  commit takes its existing "payload exists" branch, warning included: the durable payload is kept,
-  as on a retry. If it holds anything else, the live file stays, the entry stays registered
-  (without its handle, so readers still treat the file as owned), and the commit fails.
+  The rename never replaces what is already at `turns/<turn_id>.jsonl`. It is a hard link to the
+  new name, which fails if the name is taken, followed by an unlink of the old one: all it asks of
+  the filesystem is hard links, where `renameat2` with `NOREPLACE` is refused by NFS, 9p and older
+  ZFS. A crash between the two steps leaves both names on one file, and the next attempt, the
+  commit's or recovery's, finishes the move: a target that already is the same file only needs the
+  old name removed. If that path holds this turn's readable payload, the live file is set aside as
+  `live.jsonl.superseded-<ts>` and the commit takes its existing "payload exists" branch, warning
+  included: the durable payload is kept, as on a retry. If it holds anything else, the commit fails
+  and the live file stays, as for any failed rename.
 
-- **D6. Failure while writing is contained to the live file.**
+- **D6. Failure while writing never costs the file.**
   - **Failed birth.** Leaves an entry without a handle registered and logs once at `warn` with
     `project_id`, `thread_id`, `turn_id`, `action = "begin_live_turn"` and the error. If it had
-    already created the file, it still holds that handle, so it deletes the file (best effort)
-    before closing it. Every later append for the turn is a silent no-op.
-  - **Failed append.** Drops the entry's handle and logs once at `warn` (`action =
-    "append_live_item"` / `"append_live_usage"`). It then **deletes `live.jsonl`** (best effort,
-    with a second `warn` if that fails). A file missing items must not be finished into a payload,
-    so the commit sees no usable live file and writes whole.
-  - **Turn-id mismatch at commit.** A commit whose live entry names a different turn id discards the
-    file the same way and logs at `warn`. Birth releases any entry still registered first, logged
-    at `error` since recovery removes the entry before every birth (D7, step 1), so this only ever
-    sees the forwarder's own file.
-  - **Deletes need the handle.** Every delete here is made by the writer holding the handle (D4),
-    so nothing can remove a file this process did not write. An entry without one appends nothing
-    and deletes nothing.
+    already created the file, it deletes it (best effort): a file with no complete prologue holds
+    no turn. Every later append for the turn is a silent no-op, and the commit writes whole.
+  - **Failed append.** The file keeps everything it holds and later appends carry on. The entry
+    clears the item's slot in its record of what the file holds, so the commit writes the item
+    again (D5): a repeat completion that never landed must not leave its stale first record as
+    the item's last word. A write that may have left part of a record marks the file torn, and
+    the next write starts on a new line, as an amendment does. Logged at `warn` (`action =
+    "append_live_item"` / `"append_live_usage"`), then at `debug` while the failures continue.
+  - **Nothing deletes.** Apart from the husk of a failed birth, the writer never removes a live
+    file. What recovery removes is listed in D7: a birth that never finished, a leftover whose
+    turn is already committed, and the file of a turn being re-attached.
 
-  The commit is therefore never less reliable than today. Birth and appends happen after the harness
-  has the prompt, so they stay best effort; only recovery (D7) can refuse a turn.
+  Birth and appends happen after the harness has the prompt, so they stay best effort. A commit
+  whose live file cannot be finished fails where the whole-file write of 1.106 might, rarely, have
+  succeeded (a disk filling up, where deleting first freed room): the turn is kept on disk instead
+  of being bet on that write.
 
 - **D7. Recovery.** A `live.jsonl` whose thread has no entry in the registry (D4), and whose
   prologue is complete, is a crashed turn. It is readable at once and committed when the thread's
@@ -630,11 +646,14 @@ one property the milestone exists to deliver: finishing a turn is a rename.
     `payload_file_bytes_with_diffs` would have written for the same turn, `header` and `usage`
     aside. After the commit no `live.jsonl` remains, `live_turns` has no entry, and
     `#[traced_test]` finds no "payload already exists" warning.
-  - **Whole-write fallbacks.**
+  - **Failures while writing.**
     - A commit of a turn with no live file writes whole, byte-identical to today.
-    - A failed append (a directory in the file's place) marks the writer failed and the commit
-      writes whole; `#[traced_test]` asserts one `warn`.
-    - A mismatched turn id at commit discards the live file and writes whole.
+    - A failed append keeps the file, and the commit appends the missing item, at its display
+      index, and still finishes by rename; `#[traced_test]` asserts the `warn`. A failed repeat
+      completion is written again at commit.
+    - A commit that cannot rename its file fails and keeps it; one whose index append fails moves
+      the payload back. In both a restarted store shows the turn and recovers it.
+    - A commit that finds another turn's entry leaves it and its file alone and writes whole.
     - An entry without its handle appends nothing and never deletes a file.
   - **Read view.**
     - An unowned file shows up in `load_history`, `load_turns_after`, `load_all_turns`,
@@ -804,8 +823,11 @@ Three more tests:
   but the entry was not dropped, or a birth reused a thread with a stale entry.
 - A recovered thread moves to the top of the thread list: `RecordActivity` was used instead of
   `RestoreActivity`.
-- A commit after a failed append produces a turn with fewer items than the forwarder had: the live
-  file was finished despite the failed append, instead of being discarded for a whole write.
+- A commit after a failed append produces a turn with fewer items than the forwarder had, or with
+  a stale version of an item: the failed append did not clear its slot, so the commit did not write
+  the item again.
+- A live file that holds a turn is deleted, or a payload is written whole while the turn's live
+  file exists: the file is the one durable copy, to be completed and renamed or left for recovery.
 - A committed file change shows no diff, or `validate` reports a missing diff body: the live item
   was appended without `item_with_inline_diffs`.
 - The `item_count` in the index record disagrees with the payload for a turn that was never

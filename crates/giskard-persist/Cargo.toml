@@ -18,7 +18,6 @@ chrono = { workspace = true }
 tracing = "0.1"
 fastrand = "2"
 ulid = { workspace = true }
-rustix = { workspace = true }
 
 [dependencies.argon2]
 version = "0.6"
@@ -30,6 +29,7 @@ version = "0.10"
 version = "7"
 
 [dev-dependencies]
+rustix = { workspace = true }
 tracing-test = { workspace = true }
 
 [[bin]]

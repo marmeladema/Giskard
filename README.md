@@ -615,9 +615,10 @@ finishing the turn renames that file into `turns/`. So once the harness has star
 process crash, OOM or `kill -9` no longer loses it: the thread shows it as interrupted, with every
 item that had completed, and the thread's next turn commits it to history first. (A crash before
 the turn's first event still loses it, and a host crash or power loss can lose its most recent
-items, since appends are not fsynced.) If that commit ever cannot happen, a turn you send is
-refused rather than started, and a turn the harness starts on its own blocks the thread instead;
-`giskard-admin validate` lists the file either way. `thread.json` is small metadata + token
+items, since appends are not fsynced.) A turn that completes but cannot be saved stays in
+`live.jsonl` as well, and is recovered the same way after a restart. If a crashed turn ever
+cannot be committed, a turn you send is refused rather than started, and a turn the harness starts
+on its own blocks the thread instead; `giskard-admin validate` lists the file either way. `thread.json` is small metadata + token
 aggregates that can be rebuilt from the index alone.
 
 Native threads whose relationship has not arrived yet are retained as hidden, read-only `orphan`

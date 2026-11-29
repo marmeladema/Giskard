@@ -7,14 +7,19 @@
 //!   the prologue, the `turn_header` and the prompt, in one write and one fsync.
 //! - **Extension** appends one `item` record per completion and one `usage` record per usage
 //!   update, each in one `write_all` with no fsync, exactly like a payload amendment.
-//! - **Commit** appends the status and diff records, fsyncs, renames the file into `turns/` and
-//!   removes the entry; the index record follows as for any commit.
+//! - **Commit** appends what the file still lacks (any item an append missed, the status and diff
+//!   records), fsyncs and renames the file into `turns/`; the index record follows as for any
+//!   commit, and then the entry goes.
 //! - A live file whose thread has **no entry** is a turn the process died inside. Reads show it as
 //!   an `Interrupted` turn without writing anything, and the next turn start commits it.
 //!
-//! Writing the live file is best effort: any failure disables it for that turn and the commit
-//! falls back to the whole-file write. Recovering a crashed file is not: a new live file cannot be
-//! born over it, so a failed recovery refuses the turn (the caller's decision).
+//! **A file that holds a turn is never deleted**, and never replaced by a whole write: it is the
+//! one copy already on disk. A failed append leaves the file as it is and the commit completes
+//! it. A commit that cannot finish or move the file fails and leaves it in place, and one whose
+//! index record cannot be appended moves the payload back; either way a restart finds a crashed
+//! turn to recover. The whole-file write is only for a turn that has no live file of its own (a
+//! flat-layout thread, a failed birth). Recovering a crashed file is required: a new live file
+//! cannot be born over it, so a failed recovery refuses the turn (the caller's decision).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -38,29 +43,38 @@ use crate::layout::{ThreadLayout, ThreadPaths};
 /// One thread's live turn file, as its writer holds it.
 ///
 /// The entry's existence is the ownership claim readers check. `file` is the handle the entry
-/// opened at birth, and an entry without one writes nothing more: its birth failed, an append
-/// failed, or its commit took the handle to finish the file. Only code holding the handle deletes
-/// the file, since that is the writer that created it; a failed birth never held one.
+/// opened at birth. An entry without one has no file of its own to write: its birth failed, or
+/// its commit took the handle to finish the file.
+///
+/// The writer never deletes a file that holds a turn. A failed append leaves the file as it is,
+/// and the commit completes it in place or fails and leaves it for recovery.
 #[derive(Debug)]
 pub(super) struct LiveTurnEntry {
     turn_id: TurnId,
     /// Shared with the blocking task of an append in progress, so the entry never gives it up
     /// between two appends.
     file: Option<Arc<std::fs::File>>,
-    /// The item each display index was last written with, so the commit can check that the file
-    /// holds exactly the turn's items before finishing it in place.
+    /// The item each display index was last written with: what the file holds, so the commit
+    /// appends exactly the items it lacks. A failed append clears its slot.
     appended: Vec<Option<ItemId>>,
+    /// A write failed and may have left part of a record at the end of the file. The next write
+    /// starts on a new line, so the torn one stays its own line, which a reader skips and counts.
+    torn: bool,
+    /// An append already failed for this turn and was logged at `warn`: the next ones, on a disk
+    /// that stays full or a runtime that keeps missing bodies, log at `debug`.
+    append_failed: bool,
 }
 
 /// What finishing a turn's live file did, for the commit to act on.
 pub(super) enum LiveFinish {
-    /// No usable live file for this turn: write the payload whole, as always, or keep the one
-    /// already durable in `turns/` (the live file was then discarded).
+    /// This turn has no live file of its own to finish: write the payload whole, or keep the one
+    /// already durable in `turns/`.
     NotLive,
-    /// The live file is now the committed payload.
+    /// The live file is now the committed payload. The entry stays registered until the index
+    /// record follows it.
     Renamed,
-    /// Something that is not this turn's payload occupies `turns/<turn_id>.jsonl`. The live file
-    /// stays where it is and the commit fails, since neither copy may be replaced or lost.
+    /// The live file could not be finished or moved into `turns/`. It stays where it is, with its
+    /// entry, and the commit fails: the file is the turn's durable copy, never to be replaced.
     Blocked(PersistError),
 }
 
@@ -141,6 +155,8 @@ impl PersistStore {
                 turn_id,
                 file: None,
                 appended: Vec::new(),
+                torn: false,
+                append_failed: false,
             },
         );
         if let Some(existing) = replaced {
@@ -217,7 +233,8 @@ impl PersistStore {
     /// Append one completed item at display position `index` (D3). `captured` must hold the diff
     /// bodies of the item's file-change descriptors: the record carries them inline, since a
     /// descriptor on disk resolves to nothing once the runtime holding the body is gone. Best
-    /// effort: a failure is logged once and disables the live file for the turn (D6).
+    /// effort: a failure is logged and leaves the file as it is, later appends carry on, and the
+    /// commit writes the item again (D6).
     pub async fn append_live_item(
         &self,
         project: ProjectId,
@@ -268,7 +285,7 @@ impl PersistStore {
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
         let key = (project, thread);
-        let file = {
+        let (file, torn) = {
             let registry = self.live_turns.lock().await;
             let Some(entry) = registry.get(&key) else {
                 // No live file for this turn: a flat-layout thread, or a project being deleted.
@@ -285,81 +302,87 @@ impl PersistStore {
                 );
                 return;
             }
-            // A birth or an earlier append failed, already logged: the turn commits whole.
+            // A failed birth, already logged: there is no file to append to.
             let Some(file) = entry.file.clone() else {
                 return;
             };
-            file
+            (file, entry.torn)
         };
 
         // The entry keeps its own handle and stays registered during the blocking write, so
         // readers still see the file as owned; the thread lock keeps every other writer out.
-        let written = match line {
-            Ok(line) => tokio::task::spawn_blocking(move || (&*file).write_all(line.as_bytes()))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|written| written.map_err(|e| e.to_string())),
-            Err(e) => Err(e.to_string()),
+        // `Err` carries whether the file may have been written to.
+        let written: Result<(), (String, bool)> = match line {
+            Ok(line) => {
+                let record = if torn { format!("\n{line}") } else { line };
+                tokio::task::spawn_blocking(move || (&*file).write_all(record.as_bytes()))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|written| written.map_err(|e| e.to_string()))
+                    .map_err(|error| (error, true))
+            }
+            Err(e) => Err((e.to_string(), false)),
+        };
+        let mut registry = self.live_turns.lock().await;
+        let Some(entry) = registry.get_mut(&key) else {
+            return;
         };
         match written {
             Ok(()) => {
-                if let Some((index, item)) = slot
-                    && let Some(entry) = self.live_turns.lock().await.get_mut(&key)
-                {
+                entry.torn = false;
+                if let Some((index, item)) = slot {
                     if entry.appended.len() <= index {
                         entry.appended.resize(index + 1, None);
                     }
                     entry.appended[index] = Some(item);
                 }
             }
-            Err(error) => {
-                let paths = self.thread_paths(project, thread).await;
-                self.mark_failed_and_delete(project, thread, &paths, action, &error)
-                    .await;
+            // Best effort: the file keeps everything it already holds, and the commit appends
+            // what it lacks. Whatever this record replaced is no longer the item's last word,
+            // so its slot is cleared and the commit writes it again.
+            Err((error, wrote)) => {
+                if let Some((index, _)) = slot
+                    && let Some(recorded) = entry.appended.get_mut(index)
+                {
+                    *recorded = None;
+                }
+                let repeated = std::mem::replace(&mut entry.append_failed, true);
+                entry.torn |= wrote;
+                drop(registry);
+                if repeated {
+                    tracing::debug!(%project, %thread, %turn_id, action, %error,
+                        "live turn file append failed again");
+                } else {
+                    tracing::warn!(
+                        %project,
+                        %thread,
+                        %turn_id,
+                        action,
+                        %error,
+                        "live turn file append failed; the file is kept, and the commit will \
+                         append what it is missing"
+                    );
+                }
             }
         }
-    }
-
-    /// A failed append: the file is missing a record and must not be finished into a payload, so
-    /// it is deleted and the entry left without its handle. The commit then writes the turn whole
-    /// (D6). Called only for an entry that held the handle, so the file is the one it wrote.
-    async fn mark_failed_and_delete(
-        &self,
-        project: ProjectId,
-        thread: ThreadId,
-        paths: &ThreadPaths,
-        action: &'static str,
-        error: &str,
-    ) {
-        let turn_id = {
-            let mut registry = self.live_turns.lock().await;
-            let Some(entry) = registry.get_mut(&(project, thread)) else {
-                return;
-            };
-            entry.file = None;
-            entry.turn_id
-        };
-        tracing::warn!(
-            %project,
-            %thread,
-            %turn_id,
-            action,
-            %error,
-            "live turn file write failed; deleting it, and this turn will be committed whole"
-        );
-        remove_live_file(project, thread, turn_id, &paths.live_turn()).await;
     }
 
     /// Finish the committing turn's live file in place (D5), under the thread lock the commit
     /// holds.
     ///
-    /// Appends the status and diff records, fsyncs, renames the file into `turns/`, and only then
-    /// removes the entry, so a reader never sees an unowned file for a turn that is committing.
-    /// Anything unusable (no entry, an entry without its handle, another turn's file, a file whose
-    /// items are not exactly the turn's, a failed write) discards the live file through its handle
-    /// and returns [`LiveFinish::NotLive`], and the commit writes the payload whole as it always
-    /// has. The rename never replaces what is already at the target: this turn's own payload
-    /// there is kept, as on a retry, and anything else blocks the commit (see [`LiveFinish`]).
+    /// Appends what the file still lacks (any item an append missed, then the status and diff
+    /// records), fsyncs, and renames the file into `turns/`. The entry stays registered until the
+    /// commit has appended the index record, so a reader never sees an unowned file for a turn
+    /// that is committing.
+    ///
+    /// The file is never deleted and never replaced by a whole write. If it cannot be finished
+    /// or moved, it stays where it is with its entry and the commit fails
+    /// ([`LiveFinish::Blocked`]): after a restart it is recovered as a crashed turn. The rename
+    /// never replaces what is already at the target either. This turn's own payload there is
+    /// kept, as on a retry, and the live file is set aside beside it.
+    ///
+    /// [`LiveFinish::NotLive`] is a turn with no live file of its own: no entry, an entry whose
+    /// birth failed, or another turn's entry. The commit then writes the payload whole.
     pub(super) async fn finish_live_turn_unlocked(
         &self,
         project: ProjectId,
@@ -369,134 +392,159 @@ impl PersistStore {
         captured: &[CapturedDiffRecord],
     ) -> LiveFinish {
         let key = (project, thread);
-        let (registered_turn, file, appended) = {
+        let (file, appended, torn) = {
             let mut registry = self.live_turns.lock().await;
             let Some(entry) = registry.get_mut(&key) else {
                 return LiveFinish::NotLive;
             };
-            // The commit takes the handle: from here the entry only marks the file as owned.
-            let Some(file) = entry.file.take() else {
-                // A failed birth or append, already logged: there is no file of this entry's to
-                // finish.
-                registry.remove(&key);
-                return LiveFinish::NotLive;
-            };
-            (entry.turn_id, file, std::mem::take(&mut entry.appended))
-        };
-        let live_path = paths.live_turn();
-        if registered_turn != turn.id {
-            drop(file);
-            tracing::warn!(
-                %project,
-                %thread,
-                turn_id = %turn.id,
-                registered_turn_id = %registered_turn,
-                action = "finish_live_turn",
-                "committing turn is not the registered live turn; discarding the live file"
-            );
-            remove_live_file(project, thread, registered_turn, &live_path).await;
-            self.live_turns.lock().await.remove(&key);
-            return LiveFinish::NotLive;
-        }
-        let expected: Vec<Option<ItemId>> = turn.items.iter().map(|item| Some(item.id)).collect();
-        if appended != expected {
-            drop(file);
-            tracing::warn!(
-                %project,
-                %thread,
-                turn_id = %turn.id,
-                recorded = appended.len(),
-                items = turn.items.len(),
-                action = "finish_live_turn",
-                "the live file's items are not the committing turn's; committing it whole"
-            );
-            remove_live_file(project, thread, turn.id, &live_path).await;
-            self.live_turns.lock().await.remove(&key);
-            return LiveFinish::NotLive;
-        }
-
-        let tail = history::payload_status_line(&turn.status).and_then(|status| {
-            history::payload_diff_lines(turn, captured).map(|diffs| status + &diffs)
-        });
-        let finished = match tail {
-            Ok(tail) => {
-                let live_path = live_path.clone();
-                let turns_dir = paths.turns_dir();
-                let committed = paths.turn_payload(turn.id);
-                tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                    (&*file).write_all(tail.as_bytes())?;
-                    file.sync_all()?;
-                    // The last handle: no append is in flight under the thread lock.
-                    drop(file);
-                    std::fs::create_dir_all(&turns_dir)?;
-                    rename_noreplace(&live_path, &committed)
-                })
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
-            }
-            Err(e) => Err(std::io::Error::other(e.to_string())),
-        };
-        let committed = paths.turn_payload(turn.id);
-        let outcome = match finished {
-            Ok(()) => LiveFinish::Renamed,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                match read_payload_strict(&committed).await {
-                    // This turn's payload is already durable: the commit keeps it, as on a retry,
-                    // and warns that it did. Only the live file's discard is this function's.
-                    Ok(Some(payload))
-                        if payload.header.as_ref().map(|header| header.turn_id)
-                            == Some(turn.id) =>
-                    {
-                        tracing::debug!(
-                            %project,
-                            %thread,
-                            turn_id = %turn.id,
-                            action = "finish_live_turn",
-                            "this turn's payload is already committed; discarding the live file"
-                        );
-                        remove_live_file(project, thread, turn.id, &live_path).await;
-                        LiveFinish::NotLive
-                    }
-                    other => {
-                        let reason = match other {
-                            Ok(_) => "a payload of another turn".to_owned(),
-                            Err(e) => e.to_string(),
-                        };
-                        tracing::error!(
-                            %project,
-                            %thread,
-                            turn_id = %turn.id,
-                            path = %committed.display(),
-                            %reason,
-                            action = "finish_live_turn",
-                            "the committed payload path is occupied; keeping the live file and \
-                             failing the commit"
-                        );
-                        // The entry stays registered, without its handle, so readers keep treating
-                        // the file as owned while the turn stays blocked in memory.
-                        return LiveFinish::Blocked(PersistError::Io(format!(
-                            "{} is occupied ({reason}); the live turn file was kept",
-                            committed.display()
-                        )));
-                    }
-                }
-            }
-            Err(error) => {
+            if entry.turn_id != turn.id {
                 tracing::warn!(
                     %project,
                     %thread,
                     turn_id = %turn.id,
-                    %error,
+                    registered_turn_id = %entry.turn_id,
                     action = "finish_live_turn",
-                    "could not finish the live turn file; committing this turn whole"
+                    "another turn's live entry is registered; leaving it and its file for \
+                     recovery, and committing this turn whole"
                 );
-                // The rename is the last step, so a failure left the file at the live path.
-                remove_live_file(project, thread, turn.id, &live_path).await;
-                LiveFinish::NotLive
+                return LiveFinish::NotLive;
             }
+            // The commit takes the handle: from here the entry only marks the file as owned.
+            let Some(file) = entry.file.take() else {
+                // A failed birth, already logged: this entry never had a file of its own.
+                registry.remove(&key);
+                return LiveFinish::NotLive;
+            };
+            (file, std::mem::take(&mut entry.appended), entry.torn)
         };
-        self.live_turns.lock().await.remove(&key);
-        outcome
+        let live_path = paths.live_turn();
+        let committed = paths.turn_payload(turn.id);
+
+        let blocked = |error: String| {
+            tracing::error!(
+                %project,
+                %thread,
+                turn_id = %turn.id,
+                path = %live_path.display(),
+                %error,
+                action = "finish_live_turn",
+                "could not finish the live turn file; keeping it and failing the commit"
+            );
+            // The entry stays registered, without its handle, so readers keep treating the file
+            // as owned while the turn stays blocked in memory.
+            LiveFinish::Blocked(PersistError::Io(format!(
+                "{}: {error}; the live turn file was kept",
+                live_path.display()
+            )))
+        };
+
+        let (tail, completed) = match commit_tail(turn, captured, &appended, torn) {
+            Ok(tail) => tail,
+            Err(error) => return blocked(error.to_string()),
+        };
+        if completed > 0 {
+            tracing::warn!(
+                %project,
+                %thread,
+                turn_id = %turn.id,
+                items = completed,
+                action = "finish_live_turn",
+                "the live turn file was missing items an append failed to write; appended them"
+            );
+        }
+        let finished = {
+            let (live_path, turns_dir, committed) =
+                (live_path.clone(), paths.turns_dir(), committed.clone());
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                (&*file).write_all(tail.as_bytes())?;
+                file.sync_all()?;
+                // The last handle: no append is in flight under the thread lock.
+                drop(file);
+                std::fs::create_dir_all(&turns_dir)?;
+                rename_noreplace(&live_path, &committed)
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+        };
+        match finished {
+            Ok(()) => LiveFinish::Renamed,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Only this turn's own readable payload at the target is a commit already made.
+                match read_payload_strict(&committed).await {
+                    Ok(Some(payload))
+                        if payload.header.as_ref().map(|header| header.turn_id)
+                            == Some(turn.id) => {}
+                    Ok(_) => {
+                        return blocked(format!(
+                            "{} is occupied by a payload of another turn",
+                            committed.display()
+                        ));
+                    }
+                    Err(error) => {
+                        return blocked(format!("{} is occupied: {error}", committed.display()));
+                    }
+                }
+                // The durable payload is kept, as the commit keeps one on a retry, and it warns
+                // that it did. The live file is a second copy at a path the next turn needs.
+                match set_live_file_aside(&live_path, "superseded").await {
+                    Ok(aside) => {
+                        tracing::warn!(
+                            %project,
+                            %thread,
+                            turn_id = %turn.id,
+                            aside_path = %aside.display(),
+                            action = "finish_live_turn",
+                            "this turn's payload is already committed; set the live file aside"
+                        );
+                        self.live_turns.lock().await.remove(&key);
+                        LiveFinish::NotLive
+                    }
+                    Err(error) => blocked(error.to_string()),
+                }
+            }
+            Err(error) => blocked(error.to_string()),
+        }
+    }
+
+    /// Release the thread's writer entry once its turn is committed: the live file has become the
+    /// payload the index now names.
+    pub(super) async fn release_live_turn(&self, project: ProjectId, thread: ThreadId) {
+        self.live_turns.lock().await.remove(&(project, thread));
+    }
+
+    /// Move a payload that was renamed into `turns/` back to the live path, because its index
+    /// record could not be appended. Unreferenced in `turns/` it would be invisible; at the live
+    /// path the thread's next turn start recovers it. If the move fails, the payload is the
+    /// unreferenced file a failed commit has always left.
+    pub(super) async fn return_payload_to_live(
+        &self,
+        project: ProjectId,
+        thread: ThreadId,
+        paths: &ThreadPaths,
+        turn_id: TurnId,
+    ) {
+        let (committed, live) = (paths.turn_payload(turn_id), paths.live_turn());
+        match tokio::fs::rename(&committed, &live).await {
+            Ok(()) => tracing::warn!(
+                %project,
+                %thread,
+                %turn_id,
+                path = %live.display(),
+                action = "return_payload_to_live",
+                "the turn's index record could not be appended; its payload is back at the live \
+                 path for the next turn start to recover"
+            ),
+            Err(error) => tracing::error!(
+                %project,
+                %thread,
+                %turn_id,
+                path = %committed.display(),
+                %error,
+                action = "return_payload_to_live",
+                "could not move the payload back after its index append failed; it is left \
+                 unreferenced"
+            ),
+        }
     }
 
     /// The turn a crashed `live.jsonl` holds, for reads to show (D7): the thread has no entry, the
@@ -647,7 +695,7 @@ impl PersistStore {
             // cannot be read around: nothing names the turn. Its records are set aside, never
             // deleted, and the thread's next turn may start.
             Err(PersistError::Corrupt(reason)) => {
-                let quarantined = quarantine_live_file(&path).await?;
+                let quarantined = set_live_file_aside(&path, "corrupt").await?;
                 tracing::error!(
                     %project,
                     %thread,
@@ -776,21 +824,9 @@ impl PersistStore {
             .await
         {
             Ok(commit) => commit,
-            Err(error) => {
-                // The index does not name the turn, so put the file back where the next attempt
-                // looks for it; an unreferenced payload in `turns/` is what a failed commit leaves.
-                if let Err(rename_error) = tokio::fs::rename(&committed, &path).await {
-                    tracing::error!(
-                        %project,
-                        %thread,
-                        turn_id = %turn.id,
-                        error = %rename_error,
-                        action = "recover_live_turn",
-                        "could not move the recovered payload back after its index append failed"
-                    );
-                }
-                return Err(error);
-            }
+            // The commit moved the file back to the live path when its index append failed, so
+            // the next attempt finds it there.
+            Err(error) => return Err(error),
         };
         tracing::warn!(
             %project,
@@ -1056,27 +1092,29 @@ fn finish_crashed_file(
     rename_noreplace(path, committed)
 }
 
-/// Move `from` to `to` in one step, failing with `AlreadyExists` instead of replacing a file at
-/// `to`. A plain rename would silently replace a committed payload; a live file must never do that.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+/// Move `from` to `to`, failing with `AlreadyExists` instead of replacing a file at `to`: a plain
+/// rename would silently replace a committed payload, and a live file must never do that.
+///
+/// Link the new name, which fails if it is taken, then remove the old one. Hard links are all it
+/// asks of the filesystem. It is two steps, so a crash between them leaves both names on one
+/// file; that half-done move is finished the next time it is attempted, since a target that
+/// already is the same file only needs the old name removed.
 fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        from,
-        rustix::fs::CWD,
-        to,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(std::io::Error::from)
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && same_file(from, to) => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::remove_file(from)
 }
 
-/// Where no single no-replace rename exists: link the new name, which fails if it is taken, then
-/// remove the old one. A crash between the two leaves both names on one file, which recovery reads
-/// as an occupied path and refuses, keeping the bytes.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
+/// Whether two paths name one file, as the two ends of a move a crash interrupted do.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
 }
 
 /// What a crashed live file holds, as the read view shows it and recovery commits it.
@@ -1099,16 +1137,28 @@ fn prologue_is_complete(data: &str) -> bool {
 
 /// Parse a live file's bytes, best effort. `Ok(None)` for a birth that never finished.
 fn live_payload_of(path: &Path, data: &str) -> Result<Option<TurnPayload>, PersistError> {
-    let parsed = history::parse_live_turn_payload(path, data);
-    if !prologue_is_complete(data) {
-        // The two-line prologue is this format's shape. A header declaring a newer format
-        // belongs to a build whose births may look different, so it is still left alone.
-        return match parsed {
-            Err(error @ PersistError::Invalid(_)) => Err(error),
-            _ => Ok(None),
-        };
+    if prologue_is_complete(data) {
+        return history::parse_live_turn_payload(path, data).map(Some);
     }
-    parsed.map(Some)
+    // The two-line prologue is this format's shape. A header declaring a newer format belongs to
+    // a build whose births may look different, so it is still left alone. Only the first line is
+    // looked at: an unfinished birth is not a payload to parse, or to warn about on every read.
+    let format = data
+        .lines()
+        .next()
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|header| header.get("kind").and_then(|kind| kind.as_str()) == Some("turn_header"))
+        .and_then(|header| header.get("format")?.as_u64());
+    match format {
+        Some(format) if format > u64::from(crate::layout::TURN_PAYLOAD_FORMAT) => {
+            Err(PersistError::Invalid(format!(
+                "{}: turn payload format {format} is newer than this build understands ({})",
+                path.display(),
+                crate::layout::TURN_PAYLOAD_FORMAT
+            )))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The `Interrupted` turn a crashed live file's bytes hold: one function for the read view and
@@ -1153,33 +1203,52 @@ async fn start_from_file(
     Ok(earliest_item.map_or(born, |earliest| earliest.min(born)))
 }
 
-/// Set a live file aside as `live.jsonl.corrupt-<ts>`, as an unreadable committed payload is:
-/// the bytes stay on disk for inspection and the path is free for the thread's next turn.
-async fn quarantine_live_file(path: &Path) -> Result<PathBuf, PersistError> {
+/// What the commit still has to append to finish a live file: any item the file does not hold as
+/// the turn has it, at its display index and with its diff bodies inline, then the turn's final
+/// usage, its status and its diff records. With it, how many items that was. Records fold by item
+/// id and sort by index, so an item appended here reads exactly where an on-time append would
+/// have put it.
+///
+/// The `usage` record is for a commit that fails after this is written: the file then stays, or
+/// returns, at the live path, and recovery credits its last `usage` record. Without this one that
+/// would be the last interim update, not what the completed turn reported.
+fn commit_tail(
+    turn: &Turn,
+    captured: &[CapturedDiffRecord],
+    appended: &[Option<ItemId>],
+    torn: bool,
+) -> Result<(String, usize), PersistError> {
+    let mut tail = String::new();
+    if torn {
+        tail.push('\n');
+    }
+    let mut completed = 0;
+    for (index, item) in turn.items.iter().enumerate() {
+        if appended.get(index).copied().flatten() != Some(item.id) {
+            let item = history::item_with_inline_diffs(item, captured)?;
+            tail.push_str(&history::payload_item_line_indexed(index, &item)?);
+            completed += 1;
+        }
+    }
+    tail.push_str(&history::payload_usage_line(
+        &turn.usage,
+        turn.model.as_known(),
+    )?);
+    tail.push_str(&history::payload_status_line(&turn.status)?);
+    tail.push_str(&history::payload_diff_lines(turn, captured)?);
+    Ok((tail, completed))
+}
+
+/// Set a live file aside as `live.jsonl.<reason>-<ts>`, as an unreadable committed payload is set
+/// aside as `.corrupt-<ts>`: the bytes stay on disk and the path is free for the thread's next
+/// turn.
+async fn set_live_file_aside(path: &Path, reason: &str) -> Result<PathBuf, PersistError> {
     let ts = Utc::now().format("%Y%m%dT%H%M%S");
-    let quarantined = PathBuf::from(format!("{}.corrupt-{ts}", path.display()));
+    let quarantined = PathBuf::from(format!("{}.{reason}-{ts}", path.display()));
     tokio::fs::rename(path, &quarantined)
         .await
         .map_err(|e| PersistError::Io(format!("{}: {e}", path.display())))?;
     Ok(quarantined)
-}
-
-/// Delete a live file this process wrote, best effort: the turn is committed whole either way,
-/// and a file left behind is one recovery will find.
-async fn remove_live_file(project: ProjectId, thread: ThreadId, turn_id: TurnId, path: &Path) {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => tracing::warn!(
-            %project,
-            %thread,
-            %turn_id,
-            path = %path.display(),
-            %error,
-            action = "remove_live_turn_file",
-            "could not delete the live turn file"
-        ),
-    }
 }
 
 async fn remove_file_strict(path: &Path) -> Result<(), PersistError> {
@@ -1306,6 +1375,22 @@ mod tests {
                 .recover_live_turn(self.project, self.thread, incoming)
                 .await
         }
+    }
+
+    /// Whether a committed payload was finished from its live file: only that path leaves the
+    /// header's live fields in it, the whole-file write has none.
+    async fn committed_by_rename(fixture: &Fixture, turn: TurnId) -> bool {
+        let committed = fixture.paths().await.turn_payload(turn);
+        let data = tokio::fs::read_to_string(&committed).await.unwrap();
+        history::parse_turn_payload(&committed, &data)
+            .unwrap()
+            .header
+            .is_some_and(|header| header.started_at.is_some())
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
     fn at(rfc3339: &str) -> DateTime<Utc> {
@@ -1623,37 +1708,153 @@ mod tests {
         );
     }
 
-    /// A failed append leaves a file missing a record, so it is deleted and the commit writes the
-    /// turn whole. An item whose diff body is not at hand is such a failure.
+    /// A failed append never costs the file: it keeps what it holds, later appends carry on, and
+    /// the commit appends the record that is missing and still commits by rename. An item whose
+    /// diff body is not at hand is such a failure.
     #[tokio::test]
     #[traced_test]
-    async fn a_failed_append_deletes_the_file_and_the_commit_writes_whole() {
+    async fn a_failed_append_keeps_the_file_and_the_commit_completes_it() {
         let fixture = Fixture::new().await;
         let (change, body) = file_change(Utc::now());
-        let turn = turn(vec![change.clone()]);
+        let reply = message("done", Utc::now());
+        let turn = turn(vec![change.clone(), reply.clone()]);
         fixture.begin(&turn).await;
+        let prologue = fixture.live_bytes().await.unwrap();
         fixture.append(turn.id, 0, &change, &[]).await;
-        assert!(logs_contain("live turn file write failed"));
-        assert!(fixture.live_bytes().await.is_none());
-        fixture.usage(turn.id, TokenUsage::new(1, 1), None).await;
-        assert!(
-            fixture.live_bytes().await.is_none(),
-            "a failed entry appends nothing"
+        assert!(logs_contain("live turn file append failed"));
+        assert_eq!(
+            fixture.live_bytes().await.as_deref(),
+            Some(prologue.as_str()),
+            "nothing was written, and nothing was deleted"
         );
+        fixture.append(turn.id, 1, &reply, &[]).await;
+        assert_eq!(fixture.live_bytes().await.unwrap().lines().count(), 3);
 
         fixture.commit(&turn, &[body]).await;
-        let items = fixture
-            .store
-            .load_turn_items(fixture.project, fixture.thread, turn.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(items.len(), 1);
+        assert!(logs_contain("was missing items an append failed to write"));
+        assert!(committed_by_rename(&fixture, turn.id).await);
+        assert!(fixture.live_bytes().await.is_none());
         assert!(!fixture.registered().await);
+        let all = fixture
+            .store
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(
+            all[0].items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![change.id, reply.id],
+            "the late record reads at its display index, not at the end"
+        );
+        assert_eq!(all[0].skipped_records, 0);
+        assert!(
+            fixture
+                .store
+                .load_captured_diff(
+                    fixture.project,
+                    fixture.thread,
+                    turn.id,
+                    match &all[0].items[0].payload {
+                        ItemPayload::FileChange { changes, .. } =>
+                            &changes[0].captured_diff.as_ref().unwrap().id,
+                        other => panic!("{other:?}"),
+                    }
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "with its diff body"
+        );
+    }
+
+    /// A write that fails may leave part of a record behind. The file is kept, the next write
+    /// starts on a line of its own so the torn one costs nothing else, and the commit writes
+    /// again whatever the failed write carried: a repeat completion that never landed must not
+    /// leave its stale first record as the item's last word.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_failed_write_keeps_the_file_and_the_commit_rewrites_the_record() {
+        let fixture = Fixture::new().await;
+        let key = (fixture.project, fixture.thread);
+        let mut first = message("running", Utc::now());
+        let second = message("two", Utc::now());
+        let third = message("three", Utc::now());
+        let mut turn = self::turn(vec![]);
+        fixture.begin(&turn).await;
+        fixture.append(turn.id, 0, &first, &[]).await;
+        let path = fixture.paths().await.live_turn();
+
+        // A write that fails partway: the handle refuses the write, and the bytes a real partial
+        // write would have left are put at the end of the file.
+        let fail_next_append = async |fixture: &Fixture, index: usize, item: &Item| {
+            let good = fixture
+                .store
+                .live_turns
+                .lock()
+                .await
+                .get_mut(&key)
+                .unwrap()
+                .file
+                .replace(Arc::new(std::fs::File::open(&path).unwrap()));
+            fixture.append(turn.id, index, item, &[]).await;
+            fixture
+                .store
+                .live_turns
+                .lock()
+                .await
+                .get_mut(&key)
+                .unwrap()
+                .file = good;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(br#"{"kind":"item","index":0,"item":{"id":"#)
+                .unwrap();
+        };
+
+        // The repeat completion of the first item is torn, then the second item lands.
+        first.payload = ItemPayload::AgentMessage {
+            text: "settled".into(),
+        };
+        fail_next_append(&fixture, 0, &first).await;
+        assert!(logs_contain("live turn file append failed"));
+        fixture.append(turn.id, 1, &second, &[]).await;
+        // The last append before the commit is torn too.
+        fail_next_append(&fixture, 2, &third).await;
+
+        turn.items = vec![first.clone(), second.clone(), third.clone()];
+        fixture.commit(&turn, &[]).await;
+        assert!(committed_by_rename(&fixture, turn.id).await);
+        let all = fixture
+            .store
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(all[0].items, vec![first, second, third]);
+        assert_eq!(
+            all[0].skipped_records, 2,
+            "the two torn lines, and nothing they touched"
+        );
+        assert_eq!(all[0].status.kind, TurnStatusKind::Completed);
+        // Two appends failed: one warning for the turn, the repeat at debug.
+        logs_assert(|lines: &[&str]| {
+            let warned = lines
+                .iter()
+                .filter(|line| line.contains("live turn file append failed; the file is kept"))
+                .count();
+            let repeated = lines
+                .iter()
+                .filter(|line| line.contains("live turn file append failed again"))
+                .count();
+            match (warned, repeated) {
+                (1, 1) => Ok(()),
+                other => Err(format!("warned and repeated: {other:?}")),
+            }
+        });
     }
 
     /// The commit never replaces a payload already in `turns/`: the durable one stays, as on a
-    /// retry, and the live file is discarded.
+    /// retry, and the live file is set aside beside it.
     #[tokio::test]
     #[traced_test]
     async fn a_commit_keeps_a_payload_already_in_place() {
@@ -1682,22 +1883,31 @@ mod tests {
         );
         assert!(fixture.live_bytes().await.is_none());
         assert!(!fixture.registered().await);
+        // The live file is a second copy: set aside, never deleted.
+        let aside = std::fs::read_dir(paths.dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("live.jsonl.superseded-"))
+            .count();
+        assert_eq!(aside, 1);
     }
 
+    /// A commit that finds another turn's entry registered touches neither it nor its file: it
+    /// is not this turn's to finish. The turn commits whole.
     #[tokio::test]
     #[traced_test]
-    async fn a_commit_of_another_turn_discards_the_live_file_and_writes_whole() {
+    async fn a_commit_of_another_turn_leaves_the_registered_file_alone() {
         let fixture = Fixture::new().await;
         let live = turn(vec![]);
         fixture.begin(&live).await;
+        let before = fixture.live_bytes().await.unwrap();
         let other = turn(vec![message("x", Utc::now())]);
         fixture.commit(&other, &[]).await;
-        assert!(logs_contain(
-            "committing turn is not the registered live turn"
-        ));
-        assert!(fixture.live_bytes().await.is_none());
-        assert!(!fixture.registered().await);
+        assert!(logs_contain("another turn's live entry is registered"));
+        assert_eq!(fixture.live_bytes().await.as_deref(), Some(before.as_str()));
+        assert!(fixture.registered().await);
         assert!(fixture.paths().await.turn_payload(other.id).exists());
+        assert!(!committed_by_rename(&fixture, other.id).await);
     }
 
     /// Anything at `turns/<turn_id>.jsonl` that is not this turn's payload makes the commit fail
@@ -1724,7 +1934,7 @@ mod tests {
             )
             .await;
         assert!(result.is_err());
-        assert!(logs_contain("the committed payload path is occupied"));
+        assert!(logs_contain("could not finish the live turn file"));
         assert!(fixture.live_bytes().await.is_some());
         assert!(
             fixture.registered().await,
@@ -1778,20 +1988,21 @@ mod tests {
         assert_eq!(items, vec![first]);
     }
 
-    /// A live file that does not hold exactly the committing turn's items is not finished: the
-    /// turn is written whole, so no item is lost to a missed append.
+    /// A live file missing an item of the committing turn is completed, not replaced: the commit
+    /// appends the item and still finishes the file by rename.
     #[tokio::test]
     #[traced_test]
-    async fn a_live_file_missing_an_item_is_committed_whole() {
+    async fn a_live_file_missing_an_item_is_completed_at_commit() {
         let fixture = Fixture::new().await;
         let first = message("one", Utc::now());
         let second = message("two", Utc::now());
-        let turn = turn(vec![first.clone(), second]);
+        let turn = turn(vec![first.clone(), second.clone()]);
         fixture.begin(&turn).await;
-        fixture.append(turn.id, 0, &first, &[]).await;
+        fixture.append(turn.id, 1, &second, &[]).await;
 
         fixture.commit(&turn, &[]).await;
-        assert!(logs_contain("are not the committing turn's"));
+        assert!(logs_contain("was missing items an append failed to write"));
+        assert!(committed_by_rename(&fixture, turn.id).await);
         assert!(fixture.live_bytes().await.is_none());
         let items = fixture
             .store
@@ -1799,7 +2010,186 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(items.len(), 2);
+        assert_eq!(items, vec![first, second]);
+    }
+
+    /// A commit that cannot move its live file into `turns/` fails and leaves the file where it
+    /// is, with everything the turn recorded. Nothing is deleted and nothing is written whole in
+    /// its place. After a restart the turn reads as interrupted and is recovered.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_commit_that_cannot_move_its_file_fails_and_keeps_it() {
+        let fixture = Fixture::new().await;
+        let reply = message("done", Utc::now());
+        let turn = turn(vec![reply.clone()]);
+        fixture.begin(&turn).await;
+        fixture.append(turn.id, 0, &reply, &[]).await;
+        let paths = fixture.paths().await;
+        tokio::fs::create_dir_all(paths.turns_dir()).await.unwrap();
+        set_mode(&paths.turns_dir(), 0o555);
+        if std::fs::write(paths.turns_dir().join("probe"), "").is_ok() {
+            // Running as root: permissions cannot make the rename fail here.
+            set_mode(&paths.turns_dir(), 0o755);
+            return;
+        }
+
+        let result = fixture
+            .store
+            .append_turn_with_diffs_and_update_aggregates(
+                fixture.project,
+                fixture.thread,
+                &turn,
+                &[],
+            )
+            .await;
+        set_mode(&paths.turns_dir(), 0o755);
+        assert!(result.is_err());
+        assert!(logs_contain("could not finish the live turn file"));
+        assert!(fixture.live_bytes().await.is_some());
+        assert!(!paths.turn_payload(turn.id).exists());
+        assert!(
+            fixture.registered().await,
+            "still owned while the turn stays blocked in memory"
+        );
+        assert!(
+            fixture
+                .store
+                .load_all_turns(fixture.project, fixture.thread)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an owned file is not shown as a crash"
+        );
+
+        let restarted = PersistStore::new(fixture._tmp.path().to_path_buf());
+        let shown = restarted
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, turn.id);
+        assert_eq!(shown[0].status.kind, TurnStatusKind::Interrupted);
+        assert_eq!(shown[0].items, vec![reply]);
+        let recovered = restarted
+            .recover_live_turn(fixture.project, fixture.thread, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.turn_id, turn.id);
+        assert_eq!(
+            recovered.usage, turn.usage,
+            "what the completed turn reported, written with the commit's tail"
+        );
+    }
+
+    /// If the index record cannot be appended after the rename, the payload goes back to the live
+    /// path. Left in `turns/` nothing would name it; at the live path a restart shows the turn
+    /// and the next turn start commits it.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_commit_whose_index_append_fails_puts_the_payload_back() {
+        let fixture = Fixture::new().await;
+        let reply = message("done", Utc::now());
+        let turn = turn(vec![reply.clone()]);
+        fixture.begin(&turn).await;
+        fixture.append(turn.id, 0, &reply, &[]).await;
+        let paths = fixture.paths().await;
+        set_mode(&paths.history(), 0o444);
+        if std::fs::OpenOptions::new()
+            .append(true)
+            .open(paths.history())
+            .is_ok()
+        {
+            // Running as root: permissions cannot make the append fail here.
+            set_mode(&paths.history(), 0o644);
+            return;
+        }
+
+        let result = fixture
+            .store
+            .append_turn_with_diffs_and_update_aggregates(
+                fixture.project,
+                fixture.thread,
+                &turn,
+                &[],
+            )
+            .await;
+        set_mode(&paths.history(), 0o644);
+        assert!(result.is_err());
+        assert!(logs_contain("its payload is back at the live path"));
+        assert!(paths.turns_dir().exists(), "the rename had happened");
+        assert!(!paths.turn_payload(turn.id).exists());
+        assert!(fixture.live_bytes().await.is_some());
+        assert!(fixture.registered().await);
+
+        let restarted = PersistStore::new(fixture._tmp.path().to_path_buf());
+        let shown = restarted
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].status.kind, TurnStatusKind::Interrupted);
+        assert_eq!(shown[0].items, vec![reply]);
+        let recovered = restarted
+            .recover_live_turn(fixture.project, fixture.thread, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.turn_id, turn.id);
+        assert_eq!(recovered.usage, turn.usage);
+        assert_eq!(
+            restarted
+                .load_turn_records(fixture.project, fixture.thread)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// The move into `turns/` is a link and then an unlink. A crash between the two leaves both
+    /// names on one file, and the next attempt finishes the move instead of refusing a target
+    /// that is taken: by the commit's own half-done step.
+    #[tokio::test]
+    async fn a_move_interrupted_between_its_two_steps_is_finished() {
+        let fixture = Fixture::new().await;
+        let turn = crashed(&fixture).await;
+        let paths = fixture.paths().await;
+        tokio::fs::create_dir_all(paths.turns_dir()).await.unwrap();
+        std::fs::hard_link(paths.live_turn(), paths.turn_payload(turn.id)).unwrap();
+
+        let shown = fixture
+            .store
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].status.kind, TurnStatusKind::Interrupted);
+
+        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        assert_eq!(recovered.turn_id, turn.id);
+        assert!(fixture.live_bytes().await.is_none());
+        assert!(paths.turn_payload(turn.id).exists());
+        let all = fixture
+            .store
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].items.len(), 2);
+
+        // A different file at the target is still never replaced.
+        let other = crashed(&fixture).await;
+        tokio::fs::write(paths.turn_payload(other.id), "unrelated")
+            .await
+            .unwrap();
+        assert!(fixture.recover(None).await.is_err());
+        assert_eq!(
+            tokio::fs::read_to_string(paths.turn_payload(other.id))
+                .await
+                .unwrap(),
+            "unrelated"
+        );
     }
 
     // ---- Read view ----
@@ -1878,6 +2268,7 @@ mod tests {
     /// A file a running turn owns is never read as a crash, including one born after the reader
     /// would have looked and one mid-commit between closing its handle and its rename.
     #[tokio::test]
+    #[traced_test]
     async fn an_owned_or_unfinished_file_is_never_shown() {
         let fixture = Fixture::new().await;
         let (store, project, thread) = (&fixture.store, fixture.project, fixture.thread);
@@ -1929,6 +2320,9 @@ mod tests {
             );
             assert!(path.exists(), "a read never deletes");
         }
+        // An unfinished birth is not parsed at all, so no read warns about what it lacks.
+        assert!(!logs_contain("placeholder prompt"));
+        assert!(!logs_contain("skipping unreadable record"));
     }
 
     /// The lookup and the open are one step under the registry's mutex: while a reader holds it, a
@@ -2520,7 +2914,8 @@ mod tests {
             "the failure came after the rename, not before it"
         );
         assert!(!paths.turn_payload(turn.id).exists());
-        assert!(!logs_contain("could not move the recovered payload back"));
+        assert!(logs_contain("its payload is back at the live path"));
+        assert!(!logs_contain("could not move the payload back"));
         let shown = fixture
             .store
             .load_all_turns(fixture.project, fixture.thread)
@@ -2696,7 +3091,7 @@ mod tests {
         // The stray item was not recorded as written either: the commit still finishes the file.
         fixture.commit(&turn, &[]).await;
         assert!(fixture.live_bytes().await.is_none());
-        assert!(!logs_contain("are not the committing turn's"));
+        assert!(!logs_contain("was missing items"));
     }
 
     /// A readable payload of *another* turn at `turns/<turn_id>.jsonl` is not this turn's durable
