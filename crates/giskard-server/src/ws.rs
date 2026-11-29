@@ -157,6 +157,10 @@ impl WsError {
                 ("thread_read_only", "Agent-owned threads are read-only.")
             }
             HarnessError::Timeout(_) => ("harness_timeout", "Harness operation timed out."),
+            HarnessError::TurnRecoveryBlocked { .. } => (
+                "turn_persistence_blocked",
+                "The thread's interrupted turn could not be recovered, so no new turn can start.",
+            ),
         };
         let mut ws_error = Self::new(code, ErrorSeverity::Error, message)
             .detail(error.to_string())

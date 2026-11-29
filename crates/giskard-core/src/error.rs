@@ -29,6 +29,12 @@ pub enum HarnessError {
     ThreadReadOnly { thread: ThreadId },
     #[error("operation timed out: {0}")]
     Timeout(String),
+    /// A turn was refused before reaching the harness because the thread's crashed live turn
+    /// could not be committed first: a new live file cannot be born over it.
+    #[error(
+        "thread {thread} cannot start a turn until its interrupted turn is recovered: {detail}"
+    )]
+    TurnRecoveryBlocked { thread: ThreadId, detail: String },
 }
 
 /// Errors from the persistence layer (spec §5).

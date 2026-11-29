@@ -1,8 +1,7 @@
 //! The live turn file: `threads/<thread_id>/live.jsonl`, the in-flight turn's payload.
 //!
 //! While a turn runs, its payload accumulates here in the payload format, so a crash can no longer
-//! lose the prompt or a completed item (`docs/live-turn-pagination-and-persistence-plan/
-//! p1-live-turn-file.md`, D2–D8 and D10):
+//! lose the prompt or a completed item (spec §5.4, LF1–LF8):
 //!
 //! - **Birth** registers the thread's entry, then creates the file only if none exists and writes
 //!   the prologue, the `turn_header` and the prompt, in one write and one fsync.

@@ -122,14 +122,15 @@ Cargo workspace with 9 crates under `crates/`:
   methods; do not claim or replace mapper identity and publish its event log as separate
   operations. Traffic discovery must go through the same route methods. Resume-fallback
   replacement must require the exact prior native/Giskard binding.
-- Atomic writes (temp file + fsync + rename) for every *whole-file* write. Two files are appended
-  to instead, with one `write_all` and no fsync: `history.jsonl`, which has always been append-only
-  because a turn record is bounded, and a turn payload *amendment* — a terminal item settling after
-  its turn committed, appended rather than rewriting a file whose size is the agent's to decide.
-  Each reader pays for that, but not the same way: the index forgives exactly one torn *final* line
-  and still fails the thread on a bad interior one, while a payload skips and counts any record it
-  cannot parse wherever it sits, so damage costs only the records it touched (spec LA5). Nothing
-  else appends.
+- Atomic writes (temp file + fsync + rename) for every *whole-file* write. Three files are
+  appended to instead, with one `write_all` and no fsync: `history.jsonl`, which has always been
+  append-only because a turn record is bounded; a turn payload *amendment* — a terminal item
+  settling after its turn committed, appended rather than rewriting a file whose size is the
+  agent's to decide; and the in-flight turn's `live.jsonl`, one record per completion or usage
+  update, renamed into `turns/` at commit (spec LF1–LF3). Each reader pays for that, but not the
+  same way: the index forgives exactly one torn *final* line and still fails the thread on a bad
+  interior one, while a payload or live file skips and counts any record it cannot parse wherever
+  it sits, so damage costs only the records it touched (spec LA5). Nothing else appends.
 - The store's per-thread locks are in-process `Mutex`es and order nothing between binaries. Anything
   that rewrites or deletes store files from outside `giskard-server` must hold the advisory
   data-directory lock (`giskard_persist::DataDirLock`, `<data_dir>/.giskard.lock`) and fail rather
@@ -143,7 +144,8 @@ Cargo workspace with 9 crates under `crates/`:
   `threads/<id>/turns/<turn_id>.jsonl`, which is written atomically at commit and only ever
   extended afterwards, one appended record per amendment. Never add an agent-driven field
   to a turn record: the index staying small no matter what the agent did is the property the split
-  exists to create. A turn commits payload first, index last.
+  exists to create. A turn commits payload first, index last, and a live turn's file is finished
+  and renamed into place before its index record.
 - Every on-disk format states its own version in the file it governs (the `history.jsonl` header for
   the layout, each payload header for that turn). Unknown `kind` values are skipped with a warning;
   a newer payload format fails that turn only; a newer history format fails the thread.

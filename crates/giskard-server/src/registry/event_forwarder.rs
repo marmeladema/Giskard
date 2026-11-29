@@ -360,6 +360,11 @@ impl CurrentTurnItems {
         self.indexes.clear();
         std::mem::take(&mut self.items)
     }
+
+    /// An item's display position, which its live file record carries.
+    fn index_of(&self, id: ItemId) -> Option<usize> {
+        self.indexes.get(&id).copied()
+    }
 }
 
 async fn persisted_turn_ids(
@@ -1044,6 +1049,18 @@ impl ThreadEventForwarder {
         }
         if self.inflight.is_some() || self.admitted.is_some() || self.turn.owned_turn.is_some() {
             reject(intent, HarnessError::ThreadBusy { thread: thread_id });
+            return;
+        }
+        // A crashed turn's live file has to be committed before a new one can be born, and before
+        // the harness sees the prompt: past this point the turn can no longer be refused.
+        if let Err(error) = self.recover_crashed_turn(None).await {
+            reject(
+                intent,
+                HarnessError::TurnRecoveryBlocked {
+                    thread: thread_id,
+                    detail: error.to_string(),
+                },
+            );
             return;
         }
         let context = match &intent {
@@ -1933,6 +1950,31 @@ impl ThreadEventForwarder {
                 .await
                 .ok()
                 .flatten();
+            // An external turn is already running in the harness, so it cannot be refused: if the
+            // thread's crashed turn cannot be committed first, the thread is blocked instead.
+            if let Err(error) = self.recover_crashed_turn(Some(turn)).await {
+                error!(%project_id, %thread_id, %turn, %error,
+                    "cannot recover the thread's interrupted turn before an external turn; blocking the thread");
+                self.services
+                    .hub
+                    .publish(
+                        thread_id,
+                        Outbound::Error(giskard_proto::ErrorInfo {
+                            code: "turn_persistence_blocked".into(),
+                            severity: giskard_proto::ErrorSeverity::Error,
+                            message: "The thread's interrupted turn could not be recovered; this \
+                                      thread remains blocked."
+                                .into(),
+                            detail: Some(error.to_string()),
+                            thread_id: Some(thread_id),
+                            action: Some("recover_live_turn".into()),
+                            request_id: None,
+                            process_id: None,
+                        }),
+                    )
+                    .await;
+                return Err(ForwarderExitReason::PersistenceBlocked);
+            }
             let defaults = external_turn_defaults(&self.binding, persisted.as_ref());
             let classification = self.coordinator.classification().await;
             let context = TurnContext {
@@ -1964,6 +2006,24 @@ impl ThreadEventForwarder {
         self.turn.context = context;
         self.turn.lease = Some(lease);
         self.turn.owned_turn = Some(turn);
+        // The attach time, not whatever the previous turn left in `started_at`: it is what a
+        // recovered turn starts at if this one crashes before `TurnStarted`, which re-stamps it.
+        let started_at = Utc::now();
+        self.turn.started_at = started_at;
+        let live = self
+            .services
+            .thread_metadata
+            .begin_live_turn(
+                project_id,
+                thread_id,
+                turn,
+                &self.turn.context.user_input,
+                &self.turn.context.model,
+                self.turn.context.mode,
+                started_at,
+            )
+            .await;
+        debug!(%project_id, %thread_id, %turn, outcome = ?live, "began the turn's live file");
         if !matches!(event, AgentEvent::TurnStarted { .. }) {
             debug!(
                 %thread_id,
@@ -2075,7 +2135,118 @@ impl ThreadEventForwarder {
                     }
                 }
             }
+            // After both adoption paths: the record carries the model the turn has resolved to,
+            // which is what its index record would name, not the one this event reported.
+            if let Some(owned) = self.turn.owned_turn {
+                self.services
+                    .thread_metadata
+                    .append_live_usage(
+                        project_id,
+                        thread_id,
+                        owned,
+                        usage,
+                        self.turn.context.model.as_known(),
+                    )
+                    .await;
+            }
         }
+    }
+
+    /// Append a completion to the turn's live file at its display position, with the bodies of
+    /// its captured diffs so the record is complete on disk. `event_turn` keys the runtime's diff
+    /// storage, the owned turn the live file.
+    async fn append_live_item(&mut self, event_turn: TurnId, item: &Item) {
+        let Some(owned) = self.turn.owned_turn else {
+            return;
+        };
+        let Some(index) = self.turn.items.index_of(item.id) else {
+            return;
+        };
+        let mut captured = Vec::new();
+        if let ItemPayload::FileChange { changes, .. } = &item.payload {
+            for descriptor in changes
+                .iter()
+                .filter_map(|change| change.captured_diff.as_ref())
+            {
+                if let crate::thread_runtime::RuntimeDiffLookup::Found(record) = self
+                    .services
+                    .runtime
+                    .captured_diff(&self.authority, event_turn, &descriptor.id)
+                {
+                    captured.push(record);
+                }
+            }
+        }
+        self.services
+            .thread_metadata
+            .append_live_item(
+                self.binding.project_id,
+                self.thread_id(),
+                owned,
+                index,
+                item,
+                &captured,
+            )
+            .await;
+    }
+
+    /// Commit the thread's crashed live turn, if it has one, before a new turn starts (spec LF6).
+    ///
+    /// Credits the recovered usage to the project and global ledgers, as a commit does, and marks
+    /// the turn persisted so a replayed event for it takes the late path. `incoming` is the turn
+    /// about to attach, so an external turn being re-attached discards its own earlier file. An
+    /// error means the file is still in place and the new turn must not start.
+    async fn recover_crashed_turn(
+        &mut self,
+        incoming: Option<TurnId>,
+    ) -> Result<(), giskard_persist::PersistError> {
+        let project_id = self.binding.project_id;
+        let thread_id = self.thread_id();
+        let recovered = match self
+            .services
+            .thread_metadata
+            .recover_live_turn(project_id, thread_id, incoming)
+            .await
+        {
+            Ok(Some(recovered)) => recovered,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                warn!(%project_id, %thread_id, %error, action = "recover_live_turn",
+                    "could not recover the thread's interrupted turn");
+                return Err(error);
+            }
+        };
+        self.seen_turn_ids.insert(recovered.turn_id);
+        // As a commit does: the ledgers learn of the usage once the thread's own aggregates hold it.
+        if matches!(
+            recovered.commit,
+            TurnCommitOutcome::MetadataMutation(
+                ThreadMutation::Changed { .. } | ThreadMutation::Unchanged { .. }
+            )
+        ) {
+            let date = recovered.completed_at.format("%Y-%m-%d").to_string();
+            match recovered.model.into_known() {
+                Some(model) => {
+                    self.services
+                        .ledger
+                        .record(
+                            project_id,
+                            date,
+                            model.provider,
+                            model.model,
+                            recovered.usage,
+                        )
+                        .await;
+                }
+                None => {
+                    self.services
+                        .ledger
+                        .record_unattributed(project_id, date, recovered.usage)
+                        .await;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Per-kind bookkeeping for an owned event: turn start state, driver links for started and
@@ -2119,6 +2290,7 @@ impl ThreadEventForwarder {
                         "recovered stale current-turn item index"
                     );
                 }
+                self.append_live_item(*turn, item).await;
             }
             AgentEvent::DiffUpdated { diff, .. } => {
                 let existing = self.turn.diffs.iter_mut().find(|d| d.path == diff.path);
@@ -5235,6 +5407,16 @@ mod tests {
             None,
             driver,
         );
+        // Admission reserves the runtime for the queued intent. Wait for it, so a test that later
+        // replaces the runtime's authority knows the reservation cannot land after that and make
+        // the stale authority current again.
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+            while !runtime.has_active_turn(&authority) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queued intent should be admitted");
         LateOutcomeFixture {
             _tmp: tmp,
             store,
@@ -7685,5 +7867,617 @@ mod tests {
                 completes: Some((turn, usage, status)),
             }
         );
+    }
+
+    // ---- Live turn file (spec LF1–LF6) ----
+
+    fn live_turn_path(
+        store: &PersistStore,
+        project: ProjectId,
+        thread: ThreadId,
+    ) -> std::path::PathBuf {
+        store
+            .data_dir()
+            .join("projects")
+            .join(project.to_string())
+            .join("threads")
+            .join(thread.to_string())
+            .join("live.jsonl")
+    }
+
+    async fn wait_for_live_lines(path: &std::path::Path, lines: usize) -> String {
+        tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(data) = tokio::fs::read_to_string(path).await
+                    && data.lines().count() >= lines
+                {
+                    return data;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the live turn file should reach the expected record count")
+    }
+
+    /// What a process dying mid-turn leaves: a live file with a prologue, one item and a usage
+    /// update, and nothing registered as its writer.
+    async fn write_crashed_turn(
+        store: &PersistStore,
+        project: ProjectId,
+        thread: ThreadId,
+        model: &ModelRef,
+    ) -> TurnId {
+        use giskard_persist::history;
+        let turn = TurnId::new();
+        let started = Utc::now() - chrono::Duration::hours(1);
+        let mut data = String::from_utf8(
+            history::live_turn_prologue(
+                turn,
+                &UserInput::text("before the crash"),
+                &TurnModel::Known(model.clone()),
+                TurnMode::Known(Mode::Build),
+                started,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let reply = Item {
+            id: ItemId::new(),
+            harness_item_id: "agent_crashed".into(),
+            payload: ItemPayload::AgentMessage {
+                text: "halfway".into(),
+            },
+            created_at: started,
+        };
+        data.push_str(&history::payload_item_line_indexed(0, &reply).unwrap());
+        data.push_str(&history::payload_usage_line(&TokenUsage::new(40, 4), Some(model)).unwrap());
+        tokio::fs::write(live_turn_path(store, project, thread), data)
+            .await
+            .unwrap();
+        turn
+    }
+
+    /// While the turn runs, its prompt, items and usage accumulate in its live file; the commit
+    /// renames that file into `turns/` and nothing is left at the live path.
+    #[tokio::test]
+    async fn a_turn_accumulates_in_its_live_file_and_commits_by_rename() {
+        let (_tmp, store, project_id, thread_id, model) = usage_forwarder_fixture().await;
+        let log = Arc::new(EventLog::new());
+        let (runtime, authority) = spawn_forwarder(
+            thread_id,
+            project_id,
+            AgentEventStream::new(log.reader()),
+            Arc::new(Hub::new()),
+            store.clone(),
+            ledger::spawn(store.clone()),
+            model.clone(),
+            "first",
+        );
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+            while !runtime.has_active_turn(&authority) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let turn = TurnId::new();
+        let mut events = turn_events(thread_id, turn, "first", "one", TokenUsage::new(10, 1));
+        let completed = events.pop().unwrap();
+        for event in events {
+            assert!(log.append(event));
+        }
+        // An event that names another model than the turn asked for: the record carries the
+        // turn's own, which is what its index record will name.
+        assert!(log.append(AgentEvent::TurnUsageUpdated {
+            thread: thread_id,
+            turn,
+            usage: TokenUsage::new(9, 1),
+            context_window: Some(100_000),
+            model: Some(ModelRef {
+                provider: "anthropic".into(),
+                model: "claude-haiku-5-5".into(),
+                reasoning_effort: None,
+            }),
+        }));
+
+        let path = live_turn_path(&store, project_id, thread_id);
+        let live = wait_for_live_lines(&path, 5).await;
+        let payload = giskard_persist::history::parse_turn_payload(&path, &live).unwrap();
+        assert_eq!(payload.user_input, UserInput::text("first"));
+        assert_eq!(payload.items.len(), 2);
+        let usage = payload.usage.unwrap();
+        assert_eq!(usage.usage, TokenUsage::new(9, 1));
+        assert_eq!(usage.model, Some(model));
+
+        assert!(log.append(completed));
+        wait_for_turn_count(&store, project_id, thread_id, 1).await;
+        assert!(!path.exists());
+        let saved = store.load_all_turns(project_id, thread_id).await.unwrap();
+        assert_eq!(saved[0].id, turn);
+        assert_eq!(saved[0].items.len(), 2);
+        // Only a payload finished from the live file carries `usage` records and the header's
+        // live fields: the whole-file fallback writes neither, so this proves the rename.
+        let committed = path.with_file_name("turns").join(format!("{turn}.jsonl"));
+        let committed = giskard_persist::history::parse_turn_payload(
+            &committed,
+            &tokio::fs::read_to_string(&committed).await.unwrap(),
+        )
+        .unwrap();
+        assert!(
+            committed.usage.is_some(),
+            "committed by rename, not written whole"
+        );
+        assert!(committed.header.unwrap().started_at.is_some());
+    }
+
+    /// A crashed turn is committed when the next turn is admitted: before the new turn in the
+    /// index, interrupted, and credited to the thread and the ledgers.
+    #[tokio::test]
+    async fn a_crashed_turn_is_committed_and_credited_before_the_next_turn() {
+        let (_tmp, store, project_id, thread_id, model) = usage_forwarder_fixture().await;
+        let crashed = write_crashed_turn(&store, project_id, thread_id, &model).await;
+        let log = Arc::new(EventLog::new());
+        let ledger = ledger::spawn(store.clone());
+        let (runtime, authority) = spawn_forwarder(
+            thread_id,
+            project_id,
+            AgentEventStream::new(log.reader()),
+            Arc::new(Hub::new()),
+            store.clone(),
+            ledger.clone(),
+            model.clone(),
+            "after",
+        );
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+            while !runtime.has_active_turn(&authority) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let next = TurnId::new();
+        for event in turn_events(thread_id, next, "after", "done", TokenUsage::new(10, 1)) {
+            assert!(log.append(event));
+        }
+        tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            while store
+                .load_turn_records(project_id, thread_id)
+                .await
+                .unwrap()
+                .len()
+                < 2
+                || live_turn_path(&store, project_id, thread_id).exists()
+            {
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let records = store
+            .load_turn_records(project_id, thread_id)
+            .await
+            .unwrap();
+        assert_eq!(records[0].turn_id, crashed);
+        assert_eq!(records[0].status.kind, TurnStatusKind::Interrupted);
+        assert_eq!(records[1].turn_id, next);
+        let thread = store
+            .load_thread(project_id, thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.tokens.total.total, 44 + 11);
+        ledger.shutdown().await;
+        let credited = store
+            .load_project_tokens(project_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(credited.total.total, 44 + 11);
+        let global = store.load_global_tokens().await.unwrap().unwrap();
+        assert_eq!(global.total.total, 44 + 11);
+        // Dated by the crashed turn's completion, which is its last item's, not by the recovery.
+        let crashed_day = records[0]
+            .completed_at
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+        assert!(credited.by_day.contains_key(&crashed_day));
+    }
+
+    /// If the crashed turn cannot be committed, the send is refused before the harness sees the
+    /// prompt, and the crashed file stays where it is.
+    #[tokio::test]
+    async fn a_send_is_refused_before_the_harness_when_recovery_fails() {
+        let harness = Arc::new(TestIntentHarness::accepting(TurnId::new()));
+        let (handle, intents, log, services, _authority, project_id, thread_id, _temp) =
+            running_intent_forwarder(ClassificationPhase::Primary, harness.clone()).await;
+        let path = live_turn_path(&services.store, project_id, thread_id);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        let newer = concat!(
+            r#"{"kind":"turn_header","format":2,"turn_id":"01KAAAAAAAAAAAAAAAAAAAAAAA"}"#,
+            "\n",
+            r#"{"kind":"user_input","user_input":{"type":"text","text":"x"}}"#,
+            "\n",
+        );
+        tokio::fs::write(&path, newer).await.unwrap();
+
+        let (intent, response) = start_intent(crate::registry::tests::test_turn_context());
+        intents.send(intent).await.unwrap();
+        assert!(matches!(
+            response.await.unwrap(),
+            Err(HarnessError::TurnRecoveryBlocked { thread, .. }) if thread == thread_id
+        ));
+        assert_eq!(harness.start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), newer);
+
+        // Once the obstruction is dealt with, the next send recovers nothing and starts.
+        tokio::fs::remove_file(&path).await.unwrap();
+        let (intent, _response) = start_intent(crate::registry::tests::test_turn_context());
+        intents.send(intent).await.unwrap();
+        wait_for_call_count(&harness.start_calls, 1).await;
+        log.close();
+        handle.await.unwrap();
+    }
+
+    async fn live_payload_once(
+        path: &std::path::Path,
+        lines: usize,
+    ) -> giskard_persist::history::TurnPayload {
+        let data = wait_for_live_lines(path, lines).await;
+        giskard_persist::history::parse_turn_payload(path, &data).unwrap()
+    }
+
+    /// An external turn is already running, so a recovery failure cannot refuse it: the thread is
+    /// blocked instead, the browser is told why, and the crashed file stays where it is.
+    #[tokio::test]
+    async fn an_external_turn_whose_recovery_fails_blocks_the_thread() {
+        let harness = Arc::new(TestIntentHarness::accepting(TurnId::new()));
+        let (handle, _intents, log, services, _authority, project_id, thread_id, _temp) =
+            running_intent_forwarder(ClassificationPhase::Primary, harness).await;
+        let (client_tx, mut client_rx) = mpsc::channel(16);
+        let _replacements = services.hub.register_client(1, client_tx).await;
+        assert!(services.hub.subscribe(thread_id, 1).await);
+        let path = live_turn_path(&services.store, project_id, thread_id);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        let newer = concat!(
+            r#"{"kind":"turn_header","format":2,"turn_id":"01KAAAAAAAAAAAAAAAAAAAAAAA"}"#,
+            "\n",
+        );
+        tokio::fs::write(&path, newer).await.unwrap();
+
+        assert!(log.append(AgentEvent::TurnStarted {
+            thread: thread_id,
+            turn: TurnId::new(),
+        }));
+        let exit = tokio::time::timeout(tokio::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the forwarder exits")
+            .unwrap();
+        assert_eq!(exit, ForwarderExitReason::PersistenceBlocked);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), newer);
+        let blocked = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(ServerMessage::Error { error }) = client_rx.recv().await
+                    && error.code == "turn_persistence_blocked"
+                {
+                    return error;
+                }
+            }
+        })
+        .await
+        .expect("the browser is told the thread is blocked");
+        assert_eq!(blocked.thread_id, Some(thread_id));
+    }
+
+    /// A completed file change is written with its diff body inline, looked up from the runtime
+    /// that captured it, so the record stands on its own on disk.
+    #[tokio::test]
+    async fn a_file_change_is_written_with_its_diff_body() {
+        let (_tmp, store, project_id, thread_id, model) = usage_forwarder_fixture().await;
+        let log = Arc::new(EventLog::new());
+        let (runtime, authority) = spawn_forwarder(
+            thread_id,
+            project_id,
+            AgentEventStream::new(log.reader()),
+            Arc::new(Hub::new()),
+            store.clone(),
+            ledger::spawn(store.clone()),
+            model,
+            "edit",
+        );
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+            while !runtime.has_active_turn(&authority) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let turn = TurnId::new();
+        let body = "@@ -1 +1 @@\n-old line\n+new line\n";
+        assert!(log.append(AgentEvent::TurnStarted {
+            thread: thread_id,
+            turn
+        }));
+        assert!(log.append(AgentEvent::ItemCompleted {
+            thread: thread_id,
+            turn,
+            item: Item {
+                id: ItemId::new(),
+                harness_item_id: "edit_1".into(),
+                payload: ItemPayload::FileChange {
+                    path: "src/lib.rs".into(),
+                    change: giskard_core::FileChangeKind::Modified,
+                    changes: vec![giskard_core::item::FileChangeEntry {
+                        path: "src/lib.rs".into(),
+                        change: giskard_core::FileChangeKind::Modified,
+                        diff: Some(body.into()),
+                        captured_diff: None,
+                    }],
+                    status: Some("completed".into()),
+                },
+                created_at: Utc::now(),
+            },
+        }));
+
+        let payload = live_payload_once(&live_turn_path(&store, project_id, thread_id), 3).await;
+        let ItemPayload::FileChange { changes, .. } = &payload.items[0].payload else {
+            panic!("expected the file change");
+        };
+        let descriptor = changes[0]
+            .captured_diff
+            .as_ref()
+            .expect("re-captured on read");
+        assert!(matches!(
+            payload.diff_contents.get(&descriptor.id),
+            Some(giskard_core::CapturedDiffContent::Unified { text }) if text == body
+        ));
+    }
+
+    /// The header's `started_at` is the attach time, not the end of the previous turn that the
+    /// forwarder's turn state was last reset at.
+    #[tokio::test]
+    async fn the_live_header_starts_at_the_attach_not_at_the_previous_turn() {
+        let (_tmp, store, project_id, thread_id, model) = usage_forwarder_fixture().await;
+        let log = Arc::new(EventLog::new());
+        let (runtime, authority) = spawn_forwarder(
+            thread_id,
+            project_id,
+            AgentEventStream::new(log.reader()),
+            Arc::new(Hub::new()),
+            store.clone(),
+            ledger::spawn(store.clone()),
+            model,
+            "first",
+        );
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+            while !runtime.has_active_turn(&authority) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for event in turn_events(
+            thread_id,
+            TurnId::new(),
+            "first",
+            "one",
+            TokenUsage::new(1, 1),
+        ) {
+            assert!(log.append(event));
+        }
+        wait_for_turn_count(&store, project_id, thread_id, 1).await;
+        let first_done = Utc::now();
+        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+
+        // A second turn the harness starts on its own: attached without an admitted intent.
+        assert!(log.append(AgentEvent::TurnStarted {
+            thread: thread_id,
+            turn: TurnId::new(),
+        }));
+        let payload = live_payload_once(&live_turn_path(&store, project_id, thread_id), 2).await;
+        let started_at = payload.header.unwrap().started_at.unwrap();
+        assert!(
+            started_at >= first_done + chrono::Duration::milliseconds(250),
+            "stamped at attach ({started_at}), not at the previous turn's end ({first_done})"
+        );
+    }
+
+    /// A Giskard-started turn with no known model adopts the one a usage update names alongside a
+    /// window; the usage record carries it while the header still says unknown.
+    #[tokio::test]
+    async fn a_usage_record_carries_a_model_adopted_mid_turn() {
+        let turn = TurnId::new();
+        let harness = Arc::new(TestIntentHarness::accepting(turn));
+        let (handle, intents, log, services, _authority, project_id, thread_id, _temp) =
+            running_intent_forwarder(ClassificationPhase::Primary, harness.clone()).await;
+        let mut context = crate::registry::tests::test_turn_context();
+        context.model = TurnModel::Unknown;
+        let (intent, _response) = start_intent(context);
+        intents.send(intent).await.unwrap();
+        wait_for_call_count(&harness.start_calls, 1).await;
+        let adopted = ModelRef {
+            provider: "openai".into(),
+            model: "gpt-5.5-mini".into(),
+            reasoning_effort: None,
+        };
+        assert!(log.append(AgentEvent::TurnStarted {
+            thread: thread_id,
+            turn
+        }));
+        assert!(log.append(AgentEvent::TurnUsageUpdated {
+            thread: thread_id,
+            turn,
+            usage: TokenUsage::new(3, 1),
+            context_window: Some(200_000),
+            model: Some(adopted.clone()),
+        }));
+
+        let path = live_turn_path(&services.store, project_id, thread_id);
+        let payload = live_payload_once(&path, 3).await;
+        assert_eq!(payload.header.unwrap().model, Some(TurnModel::Unknown));
+        assert_eq!(payload.usage.unwrap().model, Some(adopted));
+        log.close();
+        let _ = handle.await;
+    }
+
+    /// A sub-agent turn starts on the model its thread last recorded, as a guess, and adopts the
+    /// one its harness reports: the usage record carries the reported model, not the guess.
+    #[tokio::test]
+    async fn a_usage_record_carries_a_sub_agents_reported_model() {
+        let harness = Arc::new(TestIntentHarness::accepting(TurnId::new()));
+        let (
+            forwarder,
+            _intents,
+            log,
+            services,
+            _authority,
+            _coordinator,
+            trait_harness,
+            project_id,
+            thread_id,
+            _temp,
+        ) = intent_forwarder(ClassificationPhase::Subagent, harness).await;
+        let guess = ModelRef {
+            provider: "anthropic".into(),
+            model: "claude-sonnet-5-5".into(),
+            reasoning_effort: None,
+        };
+        let mut thread = crate::registry::tests::test_thread_file(
+            project_id,
+            thread_id,
+            &format!("native-{thread_id}"),
+            giskard_core::ThreadKind::Primary,
+        );
+        thread.current_model = TurnModel::Known(guess.clone());
+        services
+            .store
+            .save_thread(project_id, &thread)
+            .await
+            .unwrap();
+        let handle = tokio::spawn(async move {
+            let exit = forwarder.run().await;
+            drop(trait_harness);
+            exit
+        });
+        let reported = ModelRef {
+            provider: "anthropic".into(),
+            model: "claude-haiku-5-5".into(),
+            reasoning_effort: None,
+        };
+        let turn = TurnId::new();
+        assert!(log.append(AgentEvent::TurnStarted {
+            thread: thread_id,
+            turn
+        }));
+        assert!(log.append(AgentEvent::TurnUsageUpdated {
+            thread: thread_id,
+            turn,
+            usage: TokenUsage::new(5, 1),
+            context_window: None,
+            model: Some(reported.clone()),
+        }));
+
+        let path = live_turn_path(&services.store, project_id, thread_id);
+        let payload = live_payload_once(&path, 3).await;
+        assert_eq!(payload.header.unwrap().model, Some(TurnModel::Known(guess)));
+        assert_eq!(payload.usage.unwrap().model, Some(reported));
+        log.close();
+        let _ = handle.await;
+    }
+
+    /// A forwarder that exits mid-turn without committing leaves its live file registered; the
+    /// next forwarder's send recovers it as the interrupted turn it is.
+    #[tokio::test]
+    async fn the_next_send_recovers_a_turn_a_replaced_forwarder_left() {
+        let (_tmp, store, project_id, thread_id, model) = usage_forwarder_fixture().await;
+        let first_log = Arc::new(EventLog::new());
+        let (runtime, authority) = spawn_forwarder(
+            thread_id,
+            project_id,
+            AgentEventStream::new(first_log.reader()),
+            Arc::new(Hub::new()),
+            store.clone(),
+            ledger::spawn(store.clone()),
+            model.clone(),
+            "abandoned",
+        );
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+            while !runtime.has_active_turn(&authority) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let abandoned = TurnId::new();
+        let mut events = turn_events(
+            thread_id,
+            abandoned,
+            "abandoned",
+            "one",
+            TokenUsage::new(1, 1),
+        );
+        events.pop();
+        for event in events {
+            assert!(first_log.append(event));
+        }
+        wait_for_live_lines(&live_turn_path(&store, project_id, thread_id), 4).await;
+
+        // The runtime moves to another owner; the next command completion finds this forwarder's
+        // authority stale and it exits, its turn uncommitted.
+        runtime.forget_threads(std::slice::from_ref(&authority));
+        assert!(first_log.append(AgentEvent::ItemCompleted {
+            thread: thread_id,
+            turn: abandoned,
+            item: Item {
+                id: ItemId::new(),
+                harness_item_id: "cmd_after".into(),
+                payload: ItemPayload::CommandExecution {
+                    description: None,
+                    command: "true".into(),
+                    cwd: "/tmp".into(),
+                    output: String::new(),
+                    output_truncated: false,
+                    output_original_bytes: None,
+                    output_original_lines: None,
+                    exit_code: Some(0),
+                    status: Some("completed".into()),
+                    process_id: None,
+                    duration_ms: Some(1),
+                },
+                created_at: Utc::now(),
+            },
+        }));
+
+        let second_log = Arc::new(EventLog::new());
+        let (second_runtime, second_authority) = spawn_forwarder(
+            thread_id,
+            project_id,
+            AgentEventStream::new(second_log.reader()),
+            Arc::new(Hub::new()),
+            store.clone(),
+            ledger::spawn(store.clone()),
+            model,
+            "after",
+        );
+        tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            while !second_runtime.has_active_turn(&second_authority) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let records = store
+            .load_turn_records(project_id, thread_id)
+            .await
+            .unwrap();
+        assert_eq!(records[0].turn_id, abandoned);
+        assert_eq!(records[0].status.kind, TurnStatusKind::Interrupted);
+        assert_eq!(records[0].item_count, 2);
     }
 }

@@ -2760,7 +2760,7 @@ mod tests {
         (project_id, config)
     }
 
-    fn test_thread_file(
+    pub(super) fn test_thread_file(
         project_id: ProjectId,
         id: ThreadId,
         native: &str,

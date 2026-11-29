@@ -628,3 +628,71 @@ async fn sweep_orphan_payloads_deletes_a_freshly_written_orphan() {
         "the referenced payload is untouched"
     );
 }
+
+/// A live turn file is reported by `validate` as information, without failing it: under a running
+/// server it is a turn in flight. Read-only commands leave it exactly where it is.
+#[tokio::test]
+async fn validate_lists_a_live_turn_file_and_reads_leave_it_alone() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = PersistStore::new(tmp.path().to_path_buf());
+    let project_id = ProjectId::new();
+    let thread_id = ThreadId::new();
+    store
+        .create_project(project_id, "proj", "/tmp/proj", "codex")
+        .await
+        .unwrap();
+    store
+        .create_thread(
+            project_id,
+            test_thread(project_id, thread_id, "Thread", Mode::Build, false),
+        )
+        .await
+        .unwrap();
+    let turn = giskard_core::ids::TurnId::new();
+    let live = String::from_utf8(
+        giskard_persist::history::live_turn_prologue(
+            turn,
+            &giskard_core::user_input::UserInput::text("in flight"),
+            &giskard_core::turn::TurnModel::Known(test_model()),
+            giskard_core::turn::TurnMode::Known(Mode::Build),
+            Utc::now(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let path = tmp
+        .path()
+        .join("projects")
+        .join(project_id.to_string())
+        .join("threads")
+        .join(thread_id.to_string())
+        .join("live.jsonl");
+    std::fs::write(&path, &live).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_giskard-admin"))
+            .env("GISKARD_DATA_DIR", tmp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let validate = run(&["validate"]);
+    assert!(
+        validate.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&validate.stderr)
+    );
+    let stdout = String::from_utf8(validate.stdout).unwrap();
+    assert!(
+        stdout.contains(&format!(
+            "live.jsonl: unrecovered in-flight turn {turn} (0 items)"
+        )),
+        "stdout: {stdout}"
+    );
+
+    let project = project_id.to_string();
+    let thread = thread_id.to_string();
+    assert!(run(&["list-threads", &project]).status.success());
+    assert!(run(&["dump-thread", &project, &thread]).status.success());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), live);
+}

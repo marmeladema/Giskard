@@ -4611,6 +4611,7 @@ fn harness_api_error(error: HarnessError) -> ApiError {
             ApiError::Conflict("Agent-owned threads are read-only.".into())
         }
         HarnessError::Timeout(message) => ApiError::Unavailable(message),
+        error @ HarnessError::TurnRecoveryBlocked { .. } => ApiError::Conflict(error.to_string()),
         other => ApiError::Internal(other.to_string()),
     }
 }

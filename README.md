@@ -590,6 +590,7 @@ $GISKARD_DATA_DIR/
 │   ├── threads/<thread_id>/
 │   │   ├── thread.json           # thread metadata, harness declaration, permission preset, token cache
 │   │   ├── history.jsonl         # turn index — a header line, then one bounded record per turn
+│   │   ├── live.jsonl            # the in-flight turn's payload, renamed into turns/ when it ends
 │   │   ├── turns/<turn_id>.jsonl # that turn's prompt, items and diffs — written atomically
 │   │   └── legacy/               # pre-migration originals, retained until you prune them
 │   ├── worktrees/<thread_id>/    # Git worktree for a thread started isolated (docs/git-worktrees.md)
@@ -607,7 +608,16 @@ Afterwards it is only ever extended: a command or tool that finishes after its t
 one record for the settled item to that turn's payload, and nothing to the index. Reading a payload
 is correspondingly best-effort — a record that cannot be read is skipped and counted rather than
 failing the whole turn, and the transcript says so under that turn. A turn commits payload first, index last: a crash between them leaves a file no
-record references, which every read path simply cannot see. `thread.json` is small metadata + token
+record references, which every read path simply cannot see.
+
+While a turn runs, its prompt, completed items and latest usage accumulate in `live.jsonl`, and
+finishing the turn renames that file into `turns/`. So once the harness has started the turn, a
+process crash, OOM or `kill -9` no longer loses it: the thread shows it as interrupted, with every
+item that had completed, and the thread's next turn commits it to history first. (A crash before
+the turn's first event still loses it, and a host crash or power loss can lose its most recent
+items, since appends are not fsynced.) If that commit ever cannot happen, a turn you send is
+refused rather than started, and a turn the harness starts on its own blocks the thread instead;
+`giskard-admin validate` lists the file either way. `thread.json` is small metadata + token
 aggregates that can be rebuilt from the index alone.
 
 Native threads whose relationship has not arrived yet are retained as hidden, read-only `orphan`
