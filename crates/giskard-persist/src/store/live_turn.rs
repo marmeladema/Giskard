@@ -27,7 +27,7 @@ use giskard_core::ids::{ItemId, ProjectId, ThreadId, TurnId};
 use giskard_core::item::Item;
 use giskard_core::model::ModelRef;
 use giskard_core::token::TokenUsage;
-use giskard_core::turn::{Turn, TurnMode, TurnModel};
+use giskard_core::turn::{Turn, TurnMode, TurnModel, TurnStatus};
 use giskard_core::user_input::UserInput;
 
 use super::{PayloadSource, PersistStore, ThreadRecency, TurnCommitOutcome, path_exists};
@@ -538,7 +538,7 @@ impl PersistStore {
             return None;
         }
         match crashed_turn_of(&path, &data) {
-            Ok(turn) => Some(turn),
+            Ok((turn, _)) => Some(turn),
             Err(error) => {
                 tracing::debug!(
                     path = %path.display(),
@@ -619,8 +619,8 @@ impl PersistStore {
         let Some(data) = data else {
             return Ok(None);
         };
-        let turn = match crashed_turn_of(&path, &data) {
-            Ok(turn) => turn,
+        let (turn, recorded_status) = match crashed_turn_of(&path, &data) {
+            Ok(crashed) => crashed,
             // `Corrupt` is a missing prompt or header: the prologue never completed, so the
             // process died during birth and nothing of the turn was saved.
             Err(PersistError::Corrupt(reason)) => {
@@ -708,13 +708,20 @@ impl PersistStore {
             return Ok(None);
         }
 
-        let status = history::payload_status_line(&turn.status)?;
+        // The status record is written once. An attempt that failed past this point, on the
+        // rename or on the index append, already left it as the file's last status record, and
+        // writing it again on every retry would pile up duplicates in the committed payload.
+        let status = if recorded_status.as_ref() == Some(&turn.status) {
+            None
+        } else {
+            Some(history::payload_status_line(&turn.status)?)
+        };
         {
             let live = path.clone();
             let turns_dir = paths.turns_dir();
             let committed = committed.clone();
             tokio::task::spawn_blocking(move || {
-                finish_crashed_file(&live, &status, &turns_dir, &committed)
+                finish_crashed_file(&live, status.as_deref(), &turns_dir, &committed)
             })
             .await
             .map_err(|e| PersistError::Io(e.to_string()))?
@@ -954,13 +961,13 @@ fn create_live_file_with(
     Ok(file)
 }
 
-/// Append the recovered turn's `status` record to its crashed file, fsync, and rename it into
-/// `turns/`. A crash mid-append can have torn the last line, so the record starts on a new line
-/// when it would otherwise merge with it; the torn tail is left as evidence, as an amendment
-/// does.
+/// Append the recovered turn's `status` record to its crashed file, unless the file already ends
+/// its status records with that one (`status` is then `None`), fsync, and rename it into `turns/`.
+/// A crash mid-append can have torn the last line, so the record starts on a new line when it
+/// would otherwise merge with it; the torn tail is left as evidence, as an amendment does.
 fn finish_crashed_file(
     path: &Path,
-    status: &str,
+    status: Option<&str>,
     turns_dir: &Path,
     committed: &Path,
 ) -> std::io::Result<()> {
@@ -969,18 +976,22 @@ fn finish_crashed_file(
         .read(true)
         .append(true)
         .open(path)?;
-    let len = file.metadata()?.len();
-    let mut buffer = Vec::with_capacity(status.len() + 1);
-    if len > 0 {
-        file.seek(SeekFrom::End(-1))?;
-        let mut last = [0u8; 1];
-        file.read_exact(&mut last)?;
-        if last[0] != b'\n' {
-            buffer.push(b'\n');
+    if let Some(status) = status {
+        let len = file.metadata()?.len();
+        let mut buffer = Vec::with_capacity(status.len() + 1);
+        if len > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                buffer.push(b'\n');
+            }
         }
+        buffer.extend_from_slice(status.as_bytes());
+        file.write_all(&buffer)?;
     }
-    buffer.extend_from_slice(status.as_bytes());
-    file.write_all(&buffer)?;
+    // Always, even with nothing to write: the attempt that wrote the record may be the one whose
+    // fsync failed.
     file.sync_all()?;
     drop(file);
     std::fs::create_dir_all(turns_dir)?;
@@ -1011,10 +1022,15 @@ fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// The `Interrupted` turn a crashed live file's bytes hold: what the read view shows and what
-/// recovery commits, so the two cannot disagree.
-fn crashed_turn_of(path: &Path, data: &str) -> Result<Turn, PersistError> {
-    history::parse_turn_payload(path, data)
-        .and_then(|payload| history::turn_from_live_file(payload, path))
+/// recovery commits, so the two cannot disagree. With it, the file's last `status` record, which
+/// the turn never takes its status from: recovery needs it to know whether its own is written.
+fn crashed_turn_of(path: &Path, data: &str) -> Result<(Turn, Option<TurnStatus>), PersistError> {
+    let payload = history::parse_turn_payload(path, data)?;
+    let recorded_status = payload.status.clone();
+    Ok((
+        history::turn_from_live_file(payload, path)?,
+        recorded_status,
+    ))
 }
 
 /// Delete a live file this process wrote, best effort: the turn is committed whole either way,
@@ -2087,6 +2103,55 @@ mod tests {
                 .unwrap()
                 .contains(r#""format":2"#)
         );
+    }
+
+    /// A recovery refused past the status write leaves the record in the file. Retries find it
+    /// there and write nothing, so the file stops changing and the payload finally committed
+    /// carries the status once.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_refused_recovery_writes_its_status_record_once() {
+        let statuses = |data: &str| {
+            data.lines()
+                .filter(|line| line.contains(r#""kind":"status""#))
+                .count()
+        };
+        let fixture = Fixture::new().await;
+        let turn = crashed(&fixture).await;
+        let paths = fixture.paths().await;
+        // Something in the way of the rename, which comes after the status write.
+        tokio::fs::create_dir_all(paths.turn_payload(turn.id))
+            .await
+            .unwrap();
+
+        assert!(fixture.recover(None).await.is_err());
+        let after_first = fixture.live_bytes().await.unwrap();
+        assert_eq!(statuses(&after_first), 1);
+        for _ in 0..3 {
+            assert!(fixture.recover(None).await.is_err());
+        }
+        assert_eq!(
+            fixture.live_bytes().await.as_deref(),
+            Some(after_first.as_str()),
+            "a retry changes nothing"
+        );
+
+        tokio::fs::remove_dir(paths.turn_payload(turn.id))
+            .await
+            .unwrap();
+        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        assert_eq!(recovered.turn_id, turn.id);
+        let committed = tokio::fs::read_to_string(paths.turn_payload(turn.id))
+            .await
+            .unwrap();
+        assert_eq!(statuses(&committed), 1);
+        let all = fixture
+            .store
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(all[0].status.kind, TurnStatusKind::Interrupted);
+        assert!(!logs_contain("duplicate singleton record"));
     }
 
     /// If the index append fails after the rename, the file goes back to the live path so the
