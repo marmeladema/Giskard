@@ -120,6 +120,16 @@ impl ThreadPaths {
         self.turns_dir().join(format!("{turn}.jsonl"))
     }
 
+    /// The in-flight turn's payload, extended while the turn runs and renamed to
+    /// [`Self::turn_payload`] when it commits.
+    ///
+    /// One fixed path, not one per turn: the turn gate admits a single live turn per thread, and the
+    /// file names its own turn in its header. Outside `turns/` so that directory only ever holds
+    /// committed payloads.
+    pub fn live_turn(&self) -> PathBuf {
+        self.dir().join("live.jsonl")
+    }
+
     /// `threads/<id>.json`, wherever the thread currently is: migration reads it, deletion removes
     /// it, and both have to name it while a directory already exists beside it.
     pub fn flat_metadata(&self) -> PathBuf {

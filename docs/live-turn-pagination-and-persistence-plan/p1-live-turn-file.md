@@ -362,7 +362,7 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   next turn starts. A complete prologue is a readable `turn_header` and a `user_input` record; a
   file without one is a birth that never finished (D2).
 
-  **Read view (no writes).** `turn_from_live_file(payload, file_mtime) -> Turn` is one pure function
+  **Read view (no writes).** `turn_from_live_file(payload, path, file_mtime)` is one pure function
   shared with the commit below, so committing changes nothing a client has already seen. It builds
   the turn with:
   - `status: Interrupted`, message `"Giskard stopped before this turn completed; <n> items
@@ -524,9 +524,10 @@ one property the milestone exists to deliver: finishing a turn is a rename.
 - `PayloadLine::Usage { usage: &TokenUsage, model: Option<&ModelRef> }` with `skip_serializing_if`,
   and `PayloadUsage { usage: TokenUsage, #[serde(default)] model: Option<ModelRef> }`, parsed as a
   last-wins singleton **without** the repeated-singleton warning `status` gets (D3).
-- `TurnPayload` gains `pub header: Option<LiveTurnHeader { turn_id, model, mode, started_at }>` and
-  `pub usage: Option<PayloadUsage>`. Both are `None` for every file written today, and both are
-  documented as recovery inputs that `into_turn` must never read (D10).
+- `TurnPayload` gains `pub header: Option<PayloadHeader { turn_id, model, mode, started_at }>` and
+  `pub usage: Option<PayloadUsage>`, both documented as recovery inputs that `into_turn` must never
+  read (D10). `header` is `Some` whenever the file has a readable `turn_header`, since recovery needs
+  its `turn_id`; its three optional fields, and `usage`, are `None` for every file written today.
 - New writer helpers:
   - `pub fn live_turn_prologue(turn_id, &UserInput, &TurnModel, TurnMode, started_at) ->
     Result<Vec<u8>>`
@@ -538,8 +539,8 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   `payload_file_bytes_with_diffs` is rewritten over these, so one writer produces both files.
 - `item_with_inline_diffs(&Item, &[CapturedDiffRecord]) -> Result<Item>` is split out of
   `turn_with_inline_diffs`, which now maps it over the items.
-- `turn_from_live_file(&TurnPayload, file_mtime) -> Turn` and `effective_model(&TurnPayload)` (D7,
-  D10).
+- `turn_from_live_file(TurnPayload, &Path, file_mtime) -> Result<Turn>` (`Corrupt` without a
+  header, which cannot name its turn) and `effective_model(&TurnPayload)` (D7, D10).
 - Tests:
   - The whole-file writer's bytes are unchanged for a turn (compared against a literal).
   - A file built as prologue + items + usage + status + diffs parses to the same `TurnPayload` as
