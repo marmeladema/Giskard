@@ -806,6 +806,7 @@ dependencies = [
  "indexmap",
  "rand 0.10.4",
  "rpassword",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

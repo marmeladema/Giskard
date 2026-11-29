@@ -25,6 +25,10 @@ use crate::migrate::{self, MigrationOutcome};
 use giskard_core::diff::CapturedDiffRecord;
 use giskard_core::{CapturedDiffContent, DiffId};
 
+mod live_turn;
+
+pub use live_turn::{LiveTurnFileReport, LiveTurnOutcome, RecoveredTurn};
+
 const SCHEMA_VERSION: u32 = 1;
 pub const THREAD_METADATA_VERSION: u32 = 2;
 
@@ -486,8 +490,8 @@ async fn assemble_turn_records(paths: &ThreadPaths, records: Vec<TurnRecord>) ->
 
 async fn assemble_turn_record(paths: &ThreadPaths, record: TurnRecord) -> Option<Turn> {
     let payload_path = paths.turn_payload(record.turn_id);
-    match history::read_turn_payload(&payload_path).await {
-        Ok(Some(payload)) => Some(record.into_turn(payload, &payload_path)),
+    match live_turn::read_turn_payload_of(paths, record.turn_id).await {
+        Ok(Some((payload_path, payload))) => Some(record.into_turn(payload, &payload_path)),
         Ok(None) => {
             tracing::error!(
                 path = %payload_path.display(),
@@ -516,6 +520,15 @@ async fn remove_dir_all_if_present(path: &Path) -> Result<(), PersistError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(PersistError::Io(e.to_string())),
     }
+}
+
+/// Where a commit's payload comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadSource {
+    /// Write it now, or finish the turn's live file if it has one.
+    Write,
+    /// Already renamed into `turns/` by the caller: live turn recovery.
+    InPlace,
 }
 
 async fn path_exists(path: &Path) -> bool {
@@ -569,6 +582,16 @@ pub struct PersistStore {
     /// the read paths that previously took no lock at all. Nothing here changes what a caller sees;
     /// it only stops the store from retrying a decision it has already made this process.
     unmigratable: RwLock<HashSet<(ProjectId, ThreadId)>>,
+    // ENTITY-AUTHORITY-EXCEPTION:
+    // Role: Hold each thread's open live turn file and say which live files a running turn owns.
+    // Source of truth: The live file on disk is the durable record; this only tracks its writer.
+    // Structural reason: The writer handle and ownership must live beside the store's file writes.
+    // Synchronization: The mutex orders a reader's lookup-and-open against birth and commit.
+    // Invalidation/removal: Removed at commit, discard, recovery, or thread or project deletion.
+    /// The live turn file of each thread with a turn in flight, one at most: the turn gate admits
+    /// one live turn per thread. An entry is what tells a reader that the thread's `live.jsonl`
+    /// belongs to a running turn rather than to one the process died inside.
+    live_turns: Mutex<HashMap<(ProjectId, ThreadId), live_turn::LiveTurnEntry>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -606,6 +629,7 @@ impl PersistStore {
             thread_locks: Mutex::new(HashMap::new()),
             history_cache: RwLock::new(HashMap::new()),
             unmigratable: RwLock::new(HashSet::new()),
+            live_turns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1015,6 +1039,10 @@ impl PersistStore {
                 .map_err(|e| PersistError::Io(e.to_string()))?;
         }
         self.invalidate_project_history_cache(id).await;
+        self.live_turns
+            .lock()
+            .await
+            .retain(|(project, _), _| *project != id);
         Ok(())
     }
 
@@ -1270,7 +1298,7 @@ impl PersistStore {
         self.ensure_migrated(project, thread).await;
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
-        self.append_turn_unlocked(project, thread, turn, captured)
+        self.append_turn_unlocked(project, thread, turn, captured, PayloadSource::Write)
             .await
     }
 
@@ -1303,6 +1331,7 @@ impl PersistStore {
         thread: ThreadId,
         turn: &Turn,
         captured: &[CapturedDiffRecord],
+        source: PayloadSource,
     ) -> Result<(), PersistError> {
         let paths = self.thread_paths(project, thread).await;
         let path = paths.history();
@@ -1319,10 +1348,30 @@ impl PersistStore {
             }
             ThreadLayout::Directory => {
                 let payload_path = paths.turn_payload(turn.id);
-                if path_exists(&payload_path).await {
+                // A turn with a live file is finished in place: its records are already on disk,
+                // so the commit appends status and diffs and renames the file to `payload_path`.
+                let renamed = match source {
+                    PayloadSource::InPlace => true,
+                    PayloadSource::Write => match self
+                        .finish_live_turn_unlocked(project, thread, &paths, turn, captured)
+                        .await
+                    {
+                        live_turn::LiveFinish::Renamed => true,
+                        live_turn::LiveFinish::NotLive | live_turn::LiveFinish::KeepDurable => {
+                            false
+                        }
+                        live_turn::LiveFinish::Blocked(error) => return Err(error),
+                    },
+                };
+                if renamed {
+                    // The payload was just moved into place by this commit or by recovery; the
+                    // branch below is for a payload that was already there.
+                } else if path_exists(&payload_path).await {
                     // A repeat of a turn whose payload is already durable. The index folds turn
                     // records first-wins, so replacing the payload here would leave the winning
-                    // record describing bytes it never indexed.
+                    // record describing bytes it never indexed. The other producer of a payload
+                    // that exists at this point, a live turn file renamed into place, arrives
+                    // through `renamed` instead and does not warn.
                     //
                     // The one case where the two diverge is a *retry* after the index append
                     // failed: the second attempt skips the payload write and appends its own
@@ -1446,7 +1495,9 @@ impl PersistStore {
             return Ok(AmendOutcome::Unsupported);
         }
 
-        let payload_path = paths.turn_payload(turn);
+        // A crashed turn not yet committed is amended in its live file, which is where every
+        // reader finds it until recovery renames it into `turns/`.
+        let payload_path = live_turn::payload_path_of(&paths, turn).await;
         let line = history::payload_item_line(item)?;
         let write_path = payload_path.clone();
         let appended = tokio::task::spawn_blocking(move || -> std::io::Result<(usize, bool)> {
@@ -1532,7 +1583,30 @@ impl PersistStore {
         self.ensure_migrated(project, thread).await;
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
-        self.append_turn_unlocked(project, thread, turn, captured)
+        self.append_turn_with_diffs_and_update_aggregates_unlocked(
+            project,
+            thread,
+            turn,
+            captured,
+            ThreadRecency::RecordActivity,
+            PayloadSource::Write,
+        )
+        .await
+    }
+
+    /// The commit and usage fold of [`Self::append_turn_with_diffs_and_update_aggregates`], for
+    /// callers already holding the thread lock. Recovery passes `RestoreActivity` so a turn the
+    /// process died inside days ago does not move its thread to the top of the list.
+    async fn append_turn_with_diffs_and_update_aggregates_unlocked(
+        &self,
+        project: ProjectId,
+        thread: ThreadId,
+        turn: &Turn,
+        captured: &[CapturedDiffRecord],
+        recency: ThreadRecency,
+        source: PayloadSource,
+    ) -> Result<TurnCommitOutcome, PersistError> {
+        self.append_turn_unlocked(project, thread, turn, captured, source)
             .await?;
 
         let should_record = matches!(
@@ -1543,21 +1617,14 @@ impl PersistStore {
         let model = turn.model.clone();
         let usage = turn.usage;
         let mutation = self
-            .update_thread_with_recency_unlocked(
-                project,
-                thread,
-                ThreadRecency::RecordActivity,
-                move |thread| {
-                    if should_record {
-                        match model.as_known() {
-                            Some(model) => {
-                                thread.tokens.record(&model.provider, &model.model, &usage)
-                            }
-                            None => thread.tokens.record_unattributed(&usage),
-                        }
+            .update_thread_with_recency_unlocked(project, thread, recency, move |thread| {
+                if should_record {
+                    match model.as_known() {
+                        Some(model) => thread.tokens.record(&model.provider, &model.model, &usage),
+                        None => thread.tokens.record_unattributed(&usage),
                     }
-                },
-            )
+                }
+            })
             .await;
         Ok(match mutation {
             Ok(mutation) => TurnCommitOutcome::MetadataMutation(mutation),
@@ -1609,6 +1676,25 @@ impl PersistStore {
     /// Everything aggregate repair needs — `usage`, `model`, `status`, and the turn timestamps —
     /// is a turn-record field, so repair never has to read the agent-driven half of history.
     async fn load_turn_records_unlocked(
+        &self,
+        project: ProjectId,
+        thread: ThreadId,
+    ) -> Result<Vec<TurnRecord>, PersistError> {
+        let mut records = self.load_index_records_unlocked(project, thread).await?;
+        // A turn the process died inside reads as an `Interrupted` turn after the indexed ones
+        // until the next turn start commits it (P1 plan, D7). Nothing is written to show it.
+        if let Some(turn) = self.crashed_live_turn(project, thread).await
+            && !records.iter().any(|record| record.turn_id == turn.id)
+        {
+            records.push(TurnRecord::from_turn(&turn));
+        }
+        Ok(records)
+    }
+
+    /// The index records alone, without a crashed live turn: what aggregate repair and the orphan
+    /// sweep must see, since a crashed turn's usage is credited only once it is committed, and its
+    /// file is not a payload in `turns/`.
+    async fn load_index_records_unlocked(
         &self,
         project: ProjectId,
         thread: ThreadId,
@@ -1683,8 +1769,7 @@ impl PersistStore {
             };
             return Ok(history::captured_diff_contents(turn).remove(diff_id));
         }
-        let payload_path = paths.turn_payload(turn);
-        let Some(payload) = history::read_turn_payload(&payload_path).await? else {
+        let Some((_, payload)) = live_turn::read_turn_payload_of(&paths, turn).await? else {
             return Ok(None);
         };
         Ok(payload.diff_contents.get(diff_id).cloned())
@@ -1730,10 +1815,9 @@ impl PersistStore {
                 .find(|candidate| candidate.id == turn)
                 .map(|turn| turn.items)
         } else {
-            let payload_path = paths.turn_payload(turn);
-            history::read_turn_payload(&payload_path)
+            live_turn::read_turn_payload_of(&paths, turn)
                 .await?
-                .map(|payload| payload.items)
+                .map(|(_, payload)| payload.items)
         };
         Ok(loaded_items)
     }
@@ -1871,7 +1955,15 @@ impl PersistStore {
         thread: ThreadId,
     ) -> Result<Vec<Turn>, PersistError> {
         self.ensure_migrated(project, thread).await;
-        self.load_all_turns_unlocked(project, thread).await
+        let mut turns = self.load_all_turns_unlocked(project, thread).await?;
+        // The same crashed-turn view as the index reads (P1 plan, D7). The cache behind
+        // `load_all_turns_unlocked` stays index-only, so it never has to be told about the file.
+        if let Some(turn) = self.crashed_live_turn(project, thread).await
+            && !turns.iter().any(|candidate| candidate.id == turn.id)
+        {
+            turns.push(turn);
+        }
+        Ok(turns)
     }
 
     /// [`Self::load_all_turns`] without the migration check, for callers already holding the
@@ -2007,7 +2099,7 @@ impl PersistStore {
         self.ensure_migrated(project, thread).await;
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
-        let records = self.load_turn_records_unlocked(project, thread).await?;
+        let records = self.load_index_records_unlocked(project, thread).await?;
         let latest_activity = records
             .iter()
             .map(|record| record.completed_at.unwrap_or(record.started_at))
@@ -2102,6 +2194,10 @@ impl PersistStore {
                 .await
                 .map_err(|e| PersistError::Io(e.to_string()))?;
         }
+        // Only once the directory has moved, taking the live file with it: a delete that fails
+        // before that leaves the thread and a running turn's writer exactly as they were. Left in
+        // place afterwards, the entry would claim a live file for a later thread reusing the id.
+        self.live_turns.lock().await.remove(&(project, thread));
         remove_dir_all_if_present(&paths.migrating_dir()).await?;
 
         for path in [paths.flat_history(), paths.flat_metadata()] {
@@ -2249,7 +2345,7 @@ impl PersistStore {
         }
         let index_missing = !path_exists(&paths.history()).await;
         let referenced: HashSet<TurnId> = self
-            .load_turn_records_unlocked(project, thread)
+            .load_index_records_unlocked(project, thread)
             .await?
             .into_iter()
             .map(|record| record.turn_id)
@@ -2452,8 +2548,15 @@ impl PersistStore {
                     continue;
                 }
             };
-            if let Err(e) = history::parse_turn_payload(&payload_path, &payload) {
-                errors.push((payload_path, e.to_string()));
+            match history::parse_turn_payload(&payload_path, &payload) {
+                Ok(payload) => {
+                    if let Some(disagreement) =
+                        live_turn::recovery_inputs_disagree(&record, &payload)
+                    {
+                        errors.push((payload_path, disagreement));
+                    }
+                }
+                Err(e) => errors.push((payload_path, e.to_string())),
             }
         }
         errors

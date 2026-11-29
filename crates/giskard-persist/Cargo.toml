@@ -18,6 +18,7 @@ chrono = { workspace = true }
 tracing = "0.1"
 fastrand = "2"
 ulid = { workspace = true }
+rustix = { workspace = true }
 
 [dependencies.argon2]
 version = "0.6"
