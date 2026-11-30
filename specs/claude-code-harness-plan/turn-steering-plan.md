@@ -44,7 +44,8 @@ turn. The rest of the contract stands:
   browser matches its optimistic row against a `user_message` item **in the steered turn** with
   the same text (`static/app.js:8876`, `addItem`; both the browser, `sendInput`, and the server,
   `ws.rs:647`, trim the text), and fails the row on that turn's `turn_completed` if none arrived
-  (`app.js:5411`). Step 4 extends the match to the next turn.
+  (`app.js:5411`). Step 4 extends the match to the next turn. (Since spec 1.110 the match is by
+  the steer's input id, not by turn and text; see step 4.)
 - "A steering failure is a direct error for the initiating browser" (line 4268): `ws.rs:637` runs
   the call in a spawned task, so a slow answer blocks neither the socket nor Stop, and sends a
   failure as an `error` with `action: "steer_input"`; the browser fails the row on it
@@ -435,8 +436,8 @@ version (§1) means no open thread runs on a CLI without the lifecycle.
 
 | Situation | Behaviour, after step 4 |
 | --- | --- |
-| Steer taken at the next tool boundary | row pending until the `UserMessage` in the steered turn, then confirmed in place |
-| Steer that runs as the next turn | at the steered turn's `turn_completed` the row stays pending ("will run next"); the next turn's `UserMessage` with the same text confirms it as that turn's prompt |
+| Steer taken at the next tool boundary | row pending until the `UserMessage` carrying the steer's input id, then confirmed in place |
+| Steer that runs as the next turn | at the steered turn's `turn_completed` the row stays pending ("will run next"); the next turn's `UserMessage` carrying the steer's input id confirms it as that turn's prompt |
 | Stop or `Cancel` while a steer waits | the `steer_input` error fails the row; nothing runs afterwards |
 | Stop just as the turn ends, after a tool call | the steer appears as the next turn's prompt, and that turn shows as interrupted |
 
@@ -532,11 +533,18 @@ are step 2's tests. Log assertions for `steer_written`, `steer_settled`, `steer_
 
 ### Step 4: browser, a steer that runs as the next turn, and the capability
 
-Today `turn_completed` fails a pending steer (`app.js:5411`, `failPendingSteer`). Instead it keeps
-it pending, marked as waiting for the next turn; the first `user_message` of the next turn with
-the same text confirms the row as that turn's prompt (`addItem`, beside the steered-turn match at
-`app.js:8876`); an error with `action: "steer_input"` still fails it, and so does the next turn's
-`turn_completed` without a match. Codex is unaffected: a Codex steer that loses the completion race
+Amended by the user input ids plan (`docs/user-input-ids-plan.md`, spec 1.110, IN1–IN5), which
+landed first: the browser keeps pending steers in `state.pendingInputs`, keyed by the request
+token each `steer_input` carries, and confirms a row by the `input_id` its `UserMessage` echo
+carries, on whichever turn that echo arrives; the Claude adapter already sets the steer's id on
+the echo it emits for a steer the next turn takes in.
+
+Today `turn_completed` fails the pending steers of the completed turn (`failPendingSteers`). For a
+Claude thread it instead keeps them pending, marked as waiting for the next turn; the next turn's
+`user_message` whose `input_id` names one confirms that row as the turn's prompt (`addItem`, the
+same `pendingInputById` match as the steered turn's echo, so nothing new is needed there); an
+`error` carrying that steer's `request_id` still fails it, and so does the next turn's
+`turn_completed` without its echo. Codex is unaffected: a Codex steer that loses the completion race
 fails with that error. `tests/ui.rs` source assertions (as
 `browser_reconciles_pending_steering_without_clearing_the_active_turn`), and an e2e case through
 `tests/e2e/run.sh` with the replay harness: a scripted steer confirmed in the next turn. Then

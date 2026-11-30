@@ -9,7 +9,17 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.109
+**Version:** 1.110
+
+> **Amendment — user input ids (1.110).** The browser matched the row it draws for a prompt or a
+> steer to the item that echoes it by text, so identical text could confirm the wrong row: an older
+> turn drawn while a send was pending took that send's row, and a reconnect settled a lost send as
+> if it had become a turn. The server now mints a random id for every prompt and steer Giskard
+> submits, answers the sending tab with it before the harness is called, and carries it to the
+> agent and back on the echoed `UserMessage`; the browser reconciles by that id. Codex has echoed
+> such an id since 0.136.0, now the minimum; Claude Code's stdin `uuid` is the id itself. The id
+> is persisted with the turn's payload, which changes no format version. See the changelog
+> (IN1–IN5), §4.3, §4.5 and §13.6.
 
 > **Amendment — a crashed turn is committed when its thread is opened (1.109).** The live file a
 > crash leaves was committed at the thread's next turn start. A thread that never starts another
@@ -382,6 +392,49 @@
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
 
+**Changelog (1.109 → 1.110), user input ids:**
+- **IN1:** An `InputId` names one piece of user input Giskard submitted: a turn's prompt or a
+  steer. It is a random v4 UUID, serialized as its canonical lowercase hyphenated string, and
+  parsed only in that form. It correlates something sent with what comes back for it while both
+  are live: the browser's pending row with its echo, a Claude Code command uuid with its lifecycle
+  frames. It lives on `UserInput::Text` and `ItemPayload::UserMessage` (both optional: history from
+  before, external turns and sub-agent prompts have none), on wire `TurnStarted` (the prompt's,
+  for every turn Giskard started, live and at the head of a `LiveTurnSnapshot`), on
+  `steer_turn`, and on `StartThreadResponse`. It is persisted only because those types are: in the
+  turn payload's `user_input` and `item` records, never in the history index. A persisted value
+  that does not parse reads as `None` with a warning and keeps its record (as BR1–BR2). Its one
+  reader is a reconnect's `HistoryDelta`; nothing may come to depend on a persisted input id
+  without a decision of its own. Turn and item ids cannot do this job: a `TurnId` is assigned
+  after the agent accepted the input, a turn takes several inputs, and an `ItemId` is minted when
+  the echo arrives.
+- **IN2:** The server mints every input id, for `SendInput`, `SteerInput` and
+  `POST …/threads/start`; clients never send one. Both WebSocket frames carry a required
+  `request_id`, the browser's token for that send. After the checks that need no harness, and
+  before the harness is called, the server answers the sending connection, and no other, with
+  `InputAssigned { thread_id, request_id, input_id }`. Direct replies and transcript events share
+  the connection's ordered lane, so the reply precedes every event for that input; a reply sent
+  after the harness answered could arrive after an echo carrying the id. It names the input; it is
+  not acceptance, which stays `turn_started` and the echo. A failure, before or after the reply, is
+  an `Error` carrying the frame's `request_id`. For `threads/start` the response is the reply.
+- **IN3:** Ids are unique by construction (122 random bits), so no client can make an agent see a
+  repeated one and the server remembers none. Request tokens are copied back, never checked: a
+  reused token gets a fresh id each time.
+- **IN4:** A `UserMessage` item that records input Giskard submitted (`start_turn` with an
+  `input_id`, or `steer_turn`) carries that input's id, on whichever turn received it; items for
+  input Giskard did not submit carry none, and adapters never mint one. Codex receives it as
+  `clientUserMessageId` on `turn/start` and `turn/steer` and echoes it as the item's `clientId`;
+  the adapter needs Codex **0.136.0** or later, the first that echoes it, and refuses an older or
+  unversioned Codex at the handshake. The Claude Code adapter writes it as the stdin line's `uuid`
+  and sets it on the echo it emits, a steer taken in by the next turn included.
+- **IN5:** The browser keeps one pending entry per optimistic row, keyed by its send's token:
+  `input_assigned` names it, the echo whose `input_id` matches confirms it, and an `error` with
+  its `request_id` fails exactly it. Text decides nothing, so an older turn with the same text, or a
+  steer with the prompt's text, can no longer take another row. A reconnect's history delta settles
+  an entry whose prompt or echo it holds, and fails a send it does not name when the bootstrap
+  says no turn is active; an entry still waiting for its `input_assigned` keeps the old rule that
+  any completed turn settled it. `turn_started` restamps pending rows only for a turn without an id
+  or one this tab's prompt started. One steer per tab (TS3) stays a UI rule.
+
 **Changelog (1.108 → 1.109), a crashed turn is committed when its thread is opened:**
 - **LO1:** A thread's event forwarder commits the thread's crashed live turn (LF6) when it starts,
   before any event or prompt. Opening a thread is what starts its forwarder, whether a browser
@@ -661,13 +714,15 @@
 
 **Changelog (1.90 → 1.91), active-turn steering:**
 - **TS1:** `SteerInput { thread_id, turn_id, text }` appends text only to the exact acknowledged
-  active user turn. It is not a second `SendInput`, a new turn, or a queued follow-up.
+  active user turn. It is not a second `SendInput`, a new turn, or a queued follow-up. (Since 1.110
+  it also carries a `request_id`, and the steer has an input id, IN2.)
 - **TS2:** `AgentHarness::steer_turn` is capability-gated. Codex maps it to `turn/steer` with the
   exact native `expectedTurnId` and verifies the response returns that same turn.
 - **TS3:** While an active steerable turn has composer text, Send appears beside the always-usable
   Stop control. Only one optimistic steer is pending per browser tab; failures leave the real turn
-  active. Attachments, unacknowledged starts, manual compactions, and persistence-blocked turns are
-  not steerable.
+  active. (Since 1.110 the limit is a UI rule only: the row is confirmed by its input id, IN5, not
+  by turn and text.) Attachments, unacknowledged starts, manual compactions, and persistence-blocked
+  turns are not steerable.
 
 **Changelog (1.89 → 1.90), pasted attachments:**
 - **A2:** The focused composer accepts clipboard files through the existing attachment pipeline.
@@ -2315,10 +2370,12 @@ pub trait AgentHarness: Send + Sync {
     ) -> Result<TurnId, HarnessError>;
 
     /// Append text to the exact acknowledged active turn without starting another turn.
+    /// `input_id` names the steer; its echoed `UserMessage` carries it (IN4).
     async fn steer_turn(
         &self,
         thread: &ThreadHandle,
         expected_turn: TurnId,
+        input_id: InputId,
         text: String,
     ) -> Result<(), HarnessError>;
 
@@ -2464,6 +2521,8 @@ pub struct ThreadId(pub Ulid);
 pub struct TurnId(pub Ulid);
 pub struct ItemId(pub Ulid);         // Giskard-owned item id (B2); the harness-native id
                                      // lives in `harness_item_id` on Item/ItemStart
+pub struct InputId(Uuid);            // one submitted prompt or steer (IN1): random v4, minted by
+                                     // the server only, canonical lowercase string on the wire
 pub struct ApprovalId(pub String);   // harness-native request id (opaque; short-lived, not persisted;
                                      // unique within one harness instance)
 
@@ -2576,7 +2635,7 @@ pub struct Item {
 }
 
 pub enum ItemPayload {
-    UserMessage    { text: String },
+    UserMessage    { text: String, input_id: Option<InputId> }, // the echoed input's id (IN4)
     AgentMessage   { text: String },
     Reasoning      { text: String },
     CommandExecution {
@@ -2720,6 +2779,7 @@ pub enum UserInput {
     Text {
         text: String,
         attachments: Vec<UserAttachment>,
+        input_id: Option<InputId>, // IN1; None for external turns and history from before 1.110
     },
 }
 
@@ -4356,7 +4416,8 @@ latest persisted turn timestamp; it never uses the repair time.
   ownership or lifecycle evidence. New first-message creation uses
   `POST /api/projects/{project_id}/threads/start` with
   `{ text, attachments?, model_ref, mode, permission_preset, git_strategy?, harness? }` and returns
-  `{ thread_id, title, harness_thread_id, harness, turn_id, turn_steering, warning? }`. `harness`
+  `{ thread_id, title, harness_thread_id, harness, turn_id, input_id, turn_steering, warning? }`,
+  `input_id` being the first prompt's (IN2). `harness`
   names the `[harnesses.<name>]` declaration the thread is created on; omitted, the project's
   default applies, and an undeclared name is a `400`. The open response and thread summaries also
   carry the thread's `harness`.
@@ -4396,8 +4457,8 @@ deletion; all other native deletion errors stop the cascade before deleting that
 
 **Client → server** (examples): `Subscribe { thread_id, since? }` (`since` is the incremental-resync
 cursor, H8), `Unsubscribe { thread_id }`,
-`SendInput { thread_id, text, attachments? }`,
-`SteerInput { thread_id, turn_id, text }`,
+`SendInput { thread_id, request_id, text, attachments? }`,
+`SteerInput { thread_id, request_id, turn_id, text }`,
 `SwitchMode { thread_id, request_id, mode }`,
 `SelectModel { thread_id, request_id, model_ref }`,
 `SetPermissionPreset { thread_id, request_id, preset }`,
@@ -4420,8 +4481,9 @@ harness advertises `turn_steering`. It carries text only. The server rejects an 
 start, manual compaction, persistence-blocked owner, stale/completed turn, read-only thread, or
 unsupported harness without calling `start_turn`. Steering calls the harness directly because it
 does not admit a turn or reserve a lease; both the server runtime and provider re-check the exact
-turn ID across the race. A successful provider `UserMessage` item is the ordered acceptance
-evidence and enters the existing live buffer and completed payload. A steering failure is a direct
+turn ID across the race. A successful provider `UserMessage` item carrying the steer's input id
+(IN4) is the ordered acceptance evidence and enters the existing live buffer and completed
+payload. A steering failure is a direct
 error for the initiating browser and never clears active-turn ownership.
 
 The long-lived event owner serializes primary turn admission with externally observed native turns.
@@ -4462,6 +4524,8 @@ held while awaiting harness, persistence, runtime publication, or owner shutdown
 
 **Server → client** (examples): `Event { thread_id, agent_event }` (a serialized
 `WireAgentEvent` — the path-mirrored wire form of `AgentEvent`, §3.5),
+`InputAssigned { thread_id, request_id, input_id }` (direct reply to the connection that sent a
+`SendInput` or `SteerInput`, ahead of every event for that input, IN2),
 `ThreadRuntimeOverview { revision, threads }` (authoritative cross-thread replacement state,
 broadcast globally even when empty),
 `RequestState { thread_id, request_id, revision, payload, status }` (authoritative per-request

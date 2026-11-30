@@ -6,6 +6,11 @@ the echoed `UserMessage` item → back to the browser, which learns the id from 
 its send. Codex and Claude Code both already accept such an id and echo it; Giskard drops it and
 reconciles by text.
 
+**Status:** implemented, one commit per step (spec 1.110). Two places differ from the text below,
+and the code and spec are what holds: on a reconnect delta a settled pending row is removed and
+the persisted turn draws the input, rather than the row being confirmed in place (simpler, and it
+keeps the row in its turn's order); and `StartThreadResponse.input_id` landed with step 5.
+
 It is written for an implementing agent. Every file, symbol and behaviour below was verified
 against `main` at `db033c3`, re-checked at `bb5e99f`, after the live turn file (spec 1.107,
 LF1–LF8; 1.109) and lenient payload reading (spec 1.108, BR1–BR3) landed, and reviewed again at
