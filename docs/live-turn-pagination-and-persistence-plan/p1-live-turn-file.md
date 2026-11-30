@@ -458,8 +458,8 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   working on a turn after its forwarder stopped, a later forwarder does not pick the turn up
   again: it knows the turn as saved, so those events are late ones for a persisted turn.
 
-  **Commit (the only trigger).** `recover_live_turn` runs under the thread lock. It is called only
-  by the thread's one forwarder, while it owns no turn:
+  **Commit (when the thread is opened).** `recover_live_turn` runs under the thread lock. It is
+  called only by the thread's one forwarder, when it starts and while it owns no turn:
   1. A claim still registered is one whose forwarder died without letting go. It is released,
      logged at `warn`, and its file is recovered like any other.
   2. No file: done. If the index already names its turn and its committed payload is readable, the
@@ -492,9 +492,14 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   actor (`record` / `record_unattributed`, dated by `completed_at`). Project and global totals then
   include the crashed turn, which today they lose.
 
-  **Where it is called, and what failure means.** `attach_to_turn` is too late for a Giskard-started
-  turn, because the harness already has the prompt. So recovery runs in two places, and its failure
-  stops the turn in both:
+  **Where it is called, and what failure means.** Recovery runs when the thread's forwarder
+  starts, at the top of its loop, before any event or prompt. Opening a thread is what starts its
+  forwarder, so a crashed turn is committed as soon as anything opens its thread, including a
+  read-only sub-agent thread that will never start a turn of its own. This replaces the first
+  design, which ran it at the next turn start, in `admit_intent` and in `attach_to_turn`.
+
+  A failure is remembered (`crashed_turn_unrecovered`) and tried again at each turn start, where
+  it stops the turn as before:
   - **Giskard-started turns and compaction:** in `admit_intent`, after the busy check and before
     `reserve_turn`. Failure calls `reject(intent, HarnessError::…)` with a new variant mapped to the
     existing `turn_persistence_blocked` code and naming the path. The harness never sees the prompt,
@@ -504,11 +509,14 @@ one property the milestone exists to deliver: finishing a turn is a rename.
     be refused, so failure logs at `error`, publishes `turn_persistence_blocked`, and returns
     `Err(ForwarderExitReason::PersistenceBlocked)`. That is the existing path that blocks the thread.
 
+  Recovery runs at no other time. While a thread's one forwarder runs, it commits or keeps every
+  turn it writes, so no file can be left behind under it.
+
   Birth then always finds the path free. A file still there is a bug: birth's `create_new` fails,
   it logs at `error`, leaves the file alone, keeps its entry without a handle, and the turn commits
   whole. That entry hides the file from readers until the turn ends. Since every commit follows
-  an attach and every attach follows recovery, the recovered record lands in the index before any
-  newer turn's. A thread that never starts another turn keeps its file indefinitely, which is a
+  an attach and every attach follows the forwarder's start, the recovered record lands in the
+  index before any newer turn's. A thread that is never opened again keeps its file, which is a
   normal resting state: it reads correctly, and only the thread's token total and `updated_at` wait.
 
   **Races.** A reader looks up the thread's entry and, if there is none, opens `live.jsonl`, both

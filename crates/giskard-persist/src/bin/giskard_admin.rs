@@ -302,7 +302,7 @@ async fn run() -> Result<(), String> {
                 println!("{}: {}", path.display(), note);
             }
             // A live turn file is a turn in flight under a running server, or one a crash left for
-            // the thread's next turn start to commit: worth knowing about, never a failure.
+            // opening the thread to commit: worth knowing about, never a failure.
             for live in store.live_turn_files().await {
                 match (&live.error, live.turn_id) {
                     (None, Some(turn)) => println!(

@@ -1734,7 +1734,8 @@ impl PersistStore {
     ) -> Result<Vec<TurnRecord>, PersistError> {
         let mut records = self.load_index_records_unlocked(project, thread).await?;
         // A turn the process died inside reads as an `Interrupted` turn after the indexed ones
-        // until the next turn start commits it (spec LF5). Nothing is written to show it.
+        // until its thread is opened, which commits it (spec LF5, RO1). Nothing is written to
+        // show it.
         if let Some(turn) = self.crashed_live_turn(project, thread).await
             && !records.iter().any(|record| record.turn_id == turn.id)
         {

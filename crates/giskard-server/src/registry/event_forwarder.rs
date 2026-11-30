@@ -797,6 +797,9 @@ pub(super) struct ThreadEventForwarder {
     idle_context: TurnContext,
     turn: ForwardedTurnState,
     seen_turn_ids: HashSet<TurnId>,
+    /// The thread's crashed live turn could not be committed when this forwarder started, so
+    /// its file is still in place and no turn may start over it. Each turn start tries again.
+    crashed_turn_unrecovered: bool,
     forwarder_started: Instant,
     stream_error: Option<String>,
 }
@@ -985,6 +988,7 @@ impl ThreadEventForwarder {
             idle_context,
             turn,
             seen_turn_ids,
+            crashed_turn_unrecovered: false,
             forwarder_started,
             stream_error: None,
         }
@@ -995,6 +999,11 @@ impl ThreadEventForwarder {
     }
 
     pub(super) async fn run(mut self) -> ForwarderExitReason {
+        // Opening a thread is what starts its forwarder, so this is where a turn its writer
+        // stopped inside is committed (spec LF6): before any event or prompt, and for a thread
+        // that will never run another turn as well. A failure leaves the file in place and is
+        // retried at each turn start, which refuses or blocks as long as it keeps failing.
+        let _ = self.recover_crashed_turn().await;
         let exit_reason = loop {
             // One value per loop pass, consumed at once: not worth boxing the large event.
             #[allow(clippy::large_enum_variant)]
@@ -1071,8 +1080,11 @@ impl ThreadEventForwarder {
             return;
         }
         // A crashed turn's live file has to be committed before a new one can be born, and before
-        // the harness sees the prompt: past this point the turn can no longer be refused.
-        if let Err(error) = self.recover_crashed_turn().await {
+        // the harness sees the prompt: past this point the turn can no longer be refused. It was
+        // tried when this forwarder started; only a failure then is tried again here.
+        if self.crashed_turn_unrecovered
+            && let Err(error) = self.recover_crashed_turn().await
+        {
             reject(
                 intent,
                 HarnessError::TurnRecoveryBlocked {
@@ -1985,8 +1997,10 @@ impl ThreadEventForwarder {
                 .ok()
                 .flatten();
             // An external turn is already running in the harness, so it cannot be refused: if the
-            // thread's crashed turn cannot be committed first, the thread is blocked instead.
-            if let Err(error) = self.recover_crashed_turn().await {
+            // thread's crashed turn still cannot be committed, the thread is blocked instead.
+            if self.crashed_turn_unrecovered
+                && let Err(error) = self.recover_crashed_turn().await
+            {
                 error!(%project_id, %thread_id, %turn, %error,
                     "cannot recover the thread's interrupted turn before an external turn; blocking the thread");
                 self.services
@@ -2224,25 +2238,29 @@ impl ThreadEventForwarder {
             .await;
     }
 
-    /// Commit the thread's crashed live turn, if it has one, before a new turn starts (spec LF6).
+    /// Commit the thread's crashed live turn, if it has one (spec LF6). Run once when the
+    /// forwarder starts, which is when its thread is opened, and again at a turn start only
+    /// while it keeps failing: no file can be left behind on this thread while its one forwarder
+    /// runs, since that forwarder commits or keeps every turn it writes.
     ///
     /// Credits the recovered usage to the project and global ledgers, as a commit does, and marks
     /// the turn persisted so a replayed event for it takes the late path. An error means the
-    /// file is still in place and the new turn must not start.
+    /// file is still in place and no turn may start; `crashed_turn_unrecovered` remembers it.
     async fn recover_crashed_turn(&mut self) -> Result<(), giskard_persist::PersistError> {
         let project_id = self.binding.project_id;
         let thread_id = self.thread_id();
-        let recovered = match self
+        let recovered = self
             .services
             .thread_metadata
             .recover_live_turn(project_id, thread_id)
-            .await
-        {
+            .await;
+        self.crashed_turn_unrecovered = recovered.is_err();
+        let recovered = match recovered {
             Ok(Some(recovered)) => recovered,
             Ok(None) => return Ok(()),
             Err(error) => {
                 warn!(%project_id, %thread_id, %error, action = "recover_live_turn",
-                    "could not recover the thread's interrupted turn");
+                    "could not recover the thread's interrupted turn; no turn can start on it");
                 return Err(error);
             }
         };
@@ -8393,13 +8411,88 @@ mod tests {
         );
     }
 
+    /// Opening a thread is enough to commit its crashed turn: the forwarder recovers when it
+    /// starts, with no prompt and no event. A sub-agent thread shows why that matters: it is
+    /// read-only, so nothing a user does could ever start its next turn.
+    #[tokio::test]
+    async fn a_crashed_turn_is_committed_when_its_thread_is_opened() {
+        let harness = Arc::new(TestIntentHarness::accepting(TurnId::new()));
+        let (
+            forwarder,
+            intents,
+            log,
+            services,
+            _authority,
+            _coordinator,
+            trait_harness,
+            project_id,
+            thread_id,
+            _temp,
+        ) = intent_forwarder(ClassificationPhase::Subagent, harness.clone()).await;
+        let model = ModelRef {
+            provider: "openai".into(),
+            model: "gpt-5.5".into(),
+            reasoning_effort: None,
+        };
+        let path = live_turn_path(&services.store, project_id, thread_id);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        let crashed = write_crashed_turn(&services.store, project_id, thread_id, &model).await;
+        let handle = tokio::spawn(async move {
+            let result = forwarder.run().await;
+            drop(trait_harness);
+            result
+        });
+
+        tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            while path.exists() {
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the crashed turn is committed without any turn starting");
+        let records = services
+            .store
+            .load_turn_records(project_id, thread_id)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].turn_id, crashed);
+        assert_eq!(records[0].status.kind, TurnStatusKind::Interrupted);
+        assert_eq!(records[0].usage, TokenUsage::new(40, 4));
+
+        // Nothing started a turn, and nothing could have: the thread refuses prompts.
+        let (intent, response) = start_intent(crate::registry::tests::test_turn_context());
+        intents.send(intent).await.unwrap();
+        assert!(matches!(
+            response.await.unwrap(),
+            Err(HarnessError::ThreadReadOnly { .. })
+        ));
+        assert_eq!(harness.start_calls.load(Ordering::SeqCst), 0);
+        log.close();
+        handle.await.unwrap();
+    }
+
     /// If the crashed turn cannot be committed, the send is refused before the harness sees the
     /// prompt, and the crashed file stays where it is.
     #[tokio::test]
     async fn a_send_is_refused_before_the_harness_when_recovery_fails() {
         let harness = Arc::new(TestIntentHarness::accepting(TurnId::new()));
-        let (handle, intents, log, services, _authority, project_id, thread_id, _temp) =
-            running_intent_forwarder(ClassificationPhase::Primary, harness.clone()).await;
+        // The file is there before the forwarder starts, as a crash leaves it: a forwarder
+        // recovers when it starts, and nothing can leave a file behind while it runs.
+        let (
+            forwarder,
+            intents,
+            log,
+            services,
+            _authority,
+            _coordinator,
+            trait_harness,
+            project_id,
+            thread_id,
+            _temp,
+        ) = intent_forwarder(ClassificationPhase::Primary, harness.clone()).await;
         let path = live_turn_path(&services.store, project_id, thread_id);
         tokio::fs::create_dir_all(path.parent().unwrap())
             .await
@@ -8411,6 +8504,11 @@ mod tests {
             "\n",
         );
         tokio::fs::write(&path, newer).await.unwrap();
+        let handle = tokio::spawn(async move {
+            let result = forwarder.run().await;
+            drop(trait_harness);
+            result
+        });
 
         let (intent, response) = start_intent(crate::registry::tests::test_turn_context());
         intents.send(intent).await.unwrap();
@@ -8443,8 +8541,18 @@ mod tests {
     #[tokio::test]
     async fn an_external_turn_whose_recovery_fails_blocks_the_thread() {
         let harness = Arc::new(TestIntentHarness::accepting(TurnId::new()));
-        let (handle, _intents, log, services, _authority, project_id, thread_id, _temp) =
-            running_intent_forwarder(ClassificationPhase::Primary, harness).await;
+        let (
+            forwarder,
+            _intents,
+            log,
+            services,
+            _authority,
+            _coordinator,
+            trait_harness,
+            project_id,
+            thread_id,
+            _temp,
+        ) = intent_forwarder(ClassificationPhase::Primary, harness).await;
         let (client_tx, mut client_rx) = mpsc::channel(16);
         let _replacements = services.hub.register_client(1, client_tx).await;
         assert!(services.hub.subscribe(thread_id, 1).await);
@@ -8457,6 +8565,11 @@ mod tests {
             "\n",
         );
         tokio::fs::write(&path, newer).await.unwrap();
+        let handle = tokio::spawn(async move {
+            let result = forwarder.run().await;
+            drop(trait_harness);
+            result
+        });
 
         assert!(log.append(AgentEvent::TurnStarted {
             thread: thread_id,

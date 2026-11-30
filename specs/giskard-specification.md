@@ -9,7 +9,18 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.108
+**Version:** 1.109
+
+> **Amendment — a crashed turn is committed when its thread is opened (1.109).** The live file a
+> crash leaves was committed at the thread's next turn start. A thread that never starts another
+> turn, a sub-agent thread above all since it is read-only, kept its file for good, and its usage
+> never reached the ledgers. The commit now happens when the thread is opened, which is when its
+> event forwarder starts; a failure still refuses the thread's turns, and each turn start tries
+> again. A forwarder that stops without committing its turn, detached or with its runtime retired,
+> now lets go of the turn's live file, so that file is the same case as a crash; a later forwarder
+> no longer picks the turn up again. A panic while preparing a command or tool result costs that
+> item, reported with `item_output_failed`, where it used to end the forwarder. See the changelog
+> (RO1–RO4) and §5.4.
 
 > **Amendment — no record is refused for what it says (1.108).** Two checks in the payload
 > reader failed a whole turn over one item: a command item marked truncated without its original
@@ -371,6 +382,27 @@
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
 
+**Changelog (1.108 → 1.109), a crashed turn is committed when its thread is opened:**
+- **RO1:** A thread's event forwarder commits the thread's crashed live turn (LF6) when it starts,
+  before any event or prompt. Opening a thread is what starts its forwarder, whether a browser
+  subscribes, a prompt arrives for a thread not yet loaded, or the harness makes a sub-agent
+  thread known. Until then history reads show the turn from its file, as before (LF5). A thread
+  nobody opens keeps its file.
+- **RO2:** If that commit fails, the forwarder remembers it and each turn start tries again, with
+  the consequences LF6 already gave a failure: a turn Giskard starts is refused with
+  `turn_persistence_blocked` before it reaches the harness, and an external turn already running
+  blocks the thread. Recovery runs at no other time: while a thread's one forwarder runs, it
+  commits or keeps every turn it writes, so no file can be left behind under it.
+- **RO3:** A forwarder that ends without committing the turn it was forwarding, because it was
+  detached or its runtime state was retired, lets go of the turn's live file. With no writer the
+  file is what a process crash leaves, so the turn reads as `Interrupted` at once and is committed
+  by RO1. If the harness keeps working on that turn, a later forwarder does not attach it again:
+  the turn is already saved, and its events are late ones for a persisted turn. A forwarder whose
+  commit failed keeps its claim on the file, since that turn is still shown from memory.
+- **RO4:** Preparing a completed command or tool result can no longer end the forwarder. If it
+  panics, the item is dropped, an `item_output_failed` error tells the browser a result is
+  missing from the turn, and the turn carries on.
+
 **Changelog (1.107 → 1.108), no record is refused for what it says:**
 - **BR1:** A command item's `output_original_bytes` and `output_original_lines` are optional even
   when `output_truncated` is set. A record without them is read as written, and where a size is
@@ -423,16 +455,16 @@
   later than its earliest item. A file whose prologue never completed (fewer than its two
   complete lines) is not a turn and is not shown; neither is one with no readable header, which
   cannot name its turn.
-- **LF6:** The thread's next turn start commits a crashed live file before anything else, with the
-  repair recency rule, so an old thread does not jump to the top of the list, and credits its last
-  recorded usage to the thread, project and global ledgers. A placeholder prompt is written into
-  the file first, so the committed payload reads as the turn was shown. A file whose prologue never
-  completed, or a leftover whose turn the index already names, is deleted. A file past its prologue
-  with no readable header is set aside as `live.jsonl.corrupt-<timestamp>`, its bytes kept, and the
-  new turn proceeds. If the file cannot be read (a newer format included) or moved into `turns/`, it
-  stays in place and the commit fails: a turn Giskard
-  starts is then refused before it reaches the harness, with `turn_persistence_blocked`, and an
-  external turn that is already running blocks the thread.
+- **LF6:** Opening the thread commits a crashed live file before anything else (the thread's next
+  turn start, until 1.109: RO1), with the repair recency rule, so an old thread does not jump to the
+  top of the list, and credits its last recorded usage to the thread, project and global ledgers. A
+  placeholder prompt is written into the file first, so the committed payload reads as the turn was
+  shown. A file whose prologue never completed, or a leftover whose turn the index already names, is
+  deleted. A file past its prologue with no readable header is set aside as
+  `live.jsonl.corrupt-<timestamp>`, its bytes kept, and the new turn proceeds. If the file cannot be
+  read (a newer format included) or moved into `turns/`, it stays in place and the commit fails: a
+  turn Giskard starts is then refused before it reaches the harness, with
+  `turn_persistence_blocked`, and an external turn that is already running blocks the thread.
 - **LF7:** The `turn_header` gains optional `model`, `mode` and `started_at`, and the payload
   format gains the `usage` record kind. Both are written only into live files. Older builds ignore
   the fields and skip the kind, so payload format stays 1. `giskard-admin validate` lists every live
@@ -3062,12 +3094,13 @@ there is one source of truth to correct if needed.
   first, index last, unchanged. A live file that holds a turn is never deleted or replaced by a
   whole write: a commit that cannot finish or index it fails and leaves it at `live.jsonl`, to be
   recovered after a restart (LF4). A live file with no registered
-  writer and a complete prologue is a turn the process died inside: reads show it as `Interrupted`
-  without writing anything, and the thread's next turn start commits it with the repair recency
-  rule and credits its last usage to the ledgers. The file is read best effort, an unreadable
+  writer and a complete prologue is a turn its writer stopped inside, because the process died or
+  the forwarder ended without committing (RO3): reads show it as `Interrupted` without writing
+  anything, and opening the thread commits it (RO1) with the repair recency rule and credits its
+  last usage to the ledgers. The file is read best effort, an unreadable
   prompt showing as a placeholder (LF5); one with no readable header cannot name its turn and is
-  set aside as `live.jsonl.corrupt-<timestamp>`. A failed recovery refuses the new turn, since a
-  new live file cannot be born over the old one.
+  set aside as `live.jsonl.corrupt-<timestamp>`. A failed recovery refuses the thread's turns, and
+  each turn start tries it again (RO2), since a new live file cannot be born over the old one.
 - **Format identification.** Three independent version numbers, each describing exactly what it
   governs: `thread.json` → `version` (the metadata record schema), the `history.jsonl` header →
   `format` (the directory layout and index schema, written once — at thread creation, or by the
@@ -3118,7 +3151,7 @@ exposes a small maintenance API used by a `giskard-admin` binary (or hidden UI p
   per record for damage inside a readable one, BR3). The `validate` command also lists,
   as information without failing, the torn lines a crash left in a payload and every live turn
   file: under a
-  running server it is a turn in flight, otherwise one the thread's next turn start will commit,
+  running server it is a turn in flight, otherwise one that opening the thread will commit,
 - `compact_thread(id)` (rewrite/prune the jsonl log),
 - `migrate-storage` (bulk format 1 → format 2, with `--dry-run`),
 - `prune-legacy` (delete the retained pre-migration originals — the one command here that can
