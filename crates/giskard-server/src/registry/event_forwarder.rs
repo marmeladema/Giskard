@@ -665,7 +665,6 @@ pub enum ForwarderExitReason {
     StreamEndedRecovered,
     StreamEndedWithoutTurn,
     PersistenceBlocked,
-    EventPreparationFailed,
     RuntimeAuthorityReplaced,
 }
 
@@ -679,7 +678,6 @@ pub(super) fn forwarder_exit_reason_label(reason: ForwarderExitReason) -> &'stat
         ForwarderExitReason::StreamEndedRecovered => "stream_ended_recovered",
         ForwarderExitReason::StreamEndedWithoutTurn => "stream_ended_without_turn",
         ForwarderExitReason::PersistenceBlocked => "persistence_blocked",
-        ForwarderExitReason::EventPreparationFailed => "event_preparation_failed",
         ForwarderExitReason::RuntimeAuthorityReplaced => "runtime_authority_replaced",
     }
 }
@@ -1514,7 +1512,8 @@ impl ThreadEventForwarder {
             output: prepared_item_output,
             permit: preparation_permit,
         } = match self.prepare_output(event).await {
-            Ok(prepared) => prepared,
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return ForwarderControl::Continue,
             Err(reason) => return ForwarderControl::Exit(reason),
         };
         let command_state_changed = if is_terminal_command_completion(&event) {
@@ -1879,7 +1878,8 @@ impl ThreadEventForwarder {
             output: prepared_item_output,
             permit: preparation_permit,
         } = match self.prepare_output(event).await {
-            Ok(prepared) => prepared,
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return ForwarderControl::Continue,
             Err(reason) => return ForwarderControl::Exit(reason),
         };
 
@@ -2444,21 +2444,26 @@ impl ThreadEventForwarder {
     /// projection, current-turn assembly, or persistence can observe it. Command
     /// terminality is handled separately: providers may send a nonterminal
     /// ItemCompleted followed by a later terminal replacement.
+    ///
+    /// `Ok(None)` when the preparation itself panicked: the item is dropped, which is logged and
+    /// reported to the browser, and the forwarder carries on with the turn. Preparation is pure
+    /// computation on the item, so it would panic on that item again; ending the forwarder over
+    /// it would abandon the whole turn for one item.
     async fn prepare_output(
         &mut self,
         event: AgentEvent,
-    ) -> Result<PreparedEvent, ForwarderExitReason> {
+    ) -> Result<Option<PreparedEvent>, ForwarderExitReason> {
         let is_completed_addressable_output = matches!(
             &event,
             AgentEvent::ItemCompleted { item, .. }
                 if matches!(&item.payload, ItemPayload::CommandExecution { .. } | ItemPayload::ToolCall { .. })
         );
         if !is_completed_addressable_output {
-            return Ok(PreparedEvent {
+            return Ok(Some(PreparedEvent {
                 event,
                 output: None,
                 permit: None,
-            });
+            }));
         }
         let project_id = self.binding.project_id;
         let thread_id = self.thread_id();
@@ -2471,11 +2476,11 @@ impl ThreadEventForwarder {
         match tokio::task::spawn_blocking(move || preparation_runtime.prepare_item_output(event))
             .await
         {
-            Ok((event, prepared)) => Ok(PreparedEvent {
+            Ok((event, prepared)) => Ok(Some(PreparedEvent {
                 event,
                 output: prepared,
                 permit: Some(permit),
-            }),
+            })),
             Err(error) => {
                 tracing::error!(
                     %project_id,
@@ -2485,9 +2490,29 @@ impl ThreadEventForwarder {
                     harness_item_id = preparation_diagnostics.as_ref().map(|value| value.harness_item_id.as_str()),
                     item_payload_kind = preparation_diagnostics.as_ref().map(|value| value.payload_kind),
                     error = %error,
-                    "addressable item-output event preparation task failed"
+                    "addressable item-output event preparation task failed; dropping the item"
                 );
-                Err(ForwarderExitReason::EventPreparationFailed)
+                // The task took the event with it, so the item cannot be shown or saved. Say so
+                // where the user is looking: the transcript would otherwise just lack a row.
+                self.services
+                    .hub
+                    .publish(
+                        thread_id,
+                        Outbound::Error(giskard_proto::ErrorInfo {
+                            code: "item_output_failed".into(),
+                            severity: giskard_proto::ErrorSeverity::Error,
+                            message: "A completed command or tool result could not be processed \
+                                      and is missing from this turn."
+                                .into(),
+                            detail: Some(error.to_string()),
+                            thread_id: Some(thread_id),
+                            action: Some("prepare_item_output".into()),
+                            request_id: None,
+                            process_id: None,
+                        }),
+                    )
+                    .await;
+                Ok(None)
             }
         }
     }
@@ -8036,6 +8061,110 @@ mod tests {
             "committed by rename, not written whole"
         );
         assert!(committed.header.unwrap().started_at.is_some());
+    }
+
+    /// A panic while preparing a completed command's output costs that item and nothing else:
+    /// the browser is told, the forwarder keeps the turn, and the turn commits with the items
+    /// around the one that was dropped. Ending the forwarder there would abandon the whole turn.
+    #[tokio::test]
+    async fn a_panic_preparing_an_item_drops_the_item_and_keeps_the_turn() {
+        let (_tmp, store, project_id, thread_id, model) = usage_forwarder_fixture().await;
+        let log = Arc::new(EventLog::new());
+        let hub = Arc::new(Hub::new());
+        let (client_tx, mut client_rx) = mpsc::channel(64);
+        let _replacements = hub.register_client(1, client_tx).await;
+        assert!(hub.subscribe(thread_id, 1).await);
+        let (runtime, authority) = spawn_forwarder(
+            thread_id,
+            project_id,
+            AgentEventStream::new(log.reader()),
+            hub,
+            store.clone(),
+            ledger::spawn(store.clone()),
+            model,
+            "first",
+        );
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+            while !runtime.has_active_turn(&authority) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let turn = TurnId::new();
+        let message = |text: &str| AgentEvent::ItemCompleted {
+            thread: thread_id,
+            turn,
+            item: Item {
+                id: ItemId::new(),
+                harness_item_id: text.to_owned(),
+                payload: ItemPayload::AgentMessage { text: text.into() },
+                created_at: Utc::now(),
+            },
+        };
+        assert!(log.append(AgentEvent::TurnStarted {
+            thread: thread_id,
+            turn,
+        }));
+        assert!(log.append(message("before")));
+        assert!(log.append(AgentEvent::ItemCompleted {
+            thread: thread_id,
+            turn,
+            item: Item {
+                id: ItemId::new(),
+                harness_item_id: "cmd_panics".into(),
+                payload: ItemPayload::CommandExecution {
+                    description: None,
+                    command: crate::thread_runtime::PANIC_IN_PREPARATION_COMMAND.into(),
+                    cwd: "/tmp".into(),
+                    output: "done".into(),
+                    output_truncated: false,
+                    output_original_bytes: None,
+                    output_original_lines: None,
+                    exit_code: Some(0),
+                    status: Some("completed".into()),
+                    process_id: None,
+                    duration_ms: Some(1),
+                },
+                created_at: Utc::now(),
+            },
+        }));
+        let reported = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(ServerMessage::Error { error }) = client_rx.recv().await
+                    && error.code == "item_output_failed"
+                {
+                    return error;
+                }
+            }
+        })
+        .await
+        .expect("the browser is told an item was dropped");
+        assert_eq!(reported.thread_id, Some(thread_id));
+
+        assert!(log.append(message("after")));
+        assert!(log.append(AgentEvent::TurnCompleted {
+            thread: thread_id,
+            turn,
+            usage: TokenUsage::new(1, 1),
+            status: TurnStatus {
+                kind: TurnStatusKind::Completed,
+                message: None,
+            },
+        }));
+        wait_for_turn_count(&store, project_id, thread_id, 1).await;
+        let saved = store.load_all_turns(project_id, thread_id).await.unwrap();
+        assert_eq!(saved[0].status.kind, TurnStatusKind::Completed);
+        assert_eq!(
+            saved[0]
+                .items
+                .iter()
+                .map(|item| item.harness_item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["before", "after"]
+        );
+        assert!(committed_by_rename(&store, project_id, thread_id, turn).await);
     }
 
     /// A crashed turn is committed when the next turn is admitted: before the new turn in the
