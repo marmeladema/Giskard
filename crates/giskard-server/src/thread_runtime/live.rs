@@ -5,7 +5,7 @@ use giskard_core::approval::ApprovalDecision;
 #[cfg(test)]
 use giskard_core::approval::ApprovalRequest;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ApprovalId, ItemId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::ids::{ApprovalId, InputId, ItemId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::item::{
     CommandOutputDescriptor, Item, ItemDelta, ItemKind, ItemPayload, ItemStart,
     command_status_is_running, file_change_status_is_running, tool_status_is_running,
@@ -37,6 +37,10 @@ const LIVE_COMMAND_OUTPUT_TRUNCATED: &str = "\n\n[... command output truncated i
 struct LiveTurn {
     turn_id: TurnId,
     user_input: Option<UserInput>,
+    /// The id of the prompt that started the turn, for every turn Giskard started (spec IN1).
+    /// The buffered `TurnStarted` is the core event, which has no id, so the snapshot sets it on
+    /// the `turn_started` it projects: a browser reconnecting before the echo still learns it.
+    input_id: Option<InputId>,
     /// Expanded first, wherever it arrived. A harness may publish an item before its delayed
     /// `TurnStarted`, and the browser's `turn_started` handler forgets every item row it knows, so
     /// replaying it after an item would orphan that item's row.
@@ -105,10 +109,11 @@ struct LiveItemEntry {
 }
 
 impl LiveTurn {
-    fn new(turn_id: TurnId, user_input: Option<UserInput>) -> Self {
+    fn new(turn_id: TurnId, user_input: Option<UserInput>, input_id: Option<InputId>) -> Self {
         Self {
             turn_id,
             user_input,
+            input_id,
             turn_started: None,
             entries: Vec::new(),
             slots: HashMap::new(),
@@ -485,7 +490,7 @@ impl LiveTurnState {
         thread_id: ThreadId,
         user_input: Option<UserInput>,
     ) {
-        self.replace_turn_with_user_input(thread_id, TurnId::new(), user_input);
+        self.replace_turn_with_user_input(thread_id, TurnId::new(), user_input, None);
     }
 
     pub fn replace_turn_with_user_input(
@@ -493,9 +498,10 @@ impl LiveTurnState {
         thread_id: ThreadId,
         turn_id: TurnId,
         user_input: Option<UserInput>,
+        input_id: Option<InputId>,
     ) {
         self.thread_id = Some(thread_id);
-        self.turn = Some(LiveTurn::new(turn_id, user_input));
+        self.turn = Some(LiveTurn::new(turn_id, user_input, input_id));
     }
 
     /// Ensure an exact turn has a reconnect buffer without replacing events already observed for
@@ -506,16 +512,20 @@ impl LiveTurnState {
         thread_id: ThreadId,
         turn_id: TurnId,
         user_input: Option<UserInput>,
+        input_id: Option<InputId>,
     ) -> Result<(), TurnId> {
         match self.turn.as_mut() {
             None => {
                 self.thread_id = Some(thread_id);
-                self.turn = Some(LiveTurn::new(turn_id, user_input));
+                self.turn = Some(LiveTurn::new(turn_id, user_input, input_id));
                 Ok(())
             }
             Some(turn) if turn.turn_id == turn_id => {
                 if turn.user_input.is_none() && user_input.is_some() {
                     turn.user_input = user_input;
+                }
+                if turn.input_id.is_none() {
+                    turn.input_id = input_id;
                 }
                 Ok(())
             }
@@ -754,7 +764,13 @@ impl LiveTurnState {
                 accumulated.extend(
                     turn.turn_started
                         .clone()
-                        .and_then(WireAgentEvent::from_agent_event),
+                        .and_then(WireAgentEvent::from_agent_event)
+                        .map(|mut started| {
+                            if let WireAgentEvent::TurnStarted { input_id, .. } = &mut started {
+                                *input_id = turn.input_id;
+                            }
+                            started
+                        }),
                 );
                 for (index, entry) in turn.entries.iter().enumerate() {
                     if index < cut && !riders[index] {
@@ -1034,7 +1050,7 @@ mod tests {
         let thread = ThreadId::new();
         let turn = TurnId::new();
         let item_id = ItemId::new();
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append(
             thread,
             AgentEvent::ItemStarted {
@@ -1095,7 +1111,7 @@ mod tests {
             serialized_bytes: 4,
             version: "\"sha256_test\"".into(),
         };
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append_with_outputs(
             thread,
             AgentEvent::ItemCompleted {
@@ -1159,11 +1175,11 @@ mod tests {
         };
 
         store
-            .ensure_turn_with_user_input(thread, turn, Some(input.clone()))
+            .ensure_turn_with_user_input(thread, turn, Some(input.clone()), None)
             .expect("first event starts the exact turn buffer");
         store.append(thread, item);
         store
-            .ensure_turn_with_user_input(thread, turn, Some(input.clone()))
+            .ensure_turn_with_user_input(thread, turn, Some(input.clone()), None)
             .expect("late turn start reuses the buffer");
         store.append(thread, AgentEvent::TurnStarted { thread, turn });
 
@@ -1306,7 +1322,7 @@ mod tests {
             "b".repeat(MAX_LIVE_COMMAND_OUTPUT)
         );
 
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         let descriptor = CommandOutputDescriptor::from_durable(
             &output,
             false,
@@ -1929,7 +1945,7 @@ mod tests {
 
         let replay = |chunks: &[String]| {
             let mut store = LiveTurnState::new();
-            store.replace_turn_with_user_input(thread, turn, None);
+            store.replace_turn_with_user_input(thread, turn, None, None);
             store.append(thread, AgentEvent::TurnStarted { thread, turn });
             store.append(thread, started(thread, turn, id, ItemKind::AgentMessage));
             for chunk in chunks {
@@ -1966,7 +1982,7 @@ mod tests {
         let thread = ThreadId::new();
         let turn = TurnId::new();
         let id = ItemId::new();
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append(thread, started(thread, turn, id, ItemKind::Reasoning));
         for chunk in ["Weighing ", "the ", "options"] {
             store.append(thread, text_delta(thread, turn, id, chunk));
@@ -1990,7 +2006,7 @@ mod tests {
         let coalesce = |start: Option<ItemKind>, chunks: &[&str]| {
             let mut store = LiveTurnState::new();
             let id = ItemId::new();
-            store.replace_turn_with_user_input(thread, turn, None);
+            store.replace_turn_with_user_input(thread, turn, None, None);
             if let Some(kind) = start {
                 store.append(thread, started(thread, turn, id, kind));
             }
@@ -2018,7 +2034,7 @@ mod tests {
         let thread = ThreadId::new();
         let turn = TurnId::new();
         let (a, b) = (ItemId::new(), ItemId::new());
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append(thread, started(thread, turn, a, ItemKind::AgentMessage));
         store.append(thread, started(thread, turn, b, ItemKind::AgentMessage));
         store.append(thread, completed_message(thread, turn, a, "A"));
@@ -2045,7 +2061,7 @@ mod tests {
         let turn = TurnId::new();
         let a = ItemId::new();
         let request = ServerRequestId("sr_1".into());
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         // A command start with its metadata draws the row, so the item's slot is its start.
         store.append(
             thread,
@@ -2085,7 +2101,7 @@ mod tests {
         let thread = ThreadId::new();
         let turn = TurnId::new();
         let (done, open) = (ItemId::new(), ItemId::new());
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append(thread, started(thread, turn, done, ItemKind::AgentMessage));
         store.append(thread, approval_requested(thread, turn, "ap_1"));
         store.append(thread, text_delta(thread, turn, done, "A"));
@@ -2116,7 +2132,7 @@ mod tests {
         let thread = ThreadId::new();
         let turn = TurnId::new();
         let (note, command) = (ItemId::new(), ItemId::new());
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append(thread, started(thread, turn, note, ItemKind::Reasoning));
         store.append(
             thread,
@@ -2153,7 +2169,7 @@ mod tests {
         let provisional = TurnId::new();
         let turn = TurnId::new();
         let a = ItemId::new();
-        store.replace_turn_with_user_input(thread, provisional, None);
+        store.replace_turn_with_user_input(thread, provisional, None, None);
         store.append(thread, started(thread, turn, a, ItemKind::AgentMessage));
         store.append(thread, AgentEvent::TurnStarted { thread, turn });
 
@@ -2171,7 +2187,7 @@ mod tests {
         let thread = ThreadId::new();
         let turn = TurnId::new();
         let a = ItemId::new();
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append(thread, AgentEvent::TurnStarted { thread, turn });
         store.append(thread, usage(thread, turn, 10));
         store.append(thread, started(thread, turn, a, ItemKind::AgentMessage));
@@ -2193,7 +2209,7 @@ mod tests {
         let thread = ThreadId::new();
         let turn = TurnId::new();
         let (done, running) = (ItemId::new(), ItemId::new());
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
 
         store.append(
             thread,
@@ -2233,7 +2249,7 @@ mod tests {
         let thread = ThreadId::new();
         let turn = TurnId::new();
         let (open, done, delta_only) = (ItemId::new(), ItemId::new(), ItemId::new());
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append(thread, started(thread, turn, open, ItemKind::AgentMessage));
         store.append(thread, started(thread, turn, done, ItemKind::AgentMessage));
         store.append(thread, completed_message(thread, turn, done, "done"));
@@ -2316,7 +2332,7 @@ mod tests {
         let thread = ThreadId::new();
         let turn = TurnId::new();
         let id = ItemId::new();
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append(thread, completed_message(thread, turn, id, "done"));
         store.append(thread, started(thread, turn, id, ItemKind::AgentMessage));
 
@@ -2337,7 +2353,7 @@ mod tests {
         let thread = ThreadId::new();
         let turn = TurnId::new();
         let a = ItemId::new();
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append(thread, AgentEvent::TurnStarted { thread, turn });
         store.append(thread, started(thread, turn, a, ItemKind::AgentMessage));
         store.append(thread, completed_message(thread, turn, a, "A"));
@@ -2460,7 +2476,7 @@ mod tests {
     fn live_turn(store: &mut LiveTurnState) -> (ThreadId, TurnId) {
         let thread = ThreadId::new();
         let turn = TurnId::new();
-        store.replace_turn_with_user_input(thread, turn, None);
+        store.replace_turn_with_user_input(thread, turn, None, None);
         store.append(thread, AgentEvent::TurnStarted { thread, turn });
         (thread, turn)
     }

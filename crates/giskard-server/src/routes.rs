@@ -19,7 +19,7 @@ use tracing::{debug, error, info, warn};
 use crate::log_fields::display_opt;
 
 use giskard_core::error::{HarnessError, PersistError};
-use giskard_core::ids::{ProjectId, ThreadId};
+use giskard_core::ids::{InputId, ProjectId, ThreadId};
 use giskard_core::model::{ModelDescriptor, ModelRef};
 use giskard_core::thread::ThreadKind;
 use giskard_core::turn::{TurnMode, TurnModel, TurnOverrides};
@@ -1102,11 +1102,13 @@ async fn start_thread_with_message(
         mode: req.mode,
         permission_preset: req.permission_preset,
     };
+    // The first prompt's id (spec IN2); the response below is its reply.
+    let input_id = InputId::new();
     let turn_id = match state
         .registry
         .start_turn(
             thread_id,
-            UserInput::text_with_attachments(text, req.attachments),
+            UserInput::text_with_attachments(text, req.attachments).with_input_id(input_id),
             overrides,
             model_ref.clone(),
         )
@@ -1150,6 +1152,7 @@ async fn start_thread_with_message(
         harness_thread_id: handle.harness_thread_id,
         harness: harness_name,
         turn_id,
+        input_id,
         turn_steering,
         warning,
     }))

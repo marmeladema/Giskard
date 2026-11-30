@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures_util::{SinkExt, StreamExt};
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ItemId, ProjectId, ThreadId, TurnId};
+use giskard_core::ids::{InputId, ItemId, ProjectId, ThreadId, TurnId};
 use giskard_core::item::{Item, ItemPayload};
 use giskard_harness::{HarnessCapabilities, ThreadHandle};
 use giskard_proto::{ClientMessage, RuntimeTurnState, ServerMessage, WireAgentEvent};
@@ -87,9 +87,10 @@ impl Script for SteeringScript {
             item: Item {
                 id: ItemId::new(),
                 harness_item_id: format!("steered_{}", call.expected_turn),
+                // The steer's echo carries its input id, as a real adapter's does (spec IN4).
                 payload: ItemPayload::UserMessage {
                     text: call.text.clone(),
-                    input_id: None,
+                    input_id: Some(call.input_id),
                 },
                 created_at: chrono::Utc::now(),
             },
@@ -445,6 +446,16 @@ async fn thread_open_and_start_responses_use_attached_harness_steering_capabilit
     assert_eq!(started["turn_steering"], true);
     let thread_id = started["thread_id"].as_str().unwrap().parse().unwrap();
     let turn_id = started["turn_id"].as_str().unwrap().parse().unwrap();
+    // The response is the first prompt's reply: it names the id the harness was given (IN2).
+    let input_id: InputId = started["input_id"].as_str().unwrap().parse().unwrap();
+    let submitted = harness
+        .core
+        .wait_for_call(|call| match call {
+            Call::StartTurn { thread, input, .. } if *thread == thread_id => input.input_id(),
+            _ => None,
+        })
+        .await;
+    assert_eq!(submitted, input_id);
     harness.core.complete_turn(thread_id, turn_id);
 }
 
@@ -704,4 +715,340 @@ fn has_steered_input(snapshot: &giskard_proto::LiveTurnSnapshot) -> bool {
                 )
         )
     })
+}
+
+// ---- Input ids (spec IN1–IN3) ----
+
+/// Read server messages until `stop` matches one, returning all of them in arrival order.
+async fn read_until(
+    socket: &mut TestWebSocket,
+    what: &str,
+    mut stop: impl FnMut(&ServerMessage) -> bool,
+) -> Vec<ServerMessage> {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    let mut seen = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) =
+            tokio::time::timeout(tokio::time::Duration::from_secs(1), socket.next()).await
+            && let Ok(message) = serde_json::from_str::<ServerMessage>(&text)
+        {
+            let done = stop(&message);
+            seen.push(message);
+            if done {
+                return seen;
+            }
+        }
+    }
+    panic!("{what} was not observed");
+}
+
+/// [`wait_for_acknowledged_turn`], counting the messages `read_until` already took off the socket:
+/// the runtime overview that acknowledges the turn may have been among them.
+async fn wait_for_acknowledged_turn_after(
+    socket: &mut TestWebSocket,
+    seen: &[ServerMessage],
+    thread_id: ThreadId,
+    turn_id: TurnId,
+) {
+    let acknowledged = seen.iter().any(|message| {
+        matches!(message, ServerMessage::ThreadRuntimeOverview(overview)
+        if overview.threads.iter().any(|summary| {
+            summary.thread_id == thread_id
+                && matches!(
+                    summary.turn_state,
+                    RuntimeTurnState::Active { turn_id: Some(active) } if active == turn_id
+                )
+        }))
+    });
+    if !acknowledged {
+        wait_for_acknowledged_turn(socket, thread_id, turn_id).await;
+    }
+}
+
+fn assigned(messages: &[ServerMessage]) -> Vec<(String, InputId)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::InputAssigned {
+                request_id,
+                input_id,
+                ..
+            } => Some((request_id.clone(), *input_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn position(messages: &[ServerMessage], matches: impl Fn(&ServerMessage) -> bool) -> usize {
+    messages
+        .iter()
+        .position(matches)
+        .expect("the message is among those read")
+}
+
+fn is_turn_started(message: &ServerMessage) -> bool {
+    matches!(message, ServerMessage::Event { agent_event, .. }
+        if matches!(**agent_event, WireAgentEvent::TurnStarted { .. }))
+}
+
+fn turn_started_input_id(message: &ServerMessage) -> Option<InputId> {
+    match message {
+        ServerMessage::Event { agent_event, .. } => match &**agent_event {
+            WireAgentEvent::TurnStarted { input_id, .. } => *input_id,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn echo_of(message: &ServerMessage, text: &str) -> Option<Option<InputId>> {
+    match message {
+        ServerMessage::Event { agent_event, .. } => match &**agent_event {
+            WireAgentEvent::ItemCompleted { item, .. } => match &item.payload {
+                giskard_proto::WireItemPayload::UserMessage {
+                    text: echoed,
+                    input_id,
+                } if echoed == text => Some(*input_id),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A send and a steer are each answered, on the sending connection only, with the id the server
+/// minted, ahead of every event for that input; the id reaches the harness, the turn's
+/// `turn_started`, the echo, and the persisted turn (spec IN1, IN2).
+#[tokio::test]
+async fn sends_and_steers_are_answered_with_their_input_id_ahead_of_their_events() {
+    let harness = FakeHarness::new(SteeringScript::acknowledged());
+    let server = start_server(harness.clone()).await;
+    let state = &server.state;
+    let client = reqwest::Client::new();
+    let cookie = auth::login(&client, &server.base).await;
+    let (project_id, thread_id) =
+        create_project_and_thread(state, &client, &server.base, &cookie).await;
+    let mut sender = ws::connect(server.addr, &cookie).await;
+    let mut other = ws::connect(server.addr, &cookie).await;
+    subscribe(&mut sender, thread_id).await;
+    subscribe(&mut other, thread_id).await;
+
+    send(
+        &mut sender,
+        ClientMessage::SendInput {
+            thread_id,
+            request_id: Some("send-1".into()),
+            text: "original prompt".into(),
+            attachments: Vec::new(),
+        },
+    )
+    .await;
+    let seen = read_until(&mut sender, "the prompt's turn_started", is_turn_started).await;
+    let [(request_id, prompt_id)] = &assigned(&seen)[..] else {
+        panic!("expected one input_assigned before turn_started, saw {seen:?}");
+    };
+    let prompt_id = *prompt_id;
+    assert_eq!(request_id, "send-1");
+    assert_eq!(turn_started_input_id(seen.last().unwrap()), Some(prompt_id));
+    let turn_id = wait_for_started_turn(&harness, thread_id).await;
+    let submitted = harness
+        .core
+        .wait_for_call(|call| match call {
+            Call::StartTurn { input, .. } => input.input_id(),
+            _ => None,
+        })
+        .await;
+    assert_eq!(submitted, prompt_id);
+    // Another tab sees the turn and its id, never the reply.
+    let elsewhere = read_until(&mut other, "turn_started elsewhere", is_turn_started).await;
+    assert!(assigned(&elsewhere).is_empty());
+    assert_eq!(
+        turn_started_input_id(elsewhere.last().unwrap()),
+        Some(prompt_id)
+    );
+    wait_for_acknowledged_turn_after(&mut sender, &seen, thread_id, turn_id).await;
+
+    send(
+        &mut sender,
+        ClientMessage::SteerInput {
+            thread_id,
+            request_id: Some("steer-1".into()),
+            turn_id,
+            text: "steered follow-up".into(),
+        },
+    )
+    .await;
+    let seen = read_until(&mut sender, "the steer's echo", |message| {
+        echo_of(message, "steered follow-up").is_some()
+    })
+    .await;
+    let [(request_id, steer_id)] = &assigned(&seen)[..] else {
+        panic!("expected one input_assigned before the steer's echo, saw {seen:?}");
+    };
+    let steer_id = *steer_id;
+    assert_eq!(request_id, "steer-1");
+    assert_ne!(steer_id, prompt_id);
+    assert!(position(&seen, |m| matches!(m, ServerMessage::InputAssigned { .. })) < seen.len() - 1);
+    assert_eq!(
+        echo_of(seen.last().unwrap(), "steered follow-up"),
+        Some(Some(steer_id))
+    );
+    let steered = harness
+        .core
+        .wait_for_call(|call| match call {
+            Call::SteerTurn { input_id, .. } => Some(*input_id),
+            _ => None,
+        })
+        .await;
+    assert_eq!(steered, steer_id);
+
+    harness.core.complete_turn(thread_id, turn_id);
+    wait_for_turn_completed(&mut sender, thread_id).await;
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    let saved = loop {
+        if let Some(turn) = state
+            .store
+            .load_all_turns(project_id, thread_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|turn| turn.id == turn_id)
+        {
+            break turn;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(saved.user_input.input_id(), Some(prompt_id));
+    assert!(saved.items.iter().any(|item| item.payload
+        == ItemPayload::UserMessage {
+            text: "steered follow-up".into(),
+            input_id: Some(steer_id),
+        }));
+}
+
+/// A send refused before the harness is asked gets an `error` carrying its `request_id` and no
+/// `input_assigned`; one refused after it (here, the turn is already running) gets both, under the
+/// same token. A token reused across frames gets a fresh id each time (spec IN2, IN3).
+#[tokio::test]
+async fn refused_sends_carry_their_request_id_and_reused_tokens_get_fresh_ids() {
+    let harness = FakeHarness::new(SteeringScript::acknowledged());
+    let server = start_server(harness.clone()).await;
+    let client = reqwest::Client::new();
+    let cookie = auth::login(&client, &server.base).await;
+    let (_, thread_id) =
+        create_project_and_thread(&server.state, &client, &server.base, &cookie).await;
+    let mut socket = ws::connect(server.addr, &cookie).await;
+    subscribe(&mut socket, thread_id).await;
+
+    send(
+        &mut socket,
+        ClientMessage::SendInput {
+            thread_id,
+            request_id: Some("empty".into()),
+            text: "   ".into(),
+            attachments: Vec::new(),
+        },
+    )
+    .await;
+    let seen = read_until(&mut socket, "the empty send's error", |message| {
+        matches!(message, ServerMessage::Error { .. })
+    })
+    .await;
+    assert!(assigned(&seen).is_empty());
+    let Some(ServerMessage::Error { error }) = seen.last() else {
+        unreachable!()
+    };
+    assert_eq!(error.code, "empty_input");
+    assert_eq!(error.request_id.as_deref(), Some("empty"));
+
+    for _ in 0..2 {
+        send(
+            &mut socket,
+            ClientMessage::SendInput {
+                thread_id,
+                request_id: Some("same".into()),
+                text: "go".into(),
+                attachments: Vec::new(),
+            },
+        )
+        .await;
+    }
+    let seen = read_until(&mut socket, "the second send's error", |message| {
+        matches!(message, ServerMessage::Error { .. })
+    })
+    .await;
+    let ids = assigned(&seen);
+    assert_eq!(ids.len(), 2, "{seen:?}");
+    assert!(ids.iter().all(|(request_id, _)| request_id == "same"));
+    assert_ne!(ids[0].1, ids[1].1);
+    let Some(ServerMessage::Error { error }) = seen.last() else {
+        unreachable!()
+    };
+    assert_eq!(error.action.as_deref(), Some("send_input"));
+    assert_eq!(error.request_id.as_deref(), Some("same"));
+    assert_eq!(start_calls(&harness.core), 1);
+
+    // A steer the harness refuses is answered, then failed under its own token.
+    let turn_id = wait_for_started_turn(&harness, thread_id).await;
+    wait_for_acknowledged_turn_after(&mut socket, &seen, thread_id, turn_id).await;
+    harness
+        .script
+        .fail_steer_with(HarnessError::Protocol("no".into()))
+        .await;
+    send(
+        &mut socket,
+        ClientMessage::SteerInput {
+            thread_id,
+            request_id: Some("steer-x".into()),
+            turn_id,
+            text: "refused".into(),
+        },
+    )
+    .await;
+    let error = wait_for_error(&mut socket, "steer_input", "turn_steer_failed").await;
+    assert_eq!(error.request_id.as_deref(), Some("steer-x"));
+    harness.core.complete_turn(thread_id, turn_id);
+}
+
+/// A browser reconnecting before the prompt's echo still learns its id: the live snapshot's
+/// `turn_started` carries it (spec IN1).
+#[tokio::test]
+async fn the_live_snapshot_names_the_prompt_input_id() {
+    let harness = FakeHarness::new(SteeringScript::acknowledged());
+    let server = start_server(harness.clone()).await;
+    let client = reqwest::Client::new();
+    let cookie = auth::login(&client, &server.base).await;
+    let (_, thread_id) =
+        create_project_and_thread(&server.state, &client, &server.base, &cookie).await;
+    let mut first = ws::connect(server.addr, &cookie).await;
+    subscribe(&mut first, thread_id).await;
+    send(
+        &mut first,
+        ClientMessage::SendInput {
+            thread_id,
+            request_id: Some("send-1".into()),
+            text: "original prompt".into(),
+            attachments: Vec::new(),
+        },
+    )
+    .await;
+    let seen = read_until(&mut first, "turn_started", is_turn_started).await;
+    let [(_, prompt_id)] = &assigned(&seen)[..] else {
+        panic!("expected one input_assigned, saw {seen:?}");
+    };
+    let prompt_id = *prompt_id;
+    let turn_id = wait_for_started_turn(&harness, thread_id).await;
+    drop(first);
+
+    let mut reconnected = ws::connect(server.addr, &cookie).await;
+    subscribe(&mut reconnected, thread_id).await;
+    let snapshot = wait_for_live_snapshot(&mut reconnected, thread_id).await;
+    assert_eq!(snapshot.turn_id, turn_id);
+    assert!(matches!(
+        snapshot.accumulated.first(),
+        Some(WireAgentEvent::TurnStarted { input_id: Some(id), .. }) if *id == prompt_id
+    ));
+    harness.core.complete_turn(thread_id, turn_id);
 }

@@ -799,6 +799,8 @@ pub struct StartThreadResponse {
     /// The `[harnesses.<name>]` declaration the thread was created on.
     pub harness: String,
     pub turn_id: TurnId,
+    /// The id the server minted for the first prompt (spec IN2); this response is its reply.
+    pub input_id: InputId,
     /// Whether this attached harness accepts text input during an active turn.
     pub turn_steering: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
