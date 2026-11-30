@@ -80,9 +80,17 @@ impl Fixture {
         });
         let server = TestServer::spawn(fake::factory(harness.clone())).await;
         let project = server.create_project("live-turn").await;
-        let thread_id = server
-            .register_thread(project.id, "live_turn_harness")
-            .await;
+        // Saved but not opened, as every thread is after a restart: the tests put on disk what a
+        // crash leaves, and the thread's first subscriber then opens it.
+        let thread_id = ThreadId::new();
+        giskard_testenv::fixtures::persist_primary_thread(
+            &server.state.store,
+            project.id,
+            thread_id,
+            "live_turn_harness",
+            giskard_testenv::fixtures::fake_native_model(),
+        )
+        .await;
         Self {
             server,
             project,
@@ -136,6 +144,7 @@ impl Fixture {
         response.json().await.unwrap()
     }
 
+    /// Subscribe, which opens the thread: its forwarder starts and recovers a crashed turn.
     async fn subscribe(&self) -> TestWs {
         let mut socket = self.server.ws().await;
         socket
@@ -270,10 +279,11 @@ fn crashed_file(turn: TurnId) -> String {
     data
 }
 
-/// Before the next turn, the crashed turn reads everywhere a browser reads, as interrupted, and
-/// nothing is written. The next prompt commits it first, credits its usage, and runs.
+/// Until its thread is opened, the crashed turn reads everywhere a browser reads, as interrupted,
+/// and nothing is written. Opening the thread commits it and credits its usage, with no prompt;
+/// the next prompt then runs after it.
 #[tokio::test]
-async fn a_crashed_turn_reads_until_the_next_prompt_commits_and_credits_it() {
+async fn a_crashed_turn_reads_until_opening_its_thread_commits_and_credits_it() {
     let fixture = Fixture::start(Gate::open()).await;
     let crashed = TurnId::new();
     let file = crashed_file(crashed);
@@ -317,12 +327,15 @@ async fn a_crashed_turn_reads_until_the_next_prompt_commits_and_credits_it() {
     assert_eq!(thread.tokens.total.total, 0, "credited only once committed");
 
     let mut socket = fixture.subscribe().await;
-    fixture.send(&mut socket).await;
-    fixture.wait_for_indexed(2).await;
+    fixture.wait_for_indexed(1).await;
+    assert_eq!(
+        fixture.turns_started(),
+        0,
+        "committed by the open, not by a prompt"
+    );
     let records = fixture.records().await;
     assert_eq!(records[0].turn_id, crashed);
     assert_eq!(records[0].status.kind, TurnStatusKind::Interrupted);
-    assert_ne!(records[1].turn_id, crashed);
     assert!(fixture.payload_path(crashed).exists());
 
     let thread = fixture
@@ -351,13 +364,19 @@ async fn a_crashed_turn_reads_until_the_next_prompt_commits_and_credits_it() {
     })
     .await
     .expect("the project ledger is credited with the recovered usage");
+
+    fixture.send(&mut socket).await;
+    fixture.wait_for_indexed(2).await;
+    let records = fixture.records().await;
+    assert_eq!(records[0].turn_id, crashed);
+    assert_ne!(records[1].turn_id, crashed);
 }
 
-/// A live file whose turn the index already names is a leftover: the next prompt deletes it and
-/// the turn stays indexed once.
+/// A live file whose turn the index already names is a leftover: opening the thread deletes it
+/// and the turn stays indexed once.
 #[tokio::test]
 #[traced_test]
-async fn a_leftover_live_file_is_deleted_at_the_next_prompt() {
+async fn a_leftover_live_file_is_deleted_when_its_thread_is_opened() {
     let fixture = Fixture::start(Gate::open()).await;
     let turn = TurnId::new();
     let file = crashed_file(turn);
@@ -385,16 +404,20 @@ async fn a_leftover_live_file_is_deleted_at_the_next_prompt() {
     std::fs::write(fixture.live_path(), &file).unwrap();
 
     let mut socket = fixture.subscribe().await;
+    fixture.wait_for_indexed(1).await;
+    assert!(logs_contain("deleting the leftover"));
+    assert_eq!(fixture.records().await.len(), 1);
+
     fixture.send(&mut socket).await;
     fixture.wait_for_indexed(2).await;
-    assert!(logs_contain("deleting the leftover"));
     let records = fixture.records().await;
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].turn_id, turn);
 }
 
-/// A crashed turn that cannot be committed refuses the next prompt before it reaches the harness,
-/// keeps reading, and the prompt after the obstruction is gone runs normally.
+/// A crashed turn that cannot be committed when its thread is opened refuses the next prompt
+/// before it reaches the harness, and keeps reading. Each prompt tries again, so the one after
+/// the obstruction is gone commits the turn and runs normally.
 #[tokio::test]
 async fn a_prompt_is_refused_until_the_crashed_turn_can_be_committed() {
     let fixture = Fixture::start(Gate::open()).await;

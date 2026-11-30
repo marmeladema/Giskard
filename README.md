@@ -613,7 +613,7 @@ record references, which every read path simply cannot see.
 While a turn runs, its prompt, completed items and latest usage accumulate in `live.jsonl`, and
 finishing the turn renames that file into `turns/`. So once the harness has started the turn, a
 process crash, OOM or `kill -9` no longer loses it: the thread shows it as interrupted, with every
-item that had completed, and the thread's next turn commits it to history first. (A crash before
+item that had completed, and opening the thread commits it to history. (A crash before
 the turn's first event still loses it, and a host crash or power loss can lose its most recent
 items, since appends are not fsynced.) A turn that completes but cannot be saved stays in
 `live.jsonl` as well, and is recovered the same way after a restart. If a crashed turn ever

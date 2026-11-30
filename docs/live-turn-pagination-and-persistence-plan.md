@@ -2,8 +2,9 @@
 
 ## Status
 
-Plan, not yet implemented. Written against `main` at `7eb0150`. Every file reference below is to
-that revision.
+L1, L2 and P1 are implemented; L3 and L4 are not started. Written as a plan against `main` at
+`7eb0150`, and every file reference below is to that revision. Each milestone's section carries
+its own status.
 
 Two problems were raised together:
 
@@ -98,7 +99,7 @@ By design (spec §5.4, H5), persisted state advances only on `TurnCompleted`. Th
 
 After restart the thread looks as if the prompt was never sent. P1 restores all three: the prompt and items from the live file,
 and the usage, credited to the turn's model in `thread.json` and the project and global ledgers,
-when the crashed turn is committed at the thread's next turn start.
+when the crashed turn is committed, which happens when its thread is next opened.
 
 ## 4. Design principles carried over
 
@@ -285,7 +286,14 @@ persisted rendering matches.
 
 ### P1 — The live turn file (durable format change, own review)
 
-**Status: planned; revised at `db033c3` after a pre-implementation review.**
+**Status: implemented** in PRs
+[#339](https://github.com/marmeladema/Giskard/pull/339),
+[#340](https://github.com/marmeladema/Giskard/pull/340) and
+[#341](https://github.com/marmeladema/Giskard/pull/341) (spec 1.107, LF1–LF8), with follow-ups in
+[#342](https://github.com/marmeladema/Giskard/pull/342) and
+[#343](https://github.com/marmeladema/Giskard/pull/343) (spec 1.108), and in spec 1.109
+(RO1–RO4), which moved recovery from the next turn start to the opening of the thread. The plan
+was revised at `db033c3` after a pre-implementation review.
 
 Detailed plan: [`live-turn-pagination-and-persistence-plan/p1-live-turn-file.md`](live-turn-pagination-and-persistence-plan/p1-live-turn-file.md).
 Where it refines what follows, it wins.
@@ -368,21 +376,23 @@ mutex, so a turn starting meanwhile is never read as a crash. That registry is p
 why no read may act on a file it thinks is unowned: a read-only admin command beside a running
 server would be wrong about every in-flight turn.
 
-**A crashed turn: shown at once, committed at the next turn start.**
+**A crashed turn: shown at once, committed when its thread is opened.**
 - **Read view.** A `live.jsonl` that no entry owns is a crashed turn, and history reads show it
   straight away as an `Interrupted` turn built by one pure function. That function never reads the
   clock: `completed_at` is the latest `created_at` among the recovered items, else `started_at`, so a thread
   that crashed days ago does not jump to the top of the list (spec §5.4 repair recency rule). The
   item, output and diff routes serve the turn from the file. Nothing is written, and the browser
   sees an ordinary persisted turn.
-- **Commit.** The turn is committed only when the thread's next turn starts, through the normal path
-  with `RestoreActivity`. A Giskard-started turn is checked at admission, before the prompt reaches
-  the harness. An external turn is checked when the forwarder attaches to it. Because recovery
+- **Commit.** The turn is committed when the thread's forwarder starts, which is when the thread
+  is opened, through the normal path with `RestoreActivity`. It was first committed at the
+  thread's next turn start; that left a thread which never runs another turn, a read-only
+  sub-agent thread typically, with its file and its usage uncredited for good. Because recovery
   happens in the forwarder, the ledger is credited and the metadata change published as for any
   commit.
-- **Failure refuses the turn.** A Giskard-started turn is rejected with an error and retried on the
-  next send. An already-running external turn blocks the thread through the existing persistence
-  failure path. Continuing would need a second live file at the same path.
+- **Failure refuses the turn.** A failed commit is remembered and tried again at each turn start.
+  A Giskard-started turn is rejected with an error before the prompt reaches the harness, and
+  retried on the next send. An already-running external turn blocks the thread through the
+  existing persistence failure path. Continuing would need a second live file at the same path.
 - **Odd files.** A live file whose turn the index already names is a leftover and is deleted. One whose
   prologue is incomplete, a birth that never finished, is deleted. One past its prologue that lost its
   prompt is shown and committed under a placeholder prompt; one that lost its header cannot name its

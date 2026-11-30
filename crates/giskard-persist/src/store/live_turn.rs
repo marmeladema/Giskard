@@ -12,7 +12,7 @@
 //!   commit, and then the entry goes.
 //! - A live file whose thread has **no entry** is a turn its writer stopped inside: the process
 //!   died, or the forwarder stopped without committing and let go of the file. Reads show it as
-//!   an `Interrupted` turn without writing anything, and the next turn start commits it.
+//!   an `Interrupted` turn without writing anything, and opening the thread commits it.
 //!
 //! **A file that holds a turn is never deleted**, and never replaced by a whole write: it is the
 //! one copy already on disk. A failed append leaves the file as it is and the commit completes
@@ -515,7 +515,7 @@ impl PersistStore {
 
     /// Move a payload that was renamed into `turns/` back to the live path, because its index
     /// record could not be appended. Unreferenced in `turns/` it would be invisible; at the live
-    /// path the thread's next turn start recovers it. If the move fails, the payload is the
+    /// path the thread's next recovery commits it. If the move fails, the payload is the
     /// unreferenced file a failed commit has always left.
     pub(super) async fn return_payload_to_live(
         &self,
@@ -533,7 +533,7 @@ impl PersistStore {
                 path = %live.display(),
                 action = "return_payload_to_live",
                 "the turn's index record could not be appended; its payload is back at the live \
-                 path for the next turn start to recover"
+                 path for the next recovery to commit"
             ),
             Err(error) => tracing::error!(
                 %project,
@@ -626,9 +626,9 @@ impl PersistStore {
         }
     }
 
-    /// Commit a crashed live turn before a new turn starts on the thread (D7).
+    /// Commit the thread's crashed live turn (D7).
     ///
-    /// Called only by the thread's one forwarder, while it owns no turn. A forwarder that stops
+    /// Called only by the thread's one forwarder, when it starts and while it owns no turn. A forwarder that stops
     /// without committing lets go of its file ([`Self::abandon_live_turn`]), so the file found
     /// here normally has no writer. A claim still registered is one whose forwarder died without
     /// saying so: it is released and its file recovered like any other.
