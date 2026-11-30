@@ -106,6 +106,7 @@ async fn send_input(socket: &mut TestWs, thread_id: ThreadId, text: &str) {
             thread_id,
             text: text.into(),
             attachments: Vec::new(),
+            request_id: None,
         }))
         .await
         .unwrap();

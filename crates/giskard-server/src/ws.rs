@@ -509,6 +509,7 @@ async fn handle_client_msg(
         }
         ClientMessage::SendInput {
             thread_id,
+            request_id: _,
             text,
             attachments,
         } => {
@@ -639,6 +640,7 @@ async fn handle_client_msg(
         }
         ClientMessage::SteerInput {
             thread_id,
+            request_id: _,
             turn_id,
             text,
         } => {

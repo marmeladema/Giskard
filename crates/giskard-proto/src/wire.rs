@@ -16,7 +16,7 @@ use giskard_core::approval::{ApprovalDecision, ApprovalKind, ApprovalMetadata, A
 use giskard_core::diff::{CapturedDiffDescriptor, DiffContentKind, FileDiff};
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ApprovalId, ItemId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::ids::{ApprovalId, InputId, ItemId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::item::{
     CommandExecutionStart, CommandOutputDescriptor, FileChangeEntry, FileChangeKind, Item,
     ItemDelta, ItemKind, ItemPayload, ItemStart, REASONING_PREVIEW_MAX_BYTES, SubagentAction,
@@ -42,8 +42,14 @@ pub enum WireAgentEvent {
     TurnStarted {
         thread: ThreadId,
         turn: TurnId,
+        /// The prompt of an externally started turn, which no browser sent. `None` for a turn
+        /// Giskard started: the browser that sent it already shows it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user_input: Option<UserInput>,
+        /// The id of the prompt that started this turn, for every turn Giskard started (spec IN1),
+        /// so the browser binds its pending row to the turn by id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_id: Option<InputId>,
     },
     TurnUsageUpdated {
         thread: ThreadId,
@@ -198,6 +204,8 @@ pub struct WireSubagentLink {
 pub enum WireItemPayload {
     UserMessage {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_id: Option<InputId>,
     },
     AgentMessage {
         text: String,
@@ -363,6 +371,7 @@ impl WireAgentEvent {
                 thread,
                 turn,
                 user_input: None,
+                input_id: None,
             },
             AgentEvent::TurnUsageUpdated {
                 thread,
@@ -651,7 +660,7 @@ impl From<SubagentLink> for WireSubagentLink {
 impl From<ItemPayload> for WireItemPayload {
     fn from(p: ItemPayload) -> Self {
         match p {
-            ItemPayload::UserMessage { text } => Self::UserMessage { text },
+            ItemPayload::UserMessage { text, input_id } => Self::UserMessage { text, input_id },
             ItemPayload::AgentMessage { text } => Self::AgentMessage { text },
             ItemPayload::Reasoning { text } => Self::Reasoning {
                 text,
@@ -915,6 +924,39 @@ mod tests {
     use giskard_core::approval::{ApprovalKind, ApprovalMetadata};
     use giskard_core::model::ModelRef;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_user_message_carries_its_input_id_to_the_wire_and_only_when_it_has_one() {
+        let input_id = InputId::new();
+        let item = |input_id| Item {
+            id: ItemId::new(),
+            harness_item_id: "user".into(),
+            payload: ItemPayload::UserMessage {
+                text: "go".into(),
+                input_id,
+            },
+            created_at: Utc::now(),
+        };
+        let json = serde_json::to_value(WireItem::from(item(Some(input_id)))).unwrap();
+        assert_eq!(json["payload"]["input_id"], input_id.to_string());
+        let json = serde_json::to_value(WireItem::from(item(None))).unwrap();
+        assert!(json["payload"].get("input_id").is_none());
+    }
+
+    #[test]
+    fn turn_started_leaves_out_an_absent_input_id() {
+        let event = WireAgentEvent::from_agent_event(AgentEvent::TurnStarted {
+            thread: ThreadId::new(),
+            turn: TurnId::new(),
+        })
+        .unwrap();
+        let json = serde_json::to_value(&event).unwrap();
+        assert!(json.get("input_id").is_none());
+        let WireAgentEvent::TurnStarted { input_id, .. } = event else {
+            panic!("expected turn_started");
+        };
+        assert_eq!(input_id, None);
+    }
 
     #[test]
     fn persisted_reasoning_is_previewed_but_direct_items_are_full() {

@@ -25,6 +25,7 @@ async fn token_ledgers_and_dashboard() {
             thread_id,
             text: "go".into(),
             attachments: Vec::new(),
+            request_id: None,
         })
         .unwrap()
         .into(),

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::ids::{InputId, lenient_input_id};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserAttachment {
     pub name: String,
@@ -25,6 +27,10 @@ pub enum UserInput {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<UserAttachment>,
+        /// The id the server minted for this input (spec IN1). `None` for input Giskard did not
+        /// submit (an external turn) and for turns written before ids existed.
+        #[serde(default, deserialize_with = "lenient_input_id")]
+        input_id: Option<InputId>,
     },
 }
 
@@ -48,11 +54,17 @@ impl Serialize for UserInput {
                 text: &'a str,
                 #[serde(skip_serializing_if = "Vec::is_empty")]
                 attachments: Vec<PersistedAttachment<'a>>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                input_id: Option<&'a InputId>,
             },
         }
 
         match self {
-            Self::Text { text, attachments } => PersistedUserInput::Text {
+            Self::Text {
+                text,
+                attachments,
+                input_id,
+            } => PersistedUserInput::Text {
                 text,
                 attachments: attachments
                     .iter()
@@ -63,6 +75,7 @@ impl Serialize for UserInput {
                         kind: &attachment.kind,
                     })
                     .collect(),
+                input_id: input_id.as_ref(),
             }
             .serialize(serializer),
         }
@@ -78,6 +91,27 @@ impl UserInput {
         Self::Text {
             text: s.into(),
             attachments,
+            input_id: None,
+        }
+    }
+
+    /// The same input, named by `input_id`.
+    pub fn with_input_id(self, input_id: InputId) -> Self {
+        match self {
+            Self::Text {
+                text, attachments, ..
+            } => Self::Text {
+                text,
+                attachments,
+                input_id: Some(input_id),
+            },
+        }
+    }
+
+    /// The id the server minted for this input, if it was given one.
+    pub fn input_id(&self) -> Option<InputId> {
+        match self {
+            Self::Text { input_id, .. } => *input_id,
         }
     }
 
@@ -96,7 +130,12 @@ impl UserInput {
 
     pub fn without_attachment_data(&self) -> Self {
         match self {
-            Self::Text { text, attachments } => Self::Text {
+            Self::Text {
+                text,
+                attachments,
+                input_id,
+            } => Self::Text {
+                input_id: *input_id,
                 text: text.clone(),
                 attachments: attachments
                     .iter()
@@ -177,6 +216,40 @@ mod tests {
         let redacted = input.without_attachment_data();
         assert_eq!(input.attachments()[0].data_base64, "aW1hZ2U=");
         assert!(redacted.attachments()[0].data_base64.is_empty());
+    }
+
+    #[test]
+    fn the_input_id_round_trips_and_is_left_out_when_absent() {
+        let id = InputId::new();
+        let input = UserInput::text("go").with_input_id(id);
+        let json = serde_json::to_value(&input).unwrap();
+        assert_eq!(json["input_id"], id.to_string());
+        assert_eq!(serde_json::from_value::<UserInput>(json).unwrap(), input);
+
+        let json = serde_json::to_value(UserInput::text("go")).unwrap();
+        assert!(json.get("input_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<UserInput>(json)
+                .unwrap()
+                .input_id(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_input_id_that_does_not_parse_reads_as_none_and_keeps_the_input() {
+        for bad in [
+            serde_json::json!("NOT-AN-ID"),
+            serde_json::json!(7),
+            serde_json::Value::Null,
+        ] {
+            let input: UserInput = serde_json::from_value(serde_json::json!({
+                "type": "text", "text": "go", "input_id": bad,
+            }))
+            .unwrap();
+            assert_eq!(input.as_text(), Some("go"));
+            assert_eq!(input.input_id(), None);
+        }
     }
 
     #[test]

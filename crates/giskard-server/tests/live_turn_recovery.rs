@@ -164,6 +164,7 @@ impl Fixture {
                 thread_id: self.thread_id,
                 text: "carry on".into(),
                 attachments: Vec::new(),
+                request_id: None,
             }))
             .await
             .unwrap();

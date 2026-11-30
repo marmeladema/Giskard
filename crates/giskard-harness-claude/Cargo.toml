@@ -19,7 +19,7 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 base64 = { workspace = true }
-uuid = { version = "1", features = ["v4"] }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tracing-test = { workspace = true }

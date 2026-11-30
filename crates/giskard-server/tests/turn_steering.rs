@@ -89,6 +89,7 @@ impl Script for SteeringScript {
                 harness_item_id: format!("steered_{}", call.expected_turn),
                 payload: ItemPayload::UserMessage {
                     text: call.text.clone(),
+                    input_id: None,
                 },
                 created_at: chrono::Utc::now(),
             },
@@ -325,6 +326,7 @@ async fn steer_input_targets_active_turn_and_persists_same_turn_user_message() {
             thread_id,
             text: "original prompt".into(),
             attachments: Vec::new(),
+            request_id: None,
         },
     )
     .await;
@@ -337,6 +339,7 @@ async fn steer_input_targets_active_turn_and_persists_same_turn_user_message() {
             thread_id,
             turn_id: TurnId::new(),
             text: "stale steer".into(),
+            request_id: None,
         },
     )
     .await;
@@ -351,6 +354,7 @@ async fn steer_input_targets_active_turn_and_persists_same_turn_user_message() {
             thread_id,
             turn_id,
             text: "steered follow-up".into(),
+            request_id: None,
         },
     )
     .await;
@@ -388,7 +392,7 @@ async fn steer_input_targets_active_turn_and_persists_same_turn_user_message() {
     assert_eq!(saved.user_input.as_text(), Some("original prompt"));
     assert!(saved.items.iter().any(|item| matches!(
         &item.payload,
-        ItemPayload::UserMessage { text } if text == "steered follow-up"
+        ItemPayload::UserMessage { text, .. } if text == "steered follow-up"
     )));
 }
 
@@ -460,6 +464,7 @@ async fn steer_input_rejects_turn_before_harness_acknowledgement() {
             thread_id,
             text: "not acknowledged yet".into(),
             attachments: Vec::new(),
+            request_id: None,
         },
     )
     .await;
@@ -470,6 +475,7 @@ async fn steer_input_rejects_turn_before_harness_acknowledgement() {
             thread_id,
             turn_id,
             text: "too early".into(),
+            request_id: None,
         },
     )
     .await;
@@ -511,6 +517,7 @@ async fn steer_input_rejects_compaction_owner() {
             thread_id,
             turn_id: TurnId::new(),
             text: "do not steer compaction".into(),
+            request_id: None,
         },
     )
     .await;
@@ -541,6 +548,7 @@ async fn steer_input_failure_keeps_active_turn_owned() {
             thread_id,
             text: "keep this turn active".into(),
             attachments: Vec::new(),
+            request_id: None,
         },
     )
     .await;
@@ -552,6 +560,7 @@ async fn steer_input_failure_keeps_active_turn_owned() {
             thread_id,
             turn_id,
             text: "this fails".into(),
+            request_id: None,
         },
     )
     .await;
@@ -590,6 +599,7 @@ async fn pending_steer_does_not_block_interrupt_on_same_websocket() {
             thread_id,
             text: "interrupt while steering".into(),
             attachments: Vec::new(),
+            request_id: None,
         },
     )
     .await;
@@ -601,6 +611,7 @@ async fn pending_steer_does_not_block_interrupt_on_same_websocket() {
             thread_id,
             turn_id,
             text: "held in the harness".into(),
+            request_id: None,
         },
     )
     .await;
@@ -634,6 +645,7 @@ async fn reconnect_snapshot_contains_steered_input() {
             thread_id,
             text: "original reconnect prompt".into(),
             attachments: Vec::new(),
+            request_id: None,
         },
     )
     .await;
@@ -645,6 +657,7 @@ async fn reconnect_snapshot_contains_steered_input() {
             thread_id,
             turn_id,
             text: "steered before reconnect".into(),
+            request_id: None,
         },
     )
     .await;
@@ -685,7 +698,7 @@ fn has_steered_input(snapshot: &giskard_proto::LiveTurnSnapshot) -> bool {
             WireAgentEvent::ItemCompleted { item, .. }
                 if matches!(
                     &item.payload,
-                    giskard_proto::WireItemPayload::UserMessage { text }
+                    giskard_proto::WireItemPayload::UserMessage { text, .. }
                         if text == "steered before reconnect"
                 )
         )

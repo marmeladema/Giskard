@@ -13,7 +13,9 @@ pub(crate) async fn prepare_user_input_for_codex_uploads(
     thread: &ThreadHandle,
     input: &UserInput,
 ) -> Result<PreparedUserInput, HarnessError> {
-    let UserInput::Text { text, attachments } = input;
+    let UserInput::Text {
+        text, attachments, ..
+    } = input;
     if attachments.is_empty() {
         return Ok(PreparedUserInput {
             input: input.clone(),

@@ -196,6 +196,7 @@ async fn running_item_is_served_started_completed_and_persisted() {
             thread_id,
             text: "run command".into(),
             attachments: Vec::new(),
+            request_id: None,
         }))
         .await
         .unwrap();

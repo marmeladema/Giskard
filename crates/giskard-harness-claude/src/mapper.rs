@@ -4554,7 +4554,10 @@ impl ClaudeMapper {
             item: Item {
                 id,
                 harness_item_id,
-                payload: ItemPayload::UserMessage { text },
+                payload: ItemPayload::UserMessage {
+                    text,
+                    input_id: None,
+                },
                 created_at: Utc::now(),
             },
         }));
@@ -5695,7 +5698,7 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 AgentEvent::ItemCompleted { item, .. } => match &item.payload {
-                    ItemPayload::UserMessage { text } => Some(("user", text.clone())),
+                    ItemPayload::UserMessage { text, .. } => Some(("user", text.clone())),
                     ItemPayload::AgentMessage { text } => Some(("agent", text.clone())),
                     _ => None,
                 },
@@ -6907,7 +6910,8 @@ mod tests {
         assert_eq!(
             messages[0].payload,
             ItemPayload::UserMessage {
-                text: sent_texts("text-turn").remove(0)
+                text: sent_texts("text-turn").remove(0),
+                input_id: None
             }
         );
         let started = all
@@ -7004,7 +7008,8 @@ mod tests {
         assert_eq!(
             messages,
             [ItemPayload::UserMessage {
-                text: "pong?".into()
+                text: "pong?".into(),
+                input_id: None
             }]
         );
         logs_assert(lines_with(
@@ -7037,7 +7042,10 @@ mod tests {
                 assert_eq!(messages.len(), 1, "{name}: {turn:?}");
                 assert_eq!(
                     messages[0].payload,
-                    ItemPayload::UserMessage { text: sent.clone() }
+                    ItemPayload::UserMessage {
+                        text: sent.clone(),
+                        input_id: None
+                    }
                 );
             }
         }
@@ -8252,7 +8260,8 @@ mod tests {
         assert_eq!(
             items[0].payload,
             ItemPayload::UserMessage {
-                text: DELEGATION_PROMPT.into()
+                text: DELEGATION_PROMPT.into(),
+                input_id: None
             }
         );
         assert!(items[0].harness_item_id.starts_with("user:"));
@@ -8388,7 +8397,8 @@ mod tests {
         assert_eq!(
             items[0].payload,
             ItemPayload::UserMessage {
-                text: FORKED_SKILL_PROMPT.into()
+                text: FORKED_SKILL_PROMPT.into(),
+                input_id: None
             }
         );
         assert!(items.iter().any(|item| matches!(
@@ -8892,7 +8902,10 @@ mod tests {
         let (prompt, _) = delegated_prompt_and_task(lines);
         assert_eq!(
             completed_items(child_outputs)[0].payload,
-            ItemPayload::UserMessage { text: prompt }
+            ItemPayload::UserMessage {
+                text: prompt,
+                input_id: None
+            }
         );
     }
 
@@ -8927,7 +8940,10 @@ mod tests {
             let items = completed_items(&child_outputs);
             assert_eq!(
                 items[0].payload,
-                ItemPayload::UserMessage { text: prompt },
+                ItemPayload::UserMessage {
+                    text: prompt,
+                    input_id: None
+                },
                 "{name}"
             );
             assert_eq!(
@@ -9905,7 +9921,7 @@ mod tests {
                     if item.harness_item_id.contains(":steer:") =>
                 {
                     match &item.payload {
-                        ItemPayload::UserMessage { text } => Some((*turn, text.clone())),
+                        ItemPayload::UserMessage { text, .. } => Some((*turn, text.clone())),
                         _ => None,
                     }
                 }

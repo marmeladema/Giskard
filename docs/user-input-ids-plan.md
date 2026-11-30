@@ -488,7 +488,7 @@ Each step is one commit with its tests, and leaves the workspace building and gr
 
 `InputId` (§3.1) with parse/format tests (canonical v4 accepted; uppercase, simple, braced, URN
 and v7 rejected). The fields of §3.2 on `UserInput`, `ItemPayload::UserMessage`, the wire
-projections, wire `TurnStarted` and `StartThreadResponse`, and `ServerMessage::InputAssigned`, all
+projections and wire `TurnStarted`, and `ServerMessage::InputAssigned`, all
 unset or unsent by every producer; the `UserInput::Text` patterns and constructors gain the field
 (`..` or `input_id: None`). `request_id` on `SendInput`/`SteerInput` lands as
 `Option<String>` with `#[serde(default)]`, so the browser keeps working until step 6 sends it.
@@ -520,7 +520,8 @@ a freshly minted id for now.
 
 §4.4: minting, `InputAssigned` (sent only when the frame carries a `request_id`, which the browser
 does not do yet), `request_id` on errors, `TurnStarted.input_id` live (`Outbound::Transcript`) and
-in the live snapshot (`LiveTurn`), `StartThreadResponse`, `docs/api-endpoints.md`.
+in the live snapshot (`LiveTurn`), `StartThreadResponse.input_id` (added here rather than in step 0:
+it is required, so it lands with the minting that fills it), `docs/api-endpoints.md`.
 
 ### Step 6: browser
 

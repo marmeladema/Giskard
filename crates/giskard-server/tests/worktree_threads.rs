@@ -1213,6 +1213,7 @@ async fn reattaching_a_subagent_after_a_restart_uses_its_parents_worktree() {
             thread_id: parent_id,
             text: "Ask the reviewer again".into(),
             attachments: Vec::new(),
+            request_id: None,
         },
     ] {
         ws.send(tokio_tungstenite::tungstenite::Message::Text(
