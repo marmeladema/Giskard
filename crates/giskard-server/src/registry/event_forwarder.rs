@@ -660,10 +660,26 @@ fn external_turn_defaults(
     }
 }
 
+/// Every way a thread's event forwarder ends, and what each means for the turn it may have been
+/// forwarding and for the thread afterwards.
+///
+/// | Reason | What happened | The turn in flight | The thread afterwards |
+/// |---|---|---|---|
+/// | `StreamEndedRecovered` | The harness's event stream ended mid-turn | Committed as interrupted | Unloaded; reopening starts a new forwarder |
+/// | `StreamEndedWithoutTurn` | The stream ended with no turn in flight | None | Same |
+/// | `Detached` | The owner was asked to detach: the thread or its project is being deleted or released | Not committed | Same |
+/// | `RuntimeAuthorityReplaced` | The thread's runtime state was retired under the forwarder | Not committed | Same |
+/// | `PersistenceBlocked` | The turn's commit failed, or a crashed turn could not be recovered before an external one | Kept in memory and in its live file | Blocked until restart: the failed owner is retained |
+///
+/// What follows an exit is decided by `ThreadCoordinator::owner_exited` (`registry/thread.rs`) from
+/// this reason and the owner's phase: a requested detach clears the owner and wakes its waiters,
+/// `PersistenceBlocked` retains the failed owner, and every other reason clears it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwarderExitReason {
     StreamEndedRecovered,
     StreamEndedWithoutTurn,
+    /// Not a stream end: the stream may still be delivering a turn's events.
+    Detached,
     PersistenceBlocked,
     RuntimeAuthorityReplaced,
 }
@@ -677,6 +693,7 @@ pub(super) fn forwarder_exit_reason_label(reason: ForwarderExitReason) -> &'stat
     match reason {
         ForwarderExitReason::StreamEndedRecovered => "stream_ended_recovered",
         ForwarderExitReason::StreamEndedWithoutTurn => "stream_ended_without_turn",
+        ForwarderExitReason::Detached => "detached",
         ForwarderExitReason::PersistenceBlocked => "persistence_blocked",
         ForwarderExitReason::RuntimeAuthorityReplaced => "runtime_authority_replaced",
     }
@@ -1002,7 +1019,7 @@ impl ThreadEventForwarder {
             match step {
                 Step::Cancelled(changed) => {
                     if changed.is_err() || *self.cancel.borrow() {
-                        break ForwarderExitReason::StreamEndedWithoutTurn;
+                        break ForwarderExitReason::Detached;
                     }
                 }
                 Step::Intent(Some(intent)) => self.admit_intent(intent).await,
@@ -3058,7 +3075,11 @@ mod tests {
                 if message == format!("thread {thread_id} has no live event owner")
         ));
         assert_eq!(harness.start_calls.load(Ordering::SeqCst), 0);
-        handle.await.unwrap();
+        assert_eq!(
+            handle.await.unwrap(),
+            ForwarderExitReason::Detached,
+            "a requested detach is its own ending, not a stream end"
+        );
     }
 
     #[tokio::test]
@@ -7622,7 +7643,7 @@ mod tests {
         let _ = coordinator.request_detach(reply).await;
         first_forwarder.await.unwrap();
         let outcome = coordinator
-            .owner_exited(ForwarderExitReason::StreamEndedWithoutTurn)
+            .owner_exited(ForwarderExitReason::Detached)
             .await;
         if let super::thread::OwnerExitOutcome::Detached(waiters) = outcome {
             for waiter in waiters {
