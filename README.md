@@ -62,10 +62,11 @@ The agent harness is a replaceable component behind a neutral `AgentHarness` tra
 ## Prerequisites
 
 - **Rust** — edition 2024, MSRV **1.89+** (`rustup` recommended).
-- **Codex CLI**, already installed and authenticated on the machine. Giskard does **not** manage
-  Codex's credentials — it inherits `~/.codex` (ChatGPT login or an API key / custom provider) when
-  it spawns the app-server. If Codex isn't configured, turns will fail with an "unauthenticated"
-  message. See [§12.2 of the spec](specs/giskard-specification.md).
+- **Codex CLI** **0.136.0** or later, already installed and authenticated on the machine (an older
+  Codex, or one whose version Giskard cannot read, is refused when it starts). Giskard does **not**
+  manage Codex's credentials — it inherits `~/.codex` (ChatGPT login or an API key / custom
+  provider) when it spawns the app-server. If Codex isn't configured, turns will fail with an
+  "unauthenticated" message. See [§12.2 of the spec](specs/giskard-specification.md).
 - **Claude Code** (only for a `claude-code` declaration), installed and logged in: run `claude` once
   and log in interactively, or export a `claude setup-token` token as `CLAUDE_CODE_OAUTH_TOKEN`.
   Never put `ANTHROPIC_API_KEY` in Giskard's environment unless API billing is what you want: it
@@ -476,8 +477,9 @@ context window Codex cannot report over its own protocol.
 
 To ask for it, Giskard identifies itself the way Codex does, sending `client_version` with the
 version Codex would send — the `MAJOR.MINOR.PATCH` of the running app-server, read from its
-handshake and reduced the way Codex reduces it (`1.2.3-alpha.4` → `1.2.3`). When that version
-cannot be read, the parameter is left off rather than guessed.
+handshake and reduced the way Codex reduces it (`1.2.3-alpha.4` → `1.2.3`). A Codex whose version
+cannot be read is refused at startup (see [Prerequisites](#prerequisites)), so the version is
+always known.
 
 Giskard has no model-name defaults table. Model metadata comes from three sources, in this order:
 

@@ -552,6 +552,7 @@ where
                 thread_id = %pending.thread.thread,
                 harness_thread_id = %pending.thread.harness_thread_id,
                 turn_id = %pending.expected_turn,
+                input_id = %pending.input_id,
                 native_turn_id = %pending.native_turn_id,
                 elapsed_ms = pending.started_at.elapsed().as_millis(),
                 "Codex accepted turn steering input"
@@ -562,6 +563,7 @@ where
                 thread_id = %pending.thread.thread,
                 harness_thread_id = %pending.thread.harness_thread_id,
                 turn_id = %pending.expected_turn,
+                input_id = %pending.input_id,
                 native_turn_id = %pending.native_turn_id,
                 elapsed_ms = pending.started_at.elapsed().as_millis(),
                 timeout_ms = CODEX_JSON_RPC_TIMEOUT.as_millis(),
@@ -573,6 +575,7 @@ where
                 thread_id = %pending.thread.thread,
                 harness_thread_id = %pending.thread.harness_thread_id,
                 turn_id = %pending.expected_turn,
+                input_id = %pending.input_id,
                 native_turn_id = %pending.native_turn_id,
                 error = %error,
                 elapsed_ms = pending.started_at.elapsed().as_millis(),
@@ -590,6 +593,7 @@ where
                 thread_id = %pending.thread.thread,
                 harness_thread_id = %pending.thread.harness_thread_id,
                 turn_id = %pending.expected_turn,
+                input_id = %pending.input_id,
                 native_turn_id = %pending.native_turn_id,
                 error = message,
                 elapsed_ms = pending.started_at.elapsed().as_millis(),
@@ -685,6 +689,7 @@ where
             ControlCommand::SteerTurn {
                 thread,
                 expected_turn,
+                input_id,
                 text,
                 response,
             } => {
@@ -716,28 +721,35 @@ where
                         ))));
                     return true;
                 };
-                let request =
-                    match start_steer_request(&mut self.client, &thread, &native_turn_id, &text) {
-                        Ok(request) => request,
-                        Err(error) => {
-                            warn!(
-                                action = "steer_turn",
-                                thread_id = %thread.thread,
-                                harness_thread_id = %thread.harness_thread_id,
-                                turn_id = %expected_turn,
-                                native_turn_id,
-                                error = %error,
-                                "could not start Codex turn steering request"
-                            );
-                            let _ = response.send(Err(error));
-                            return true;
-                        }
-                    };
+                let request = match start_steer_request(
+                    &mut self.client,
+                    &thread,
+                    &native_turn_id,
+                    input_id,
+                    &text,
+                ) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        warn!(
+                            action = "steer_turn",
+                            thread_id = %thread.thread,
+                            harness_thread_id = %thread.harness_thread_id,
+                            turn_id = %expected_turn,
+                            %input_id,
+                            native_turn_id,
+                            error = %error,
+                            "could not start Codex turn steering request"
+                        );
+                        let _ = response.send(Err(error));
+                        return true;
+                    }
+                };
                 self.pending_steers.push(PendingSteer {
                     token,
                     response,
                     thread,
                     expected_turn,
+                    input_id,
                     native_turn_id,
                     started_at: Instant::now(),
                     request,
