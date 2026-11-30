@@ -20,7 +20,7 @@
 > now lets go of the turn's live file, so that file is the same case as a crash; a later forwarder
 > no longer picks the turn up again. A panic while preparing a command or tool result costs that
 > item, reported with `item_output_failed`, where it used to end the forwarder. See the changelog
-> (RO1–RO4) and §5.4.
+> (LO1–LO4) and §5.4.
 
 > **Amendment — no record is refused for what it says (1.108).** Two checks in the payload
 > reader failed a whole turn over one item: a command item marked truncated without its original
@@ -383,23 +383,29 @@
 > and all backend design remain authoritative.
 
 **Changelog (1.108 → 1.109), a crashed turn is committed when its thread is opened:**
-- **RO1:** A thread's event forwarder commits the thread's crashed live turn (LF6) when it starts,
+- **LO1:** A thread's event forwarder commits the thread's crashed live turn (LF6) when it starts,
   before any event or prompt. Opening a thread is what starts its forwarder, whether a browser
   subscribes, a prompt arrives for a thread not yet loaded, or the harness makes a sub-agent
   thread known. Until then history reads show the turn from its file, as before (LF5). A thread
-  nobody opens keeps its file.
-- **RO2:** If that commit fails, the forwarder remembers it and each turn start tries again, with
+  nobody opens keeps its file. The commit removes the file's live name only after the index
+  record is appended, so a history read that races it, as the read that opened the thread does,
+  finds the turn in the file, in both, or in the index, and never in neither.
+- **LO2:** If that commit fails, the forwarder remembers it and each turn start tries again, with
   the consequences LF6 already gave a failure: a turn Giskard starts is refused with
   `turn_persistence_blocked` before it reaches the harness, and an external turn already running
-  blocks the thread. Recovery runs at no other time: while a thread's one forwarder runs, it
-  commits or keeps every turn it writes, so no file can be left behind under it.
-- **RO3:** A forwarder that ends without committing the turn it was forwarding, because it was
+  blocks the thread. The failure at open is published to the thread once, with the same code. A
+  read-only thread has no turn start to try again at, so its file then waits for a restart. Recovery
+  runs at no other time: while a thread's one forwarder runs, it commits or keeps every turn it
+  writes, so no file can be left behind under it.
+- **LO3:** A forwarder that ends without committing the turn it was forwarding, because it was
   detached or its runtime state was retired, lets go of the turn's live file. With no writer the
   file is what a process crash leaves, so the turn reads as `Interrupted` at once and is committed
-  by RO1. If the harness keeps working on that turn, a later forwarder does not attach it again:
-  the turn is already saved, and its events are late ones for a persisted turn. A forwarder whose
-  commit failed keeps its claim on the file, since that turn is still shown from memory.
-- **RO4:** Preparing a completed command or tool result can no longer end the forwarder. If it
+  by LO1. If the harness keeps working on that turn, a later forwarder does not attach it again:
+  the turn is already saved, and its events are late ones for a persisted turn, of which only
+  command and tool completions are kept. A forwarder whose commit failed keeps its claim on the
+  file, since that turn is still shown from memory. A turn that had no live file, on a flat-layout
+  thread or after a failed birth, leaves nothing to save and can be attached again.
+- **LO4:** Preparing a completed command or tool result can no longer end the forwarder. If it
   panics, the item is dropped, an `item_output_failed` error tells the browser a result is
   missing from the turn, and the turn carries on.
 
@@ -433,9 +439,9 @@
 - **LF3:** The commit finishes the file in place: it appends any item an append failed to write,
   then the turn's final `usage`, its `status` and its `diff` records, fsyncs, and moves the file to
   `turns/<turn_id>.jsonl` without replacing anything already there (a hard link to the new name,
-  then an unlink of the old one; a move a crash cut between the two is finished at the next
-  attempt). The index record is appended last, as before, and only
-  then is the writer released. A file built this way reads exactly as a whole write of the same
+  then, once the index record is appended, an unlink of the old one; a move a crash cut between
+  those steps is finished at the next attempt). The index record is appended last, as before, and
+  only then is the writer released. A file built this way reads exactly as a whole write of the same
   turn would.
 - **LF4:** Writing the live file is best effort, and a live file that holds a turn is never
   deleted or replaced by a whole write. A failed append leaves the file as it is and the commit
@@ -456,7 +462,7 @@
   complete lines) is not a turn and is not shown; neither is one with no readable header, which
   cannot name its turn.
 - **LF6:** Opening the thread commits a crashed live file before anything else (the thread's next
-  turn start, until 1.109: RO1), with the repair recency rule, so an old thread does not jump to the
+  turn start, until 1.109: LO1), with the repair recency rule, so an old thread does not jump to the
   top of the list, and credits its last recorded usage to the thread, project and global ledgers. A
   placeholder prompt is written into the file first, so the committed payload reads as the turn was
   shown. A file whose prologue never completed, or a leftover whose turn the index already names, is
@@ -3095,12 +3101,12 @@ there is one source of truth to correct if needed.
   whole write: a commit that cannot finish or index it fails and leaves it at `live.jsonl`, to be
   recovered after a restart (LF4). A live file with no registered
   writer and a complete prologue is a turn its writer stopped inside, because the process died or
-  the forwarder ended without committing (RO3): reads show it as `Interrupted` without writing
-  anything, and opening the thread commits it (RO1) with the repair recency rule and credits its
+  the forwarder ended without committing (LO3): reads show it as `Interrupted` without writing
+  anything, and opening the thread commits it (LO1) with the repair recency rule and credits its
   last usage to the ledgers. The file is read best effort, an unreadable
   prompt showing as a placeholder (LF5); one with no readable header cannot name its turn and is
   set aside as `live.jsonl.corrupt-<timestamp>`. A failed recovery refuses the thread's turns, and
-  each turn start tries it again (RO2), since a new live file cannot be born over the old one.
+  each turn start tries it again (LO2), since a new live file cannot be born over the old one.
 - **Format identification.** Three independent version numbers, each describing exactly what it
   governs: `thread.json` → `version` (the metadata record schema), the `history.jsonl` header →
   `format` (the directory layout and index schema, written once — at thread creation, or by the

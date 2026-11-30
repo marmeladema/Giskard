@@ -1,8 +1,9 @@
 //! A turn the process died inside survives in its live turn file (spec LF1–LF6).
 //!
 //! Each test writes the files a crash leaves, a `live.jsonl` that no running writer owns, into a
-//! thread of a real server, then drives the browser's paths: history and item reads before the
-//! next turn, and a sent prompt, which commits the crashed turn before the new one starts.
+//! saved thread of a real server that nothing has opened yet, then drives the browser's paths:
+//! history and item reads, which show the turn without writing, and a subscribe, which opens
+//! the thread and so commits the crashed turn.
 
 use std::sync::Arc;
 
@@ -183,26 +184,55 @@ impl Fixture {
             .unwrap()
     }
 
-    /// Wait until the index names `count` turns and the thread has no live file left.
+    /// Wait until the thread has no live file left and the index names `count` turns.
+    ///
+    /// The file is checked first. `load_turn_records` also counts a live file with no writer, so
+    /// only once the file is gone does the count come from the index alone; and a commit removes
+    /// the file after its index record, so a file that is gone was committed.
     async fn wait_for_indexed(&self, count: usize) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let indexed = self
-                    .server
-                    .state
-                    .store
-                    .load_turn_records(self.pid(), self.thread_id)
-                    .await
-                    .unwrap()
-                    .len();
-                if indexed >= count && !self.live_path().exists() {
+                if !self.live_path().exists()
+                    && self
+                        .server
+                        .state
+                        .store
+                        .load_turn_records(self.pid(), self.thread_id)
+                        .await
+                        .unwrap()
+                        .len()
+                        >= count
+                {
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{count} indexed turns and no live file"));
+        .unwrap_or_else(|_| panic!("no live file and {count} indexed turns"));
+    }
+
+    /// Wait until the thread's own token total reaches `total`: it is written after the index
+    /// record, so a turn that is indexed may not be counted yet.
+    async fn wait_for_thread_tokens(&self, total: u64) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let thread = self
+                    .server
+                    .state
+                    .store
+                    .load_thread(self.pid(), self.thread_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if thread.tokens.total.total == total {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the thread's tokens reach {total}"));
     }
 }
 
@@ -338,15 +368,7 @@ async fn a_crashed_turn_reads_until_opening_its_thread_commits_and_credits_it() 
     assert_eq!(records[0].status.kind, TurnStatusKind::Interrupted);
     assert!(fixture.payload_path(crashed).exists());
 
-    let thread = fixture
-        .server
-        .state
-        .store
-        .load_thread(fixture.pid(), fixture.thread_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(thread.tokens.total.total, 44);
+    fixture.wait_for_thread_tokens(44).await;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Ok(Some(ledger)) = fixture
@@ -426,10 +448,13 @@ async fn a_prompt_is_refused_until_the_crashed_turn_can_be_committed() {
     // Something that is not a payload where the crashed turn's payload must go.
     std::fs::create_dir_all(fixture.payload_path(crashed)).unwrap();
 
+    // Opening the thread tries, fails, and says so. Waiting for that first keeps the two errors
+    // apart: both carry the same code, and the prompt's refusal is the one that proves the prompt
+    // was handled while the obstruction was still there.
     let mut socket = fixture.subscribe().await;
+    ws::expect_error_for(&mut socket, "recover_live_turn", "turn_persistence_blocked").await;
     fixture.send(&mut socket).await;
-    let refused = ws::expect_error(&mut socket).await;
-    assert_eq!(refused.code, "turn_persistence_blocked");
+    ws::expect_error_for(&mut socket, "send_input", "turn_persistence_blocked").await;
     assert_eq!(fixture.turns_started(), 0);
     assert!(fixture.live_path().exists());
     let page = fixture.get_json("/history").await;

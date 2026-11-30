@@ -292,7 +292,7 @@ persisted rendering matches.
 [#341](https://github.com/marmeladema/Giskard/pull/341) (spec 1.107, LF1–LF8), with follow-ups in
 [#342](https://github.com/marmeladema/Giskard/pull/342) and
 [#343](https://github.com/marmeladema/Giskard/pull/343) (spec 1.108), and in spec 1.109
-(RO1–RO4), which moved recovery from the next turn start to the opening of the thread. The plan
+(LO1–LO4), which moved recovery from the next turn start to the opening of the thread. The plan
 was revised at `db033c3` after a pre-implementation review.
 
 Detailed plan: [`live-turn-pagination-and-persistence-plan/p1-live-turn-file.md`](live-turn-pagination-and-persistence-plan/p1-live-turn-file.md).
@@ -415,8 +415,8 @@ Tests: the detailed plan lists them per layer. They cover the following:
   included;
 - torn tail, incomplete prologue, newer format, leftover file, write-failure fallback, and flat layout;
 - the read view across every history read, with nothing written;
-- recovery at admission and at external attach (items, usage, resolved model, `completed_at`,
-  recency, ledger), including the refusal and retry;
+- recovery when the thread is opened (items, usage, resolved model, `completed_at`, recency,
+  ledger), and the refusal and retry at a turn start while it keeps failing;
 - a forwarder that stops mid-turn in a running process;
 - `into_turn` ignoring the header and `usage` records, and `validate`, including the
   effective-model comparison;
@@ -473,8 +473,10 @@ reconciliation plan asked for amendments.
   may not start until its thread's crashed file is committed or set aside. A forwarder that
   stops without committing inside a running process lets go of its file, which makes it the same
   case as a crash (P1 D7), and a test covers it.
-- **A crashed thread that never starts another turn.** Its file stays and reads correctly. Only the
-  thread's token total, `updated_at` and the ledgers wait for the commit. Accepted.
+- **A crashed thread that is never opened again.** Its file stays and reads correctly. Only the
+  thread's token total, `updated_at` and the ledgers wait for the commit, which opening it makes.
+  Accepted. (Until spec 1.109 the commit waited for the thread's next turn, which a read-only
+  sub-agent thread never has.)
 - **A recovery that keeps failing refuses turns on that thread.** The refusal names the path, and
   the next send retries. This is preferred over running a turn that cannot have a live file.
 - **The days-long open tab** accumulates DOM regardless of these changes; out of scope.
