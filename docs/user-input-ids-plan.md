@@ -7,8 +7,9 @@ its send. Codex and Claude Code both already accept such an id and echo it; Gisk
 reconciles by text.
 
 It is written for an implementing agent. Every file, symbol and behaviour below was verified
-against `main` at `db033c3` and re-checked at `bb5e99f`, after the live turn file (spec 1.107,
-LF1–LF8; 1.109) and lenient payload reading (spec 1.108, BR1–BR3) landed; also against the
+against `main` at `db033c3`, re-checked at `bb5e99f`, after the live turn file (spec 1.107,
+LF1–LF8; 1.109) and lenient payload reading (spec 1.108, BR1–BR3) landed, and reviewed again at
+`387166b`, which corrected §3.2, §4.1–§4.5 and the steps; also against the
 Codex source at `065e18b040` (2026-11-28), `codex-cli` **0.172.0** (installed), `codex-codes`
 **0.163.4** (pinned) and `claude-codes` **2.1.333** (pinned). Line numbers are for orientation;
 the symbol beside each is the thing to find.
@@ -130,8 +131,9 @@ not to a turn. An `ItemId` is minted later still, when the echo arrives.
   strings. `FromStr` accepts only that form and only version 4: parse with `Uuid::try_parse`, then
   require `uuid.get_version_num() == 4` and `uuid.hyphenated().to_string() == input`. It is used on
   what an agent echoes (§4.1), where anything else is not an id Giskard minted.
-- `uuid` (features `v4`) moves to `[workspace.dependencies]`; `giskard-core` and
-  `giskard-harness-claude` take it from there.
+- `uuid` (features `v4`) is added to `[workspace.dependencies]`; today only
+  `giskard-harness-claude` declares it, directly (`Cargo.toml:22`). `giskard-core` and
+  `giskard-harness-claude` take it from there with `workspace = true`.
 
 Not used: the `ItemId` of the echoed item stays a fresh ULID (B2). An input id names what the user
 sent, not the item that records it; the two are different things with different lifetimes.
@@ -140,14 +142,16 @@ sent, not the item that records it; the two are different things with different 
 
 | Place | Field | Why |
 | --- | --- | --- |
-| `UserInput::Text` (`giskard-core/src/user_input.rs:23`) | `input_id: Option<InputId>` | Persisted with the turn (`Turn.user_input`, the payload's `user_input` record), carried by the live snapshot and the wire `TurnStarted.user_input`; reaches every adapter through `start_turn` unchanged. The hand-written `Serialize` (`PersistedUserInput`) must write it. |
+| `UserInput::Text` (`giskard-core/src/user_input.rs:23`) | `input_id: Option<InputId>` | Persisted with the turn (`Turn.user_input`, the payload's `user_input` record); reaches every adapter through `start_turn`. The hand-written `Serialize` (`PersistedUserInput`) must write it. An accessor `UserInput::input_id()` keeps readers out of the enum; the eight `UserInput::Text { .. }` patterns and constructors gain the field (`text_with_attachments` sets `None`; add a `with_input_id` builder). The wire `TurnStarted.user_input` and `LiveTurnSnapshot.user_input` are filled for external turns only (`live_turn_user_input`, `registry.rs:162`, which rebuilds with `UserInput::text` and so drops the id); they are **not** how a Giskard-started prompt's id reaches the browser. |
 | `ItemPayload::UserMessage` (`giskard-core/src/item.rs:176`) | `input_id: Option<InputId>` | The echo. Persisted in the payload's `item` records; projected to the wire (`giskard-proto/src/wire.rs:199`, `:654`). |
 | `AgentHarness::steer_turn` (`giskard-harness/src/lib.rs:755`) | new parameter `input_id: InputId` | Steering is text-only (TS3), so it takes no `UserInput`. |
 | `ClientMessage::SendInput`, `SteerInput` | `request_id: String` | The browser's token for this send, as `SwitchMode`/`SelectModel`/`SetPermissionPreset` already carry. Correlates the reply and errors; never reaches a harness or the disk. |
 | new `ServerMessage::InputAssigned` | `thread_id`, `request_id`, `input_id` | The id the server minted for that send (§3.3). |
 | `ErrorInfo.request_id` (`giskard-proto/src/lib.rs:337`) | existing | Now also set for `send_input` / `steer_input` errors; its doc comment widens from metadata actions to direct actions. |
 | `StartThreadResponse` | `input_id: InputId` | The id minted for the first prompt. An HTTP request needs no token: the response is its reply. |
-| wire `TurnStarted` (`wire.rs:42`) | `input_id: Option<InputId>` | The id of the prompt that started the turn, for **every** turn kind. `user_input` itself stays filled for external turns only (`registry.rs:162`, `live_turn_user_input`). Lets the browser bind its pending row to the turn by id rather than restamping every `data-turn="pending"` row. |
+| wire `TurnStarted` (`wire.rs:42`) | `input_id: Option<InputId>` | The id of the prompt that started the turn, for **every** turn kind, both live and as the first entry of a `LiveTurnSnapshot`'s `accumulated`. `user_input` itself stays filled for external turns only. Lets the browser bind its pending row to the turn by id rather than restamping every `data-turn="pending"` row. |
+| `Outbound::Transcript` (`giskard-server/src/hub.rs`) | `input_id: Option<InputId>` | Server-internal. Today the hub fills `TurnStarted.user_input` from this variant's `user_input`, which the forwarder sets from `live_turn_user_input` (external turns only), so the hub has no other way to learn a Giskard-started prompt's id. The forwarder sets it from `self.turn.context.user_input.input_id()` wherever it builds the variant (`event_forwarder.rs` ~1458, ~1706, ~2024); the hub copies it onto `TurnStarted` beside `user_input` (~304). |
+| live buffer `LiveTurn` (`giskard-server/src/thread_runtime/live.rs:39`) | `input_id: Option<InputId>` | Server-internal. The buffer keeps the core `AgentEvent::TurnStarted { thread, turn }` (~556), which has no id, and projects it with `from_agent_event` in `snapshot` (~756). `ensure_live_turn` / `replace_live_turn` (`thread_runtime.rs:653`, `:667`) and the `*_with_user_input` methods they call take the id beside `user_input` (the forwarder passes it at `event_forwarder.rs` ~2452, ~2466), and `snapshot` sets it on the projected `TurnStarted`. Without this a reconnect during a turn would see no id until the echo. |
 
 `Option` on the persisted and echoed fields, because history before this change, turns Giskard
 did not start (sub-agent children, a Codex TUI on the same thread) and Codex's synthetic prompts
@@ -229,7 +233,8 @@ Added to the `AgentHarness` docs (`giskard-harness/src/lib.rs`) and spec §4:
 > did not submit carry none.
 
 Codex satisfies it by echo; Claude Code by the mapper, which already knows which command a
-`UserMessage` it emits stands for; the replay harnesses by construction.
+`UserMessage` it emits stands for; `giskard-server-replay` by construction.
+`giskard-harness-replay` submits nothing to an agent: it replays recorded items as recorded.
 
 ## 4. Per component
 
@@ -237,12 +242,18 @@ Codex satisfies it by echo; Claude Code by the mapper, which already knows which
 
 - `build_turn_start_params` (`src/lib.rs:1746-1801`) builds JSON: add
   `map.insert("clientUserMessageId", id)` when the input has one. Its unit tests (~6180-6330) call
-  it directly. The id is taken from the input **before** `prepare_user_input_for_codex_uploads`
-  rewrites the text, and survives that rewrite.
+  it directly. **The upload rewrite drops fields today**: `handle_start_turn` (`lib.rs:1697`)
+  passes only `&prepared.input` to `build_turn_start_params`, and on the attachment path
+  `uploads.rs:92` builds a new input with `UserInput::text_with_attachments`. So
+  `build_turn_start_params` takes the id as its own `Option<&InputId>` argument, read by
+  `handle_start_turn` from the original `input`, not from `prepared.input`. (`uploads.rs:16`
+  destructures `UserInput::Text` and gains `..`.) A `start_turn` test with a file attachment
+  asserts the id survives.
 - `start_steer_request` (`src/lib.rs:2217`) uses the typed `TurnSteerParams`: set
   `client_user_message_id`. The id travels `AgentHarness::steer_turn` (`lib.rs:1206`) →
   `ControlCommand::SteerTurn` (`lib.rs:257`) → the control handler (`instance.rs:685-746`) →
-  `start_steer_request`; `PendingSteer` (`lib.rs:200`) carries it for logs.
+  `start_steer_request`; `PendingSteer` (`lib.rs:200`), which has no input field today, gains an
+  `input_id` for logs.
 - `map_thread_item_complete`, `UserMessage` arm (`src/mapping.rs:2775`): parse `client_id` with
   `InputId::from_str`. A missing one is `None`; one that does not parse (another client's id
   scheme) is `None` plus a `debug!` naming the item, since it is not ours. `item/started` maps to
@@ -251,11 +262,16 @@ Codex satisfies it by echo; Claude Code by the mapper, which already knows which
   (`lib.rs:752`). An older or unversioned Codex is refused with a `Spawn` error that names both
   versions. This mirrors the Claude adapter's `MIN_CLAUDE_CODE_VERSION`. An unreadable user agent
   is refused too: without an echo the browser cannot confirm what it sent. (Today an unreadable
-  version only warns; that warning stays for `/models` discovery.)
+  version only warns; that warning stays for `/models` discovery.) `codex_version_from_user_agent`
+  (`lib.rs:819`) strips pre-release and build suffixes, so a `0.136.0-alpha.N` passes the floor
+  even if it predates the echo. Accepted: pre-releases of a version that old are not a supported
+  install, and the cost is pending rows, not a wrong match.
 - Tests: no existing test builds a `UserMessage` notification. Add mapping tests for `clientId`
   present, absent and foreign; extend
   `codex_worker_steers_the_exact_active_turn_on_the_control_lane` (~3743) and the image/file
-  `start_turn` tests (~3407, ~3449) to assert `clientUserMessageId`; a handshake test for the
+  `start_turn` tests (`start_turn_maps_image_attachment_to_codex_data_url` ~3407,
+  `start_turn_uploads_and_removes_file_attachment` ~3449) to assert `clientUserMessageId`; the
+  `build_turn_start_params` unit tests (~6191-6316) gain the new argument; a handshake test for the
   floor beside `codex_version_is_read_out_of_the_user_agent` (~6057).
   About 40 `steer_turn`/`start_turn` call sites in `src/lib.rs` tests change mechanically.
 - README: *Identifier model* (96) gains the input id ↔ `clientUserMessageId`/`clientId` row;
@@ -266,33 +282,64 @@ Codex satisfies it by echo; Claude Code by the mapper, which already knows which
 ### 4.2 Claude Code adapter (`giskard-harness-claude`)
 
 - Prompt: `ClaudeHarness::start_turn` (`src/harness.rs:2262`) uses `input.input_id` as
-  `UserLine.command_uuid` (minting one only when absent). The uuid is chosen before
-  `enqueue_respawning`, whose closure may run twice; both runs reuse it safely because nothing was
-  written the first time. `ChildCommand::StartTurn` needs no new field.
-- Steer: `ChildCommand::Steer` (`session.rs:130`) gains `input_id`; `Supervisor::steer`
-  (~1624) uses it instead of minting at 1646.
-- Echo: the mapper's command entry for a `Prompt` or `Steer` records the `InputId` (parsed once
-  from the uuid it was given, or carried beside it). `acknowledge_prompt` (`mapper.rs:4444`) and
-  `take_in_steer` (`mapper.rs:4191`) pass it to `user_message` (`mapper.rs:4526`), which sets
-  `ItemPayload::UserMessage.input_id`. A steer taken in by the *next* turn carries its own id
-  there, which is what makes §8 exact.
+  `UserLine.command_uuid` (minting one only when absent). The uuid is already chosen before
+  `enqueue_respawning` today (`harness.rs:2269`); its `make` closure runs at most once, and only
+  once a live child exists (`enqueue` returns `NoChild` before calling it, ~316), so no write can
+  carry the id twice. `UserLine` (`session.rs:78`) gains `input_id: Option<InputId>`, set only
+  when the input carried one, so `ChildCommand::StartTurn` needs no new field.
+- Steer: `ClaudeHarness::steer_turn` (`harness.rs:2201`) passes the id into
+  `ChildCommand::Steer` (built at ~2215), which gains `input_id` (`session.rs:130`);
+  `Supervisor::steer` (~1625) uses it instead of minting at 1646.
+- Echo, prompt: **not** from the command entry. `acknowledge_prompt` (`mapper.rs:4444`) reads
+  `TurnState.command_uuid` (~4478) and never looks at `session.commands`, and `note_command`
+  inserts no entry at all when `lifecycle_supported == Some(false)` (~3811). So `TurnState` gains
+  `input_id: Option<InputId>`, set in `note_command` beside `command_uuid` (~3809, before the
+  lifecycle gate); `note_command` takes it as a new argument, which the supervisor passes from
+  `line.input_id` (`session.rs:2241`) and `/compact` (~2696) passes as `None`. It is carried, not
+  parsed from the uuid, so an adapter-minted uuid for an id-less `start_turn` never surfaces as an
+  input id (§3.5). `acknowledge_prompt` passes it to
+  `user_message` (`mapper.rs:4530`), which sets `ItemPayload::UserMessage.input_id`.
+- Echo, steer: `take_in_steer(command_uuid, ..)` (`mapper.rs:4191`, called from
+  `on_steer_lifecycle` ~4121/~4129 and `reconcile_steers_at_result` ~4381) already receives the
+  uuid, and `note_steer` always inserts its entry (~3961). Steers always carry a Giskard id after
+  step 1, so the entry's `SteerState` stores the `InputId` given to `note_steer` (a new argument,
+  passed at `session.rs:1658`), and `take_in_steer` reads it beside `steer.text` and passes it to
+  `user_message`. A steer taken in by the *next* turn (opened by `ensure_turn` as external,
+  ~1956, so its `TurnState.input_id` is `None`) carries its own id on its item, which is what
+  makes §8 exact.
+- The other `user_message` callers are sub-agent routes and pass `None`:
+  `deliver_background_prompt` (~1576, `task_prompt:{task_id}`), `deliver_resumed_prompt` (~2713,
+  `task_prompt:{run_id}`) and the foreground delegated-prompt path (~3756,
+  `user:{frame_uuid}:{index}`). Nothing else on the primary route emits a `UserMessage` (other user
+  frames become `activity` items, ~3770; replayed and `/compact` frames are dropped, ~3725).
 - `harness_item_id`s (`user:{turn}:sent`, `user:{turn}:steer:{uuid}`) are unchanged.
-- Tests: `without_command_uuid` (`harness.rs:2633`) and the steer test near 8846 assert a v4
-  uuid; add assertions that it **equals** the supplied id. Mapper fixture drivers (`drive_stamped`
-  ~9505, `drive_steers` ~9819) replay recorded v4 uuids and gain assertions that the emitted
-  `UserMessage` carries them. The scripted child (`session.rs` ~3583) and `tests/fake-claude.sh`
+- Tests: `without_command_uuid` (`harness.rs:2633`) asserts a v4 uuid and
+  `a_steer_taken_in_resolves_and_lands_in_its_turn` (~8812) only that it parses (~8846); add
+  assertions that each **equals** the supplied id. A mapper test with
+  `lifecycle_supported == Some(false)` asserts the prompt's echo still carries its id. The test
+  `UserInput::Text { .. }` constructor at ~2576 gains the field. Mapper fixture drivers
+  (`drive_stamped` ~9506, `drive_steers` ~9818) replay recorded v4 uuids; they now parse each into
+  an `InputId` for `note_command` / `note_steer` and assert that the emitted `UserMessage` carries
+  it. The scripted child (`session.rs` ~3583) and `tests/fake-claude.sh`
   echo whatever uuid they are given and need no change.
 - README: *Identifier model* (111): the command uuid row (122) becomes "the input id Giskard
   supplies for a prompt or steer; minted by the adapter for `/compact`", which also fixes its
-  omission of steers. *Process control* → *Command lifecycle* (404).
+  omission of steers. *Mapping keys*: the prompt's `UserMessage` row (137) says it carries the
+  input id, the sub-agent prompt rows (140-141) that they carry none. *Process control* →
+  *Command lifecycle* (404): its first sentence ("a fresh command uuid … a turn's prompt,
+  `/compact`") gets the same fix as row 122, and the steer text (~436) names the input id.
   `tests/fixtures/README.md:29`.
 
 ### 4.3 Replay harnesses
 
-- `giskard-harness-replay` `start_turn` (`src/lib.rs:303`) and `steer_turn`: echo the id on the
-  `UserMessage` items they emit.
-- `giskard-server-replay` (`src/bin/giskard-server-replay.rs`): the scripted steer (~1069) and the
-  long turn (~897) echo it. The default scenario emits **no** `UserMessage` today, so a pending
+- `giskard-harness-replay` changes signature only. Its `start_turn` (`src/lib.rs:303`) ignores
+  its input and replays fixture events, and it has no `steer_turn` (`turn_steering: false`,
+  ~152; the trait default answers `Unsupported`), so it emits no `UserMessage` of its own to tag.
+  Fixtures recorded before this change carry no id, which is the id-less path.
+- `giskard-server-replay` (`crates/giskard-server/src/bin/giskard-server-replay.rs`): the scripted
+  steer (`steer_turn` ~1042; its echo is an `ItemCompleted` only, ~1062-1071) and the long turn
+  (~880-901, whose echo text is the trigger constant) take the id from the `input` / argument and
+  echo it. The default scenario emits **no** `UserMessage` today, so a pending
   prompt row there is never confirmed by an item; add the echo to every scripted turn, as both real
   adapters do. That changes what e2e tests see (the pending row is confirmed in place, never
   duplicated), so run the whole suite, and keep `SCRIPTED_REPLY` / `helpers.ts` in sync if
@@ -309,15 +356,19 @@ Codex satisfies it by echo; Claude Code by the mapper, which already knows which
   (`metadata_request_id`, `ws.rs` ~397) is copied for `SendInput` and `SteerInput` too.
 - `routes.rs` thread start (~1107): mint, build `UserInput` with it, return it in
   `StartThreadResponse`.
-- `TurnContext.user_input` already carries the id into the event owner, which fills wire
-  `TurnStarted.input_id` from it (`hub.rs` ~304, where `user_input` is filled today).
+- `TurnContext.user_input` already carries the id into the event owner. It reaches the wire by
+  the two server-internal fields of §3.2: `Outbound::Transcript.input_id`, which the hub copies
+  onto `TurnStarted.input_id` (`hub.rs` ~304, beside `user_input`), and the live buffer's
+  `LiveTurn.input_id`, which `snapshot` sets on the `TurnStarted` it projects. Both are filled for
+  every turn kind; `live_turn_user_input` stays as it is.
 - Tests (`tests/turn_steering.rs` and beside the existing send tests): `InputAssigned` reaches the
   sending connection before its `turn_started` and echo, and no other connection; a check that
   fails before the harness yields an `error` with the `request_id` and no `InputAssigned`; a
   harness failure after it yields an `error` with the `request_id`; two sends with the same
   `request_id` get two different ids; the id round-trips to the persisted turn's `user_input`, the
-  live snapshot, wire `TurnStarted.input_id`, and the persisted `user_message` for both a prompt
-  and a steer; `POST /threads/start` returns it.
+  live wire `TurnStarted.input_id`, the `TurnStarted` at the head of a `LiveTurnSnapshot` taken
+  before the echo arrives, and the persisted `user_message` for both a prompt and a steer;
+  `POST /threads/start` returns it.
 - `docs/api-endpoints.md`: the `threads/start` response field, the `request_id` on the two WS
   frames, and `input_assigned`.
 
@@ -327,13 +378,38 @@ State: replace `pendingUserEl`/`pendingUserText` and `pendingSteer` with one
 `state.pendingInputs: Map<requestId, { kind: "prompt" | "steer", element, turnId, inputId }>`,
 `inputId` null until assigned. Lookups by input id scan it (it holds one prompt and at most one
 steer). The single-steer limit (TS3) stays a UI rule, enforced by counting `kind === "steer"`
-entries; lifting it is §7.
+entries; lifting it is §7. Small helpers (`pendingPrompt()`, `pendingSteerEntry()`,
+`pendingByInputId(id)`, `failPendingInput(entry)`) replace the direct field reads, so every reader
+below is a lookup. `state.threadActiveTurn` (new) keeps the last `ThreadState.active_turn` for the
+open thread: today `thread_state` only passes it to `renderThreadState` (~4064) and nothing stores
+it; the server sends `ThreadState` before `HistoryDelta` (`ws.rs` ~1410, ~1444), so it is current
+when the delta is read.
+
+Every reader of the old fields, so none is missed:
+
+| Reader | Today | Becomes |
+| --- | --- | --- |
+| `updateComposerControls` (~3813, ~3823) | `!!state.pendingSteer` disables Send and sets its title | a pending steer entry exists |
+| `failPendingUserMessage` (~3985) | clears `pendingUserEl`/`pendingUserText` | `failPendingInput` on the prompt entry |
+| ws `error` (~4081) | `action`-based | see the `error` bullet below |
+| agent-event `error` (~5475) | fails the pending prompt and steer | unchanged in effect: no `request_id`, it is the running turn's failure, so it fails the prompt entry and the steer entries whose `turnId` is that turn (or still unset) |
+| `renderHistoryDelta` (~4929-4939) | `completedPendingTurn` | see below |
+| `reconcileInFlightTurn` (~4971) | clears the fields | clears the map |
+| `addItem` visibility (~8846) | `preservesUserInputDisplay(state.pendingUserEl)` | the same on the prompt entry's element |
+| `addItem` `user_message` (~8896) | text matchers | see below |
+| `clearThreadView` (~2764) / `openDraftThread` (~3301) / `openThread` (~3419) | clear the fields | clear the map |
+| `startDraftThread` (~11444, catch ~11487) | sets / fails the fields | see below |
 
 - `sendInput` (~11271) and `steerInput` (~11322): take a token from `nextRequestId()`, send it as
   `request_id`, register the entry.
-- `startDraftThread` (~11398): the optimistic row is wiped by `openThread` as today; the first
-  turn's row is redrawn from `user_input`, which now carries the id, so it is matched by id like
-  any other.
+- `startDraftThread` (~11398): the optimistic row is registered under a token from
+  `nextRequestId()` that is never sent (HTTP needs none), so the catch block (~11487) fails it by
+  that key. On success `openThread` clears the map and wipes the row as today, and the first
+  turn's prompt is drawn by whatever arrives for it (the live snapshot, the echo or history),
+  exactly as now: no entry is pending for it, so nothing is matched. `StartThreadResponse.input_id`
+  is not read by the browser in this plan; it is there so the HTTP reply says what the WebSocket
+  reply says, and §8 or a later change can register it. (A prompt's `user_input` on the wire is
+  filled for external turns only, §3.2, so it cannot be what redraws this row.)
 - `input_assigned`: set the entry's `inputId` and `data-input-id` on its row.
 - `turn_started` (~5367): if `ev.input_id` names a pending prompt, stamp **that** row with the
   turn id; the "restamp every `data-turn="pending"` row" path remains only for a turn without an
@@ -341,27 +417,41 @@ entries; lifting it is §7.
 - `addItem`, `user_message` branch (~8896): if `p.input_id` names a pending entry, confirm that row
   in place (render the body unless it preserves its display, register it, delete the entry,
   `updateComposerControls()`). Otherwise fall through to the provisional-row match (by turn, for
-  external turns and the HTTP-started first turn redrawn from `user_input`) and then a new bubble.
+  external turns whose prompt was drawn from `user_input`) and then a new bubble.
   The two text matchers are deleted, together with the ordering comment. History can no longer
   consume a pending row: a pending id is fresh and appears in no older turn.
-- `renderTurnItemsPage` `isPromptEcho` (~5304): compare `input_id` when both sides have one; the
-  text comparison remains only for id-less turns.
+- `renderTurnItemsPage` `isPromptEcho` (~5304) compares against the provisional row's
+  `dataset.copyText`, drawn by `renderLiveTurnUserInput` (~5643), which stores no id. That
+  function stamps `data-input-id` from `user_input.input_id` when there is one; `isPromptEcho` then
+  compares ids when both sides have one, and text only for id-less turns. (`user_input` is filled
+  for external turns, which have no id today, so in practice this stays the text path; the stamp
+  keeps it right if that changes.)
 - `error` frames (~4081): `finishMetadataAction(msg.request_id)` already runs first; then, if
   `msg.request_id` names a pending input, fail exactly that entry. Without one
   (`invalid_ws_message`), keep today's `action`-based behaviour. Metadata actions and inputs draw
-  tokens from the same generator, so a token names at most one of them.
+  tokens from the same generator, so a token names at most one of them. The lookup runs **before**
+  the `thread_read_only` branch, which `break`s (~4093): today that branch returns before the
+  `send_input` failure (~4095), so a send refused as read-only leaves its row pending forever.
+  Fixed here, with a `ui.rs` assertion on the order.
 - `turn_completed` (~5423): fail pending **steer** entries whose `turnId` is the completed turn.
-  (Unchanged in effect; §8 changes it for Claude.)
+  Today `failPendingSteer()` (~5425) fails whatever steer is pending with no turn check; with one
+  steer per tab that is the same effect. (§8 changes it for Claude.)
 - Reset paths (`resetTranscriptForAuthoritativeSnapshot` ~4725, `reconcileInFlightTurn` ~4971,
-  thread close/open ~2783, ~3329, ~3419) clear the map where they clear the fields today.
+  `clearThreadView` ~2764, `openDraftThread` ~3301, `openThread` ~3419) clear the map where they
+  clear the fields today.
 - `renderHistoryDelta`'s `completedPendingTurn` heuristic (~4915) becomes an id rule, the one
   reader of a persisted id (§3.0), for entries whose id was assigned: a delta turn whose
   `user_input.input_id` names a pending prompt confirms that row in place, and a `user_message` in
-  a delta turn whose `input_id` names a pending steer confirms that one. A pending prompt that no
-  delta turn names, on a thread whose snapshot says no turn is active (`ThreadState.active_turn`),
-  never became a turn and is failed; today's heuristic confirms it instead whenever the delta
-  holds any turn, so a send lost in the disconnect silently disappears. While a turn is active the
-  entry stays pending for its `turn_started` or live snapshot, both of which carry the id. A
+  a delta turn whose `input_id` names a pending steer confirms that one. Confirming in place is
+  new: today `completedPendingTurn` (~4929) calls `reconcileInFlightTurn`, which removes the
+  `data-turn="pending"` rows (~4972), and the persisted turn redraws the prompt. So the delta
+  render must not draw a second row for a prompt or steer it confirmed: it stamps the confirmed
+  row with the turn id and `data-item-id` and skips that item. A pending prompt that no delta turn
+  names, on a thread whose snapshot says no turn is active (`state.threadActiveTurn`), never
+  became a turn and is failed; today's heuristic removes it whenever the delta holds any turn, so
+  a send lost in the disconnect silently disappears. While a turn is active the entry stays
+  pending for its `turn_started` or live snapshot, both of which carry the id (the snapshot by the
+  `LiveTurn.input_id` of §3.2). A
   pending steer whose turn is in the delta without naming it is failed, as on `turn_completed`.
   An entry still waiting for its `input_assigned` when the socket dropped keeps today's heuristic
   (§6).
@@ -371,12 +461,23 @@ entries; lifting it is §7.
   `browser_reconciles_pending_steering_without_clearing_the_active_turn` (~2202),
   `browser_resubscribe_replaces_transient_transcript_state` (~2062), and
   `browser_reconciles_identical_delayed_initial_echo_before_steering_echo` (~2241), which is
-  replaced by an assertion that reconciliation reads `input_id`.
-- e2e (`tests/e2e/run.sh`): extend `turn-steering.spec.ts` with a steer whose text equals the
-  prompt's (one prompt row, one steer row, both confirmed); add a case where an older turn with the
-  same text as a pending send is in view, and the pending row is confirmed by the new turn, not the
-  old one; keep `live-snapshot.spec.ts` and `live-turn-paging.spec.ts` green (prompt row counted
-  once across reload).
+  replaced by an assertion that reconciliation reads `input_id`. Also, not named by a test of this
+  topic but quoting the fields: `index_page_is_served_and_public` (~614-615, the reset clears;
+  ~1512, keep the `pendingBody` name), `browser_tracks_rendered_items_by_scoped_dom_identity`
+  (~2732, ~2758), `browser_incremental_resync_reconciles_in_flight_turn` (~2807; ~2827-2837 and
+  ~2865 quote `completedPendingTurn` and its clears, the test most changed by the delta rule), and
+  `browser_stamps_transcript_rows_with_their_turn_id` (~2667, survives if the id-less fallback
+  keeps its `data-turn="pending"` selector). The exact `send(...)` strings at ~2137 and ~2187 gain
+  `request_id`.
+- e2e (`tests/e2e/run.sh`; specs in `tests/e2e/tests/`): `turn-steering.spec.ts` starts its
+  prompt from a draft, over HTTP, so it never exercises `input_assigned` for a prompt. Add a case
+  that opens an existing thread, sends with `send_input` and steers with the same text (one prompt
+  row, one steer row, both confirmed); the steer may use `SCRIPTED_STEERING_TRIGGER` itself, since
+  the replay server checks the trigger only at turn start (~639). Also extend the draft case the
+  same way, which covers the "nothing pending for the first turn" path. Add a case where an older
+  turn with the same text as a pending send is in view, and the pending row is confirmed by the
+  new turn, not the old one; keep `live-snapshot.spec.ts` and `live-turn-paging.spec.ts` green
+  (prompt row counted once across reload).
 - No visible change, so no screenshot regeneration, unless a step's diff turns out to have one.
 
 ## 5. Steps
@@ -388,7 +489,8 @@ Each step is one commit with its tests, and leaves the workspace building and gr
 `InputId` (§3.1) with parse/format tests (canonical v4 accepted; uppercase, simple, braced, URN
 and v7 rejected). The fields of §3.2 on `UserInput`, `ItemPayload::UserMessage`, the wire
 projections, wire `TurnStarted` and `StartThreadResponse`, and `ServerMessage::InputAssigned`, all
-unset or unsent by every producer. `request_id` on `SendInput`/`SteerInput` lands as
+unset or unsent by every producer; the `UserInput::Text` patterns and constructors gain the field
+(`..` or `input_id: None`). `request_id` on `SendInput`/`SteerInput` lands as
 `Option<String>` with `#[serde(default)]`, so the browser keeps working until step 6 sends it.
 Round-trip tests: a live turn file born with an id on its prompt and extended with a
 `user_message` item carrying one reads back with both, before and after its commit renames it into
@@ -398,8 +500,9 @@ reads back with `None` and the rest of its record.
 ### Step 1: the harness contract
 
 `steer_turn` gains `input_id`; the contract of §3.5 in the trait docs. Every implementation and
-caller changes signature only (Codex, Claude, both replays, server fakes); the server passes a
-freshly minted id for now.
+caller changes signature only (Codex, Claude, `giskard-server-replay`, the server's fakes;
+`giskard-harness-replay` uses the trait default and only that default changes); the server passes
+a freshly minted id for now.
 
 ### Step 2: Codex adapter
 
@@ -416,8 +519,8 @@ freshly minted id for now.
 ### Step 5: server
 
 §4.4: minting, `InputAssigned` (sent only when the frame carries a `request_id`, which the browser
-does not do yet), `request_id` on errors, `TurnStarted.input_id`, `StartThreadResponse`,
-`docs/api-endpoints.md`.
+does not do yet), `request_id` on errors, `TurnStarted.input_id` live (`Outbound::Transcript`) and
+in the live snapshot (`LiveTurn`), `StartThreadResponse`, `docs/api-endpoints.md`.
 
 ### Step 6: browser
 
