@@ -10,7 +10,8 @@
 //! - **Commit** appends what the file still lacks (any item an append missed, the status and diff
 //!   records), fsyncs and renames the file into `turns/`; the index record follows as for any
 //!   commit, and then the entry goes.
-//! - A live file whose thread has **no entry** is a turn the process died inside. Reads show it as
+//! - A live file whose thread has **no entry** is a turn its writer stopped inside: the process
+//!   died, or the forwarder stopped without committing and let go of the file. Reads show it as
 //!   an `Interrupted` turn without writing anything, and the next turn start commits it.
 //!
 //! **A file that holds a turn is never deleted**, and never replaced by a whole write: it is the
@@ -598,13 +599,39 @@ impl PersistStore {
         }
     }
 
+    /// Let go of a turn's live file without committing it: the forwarder that was writing it is
+    /// stopping, detached or without its runtime state, and will never finish the turn.
+    ///
+    /// Only the claim goes. The file stays, and with no writer it is exactly what a process
+    /// crash leaves: reads show its turn as interrupted, and the thread's next recovery commits
+    /// it. So there is one kind of leftover live file, however its writer stopped.
+    pub async fn abandon_live_turn(&self, project: ProjectId, thread: ThreadId, turn_id: TurnId) {
+        let lock = self.thread_lock(thread).await;
+        let _guard = lock.lock().await;
+        let mut registry = self.live_turns.lock().await;
+        if registry
+            .get(&(project, thread))
+            .is_some_and(|entry| entry.turn_id == turn_id)
+        {
+            registry.remove(&(project, thread));
+            drop(registry);
+            tracing::warn!(
+                %project,
+                %thread,
+                %turn_id,
+                action = "abandon_live_turn",
+                "the turn's writer stopped without committing it; its live file is left to be \
+                 recovered as an interrupted turn"
+            );
+        }
+    }
+
     /// Commit a crashed live turn before a new turn starts on the thread (D7).
     ///
-    /// Called only while the calling forwarder owns no turn, so any entry found belongs to one
-    /// that exited without committing. An entry for `incoming`, the turn about to attach, means
-    /// that turn is being re-attached: its file is discarded, since the new forwarder's items
-    /// restart at index 0 and would collide with the file's slots. Any other entry is dropped and
-    /// its file treated as crashed.
+    /// Called only by the thread's one forwarder, while it owns no turn. A forwarder that stops
+    /// without committing lets go of its file ([`Self::abandon_live_turn`]), so the file found
+    /// here normally has no writer. A claim still registered is one whose forwarder died without
+    /// saying so: it is released and its file recovered like any other.
     ///
     /// The file is read best effort, like any payload: a record that cannot be read costs that
     /// record, and a prompt that cannot be read is replaced by a placeholder, written into the
@@ -620,7 +647,6 @@ impl PersistStore {
         &self,
         project: ProjectId,
         thread: ThreadId,
-        incoming: Option<TurnId>,
     ) -> Result<Option<RecoveredTurn>, PersistError> {
         self.ensure_migrated(project, thread).await;
         let lock = self.thread_lock(thread).await;
@@ -631,44 +657,20 @@ impl PersistStore {
         }
         let path = paths.live_turn();
 
-        let abandoned = self.live_turns.lock().await.remove(&(project, thread));
+        if let Some(stale) = self.live_turns.lock().await.remove(&(project, thread)) {
+            tracing::warn!(
+                %project,
+                %thread,
+                turn_id = %stale.turn_id,
+                action = "recover_live_turn",
+                "a live turn was still claimed by a writer that is gone; recovering its file"
+            );
+        }
         let data = match tokio::fs::read_to_string(&path).await {
             Ok(data) => Some(data),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(PersistError::Io(format!("{}: {e}", path.display()))),
         };
-        if let Some(entry) = abandoned {
-            // The entry names the turn, but only the file's header says whose the file is: an
-            // entry left by a birth that found another turn's file already in place names the
-            // re-attached turn while the file holds that other, crashed one.
-            let file_turn = data
-                .as_deref()
-                .and_then(|data| data.lines().next())
-                .and_then(header_line_turn_id);
-            let reattached_file = file_turn.is_none_or(|turn| turn == entry.turn_id);
-            if Some(entry.turn_id) == incoming && reattached_file {
-                tracing::warn!(
-                    %project,
-                    %thread,
-                    turn_id = %entry.turn_id,
-                    action = "recover_live_turn",
-                    "turn is being re-attached; discarding the live file its earlier writer left"
-                );
-                drop(entry.file);
-                // A failed delete fails the recovery and blocks the thread. The entry is not put
-                // back: the file is then unowned, so it reads as the interrupted turn it holds
-                // and the thread's next turn start commits it.
-                remove_file_strict(&path).await?;
-                return Ok(None);
-            }
-            tracing::warn!(
-                %project,
-                %thread,
-                turn_id = %entry.turn_id,
-                action = "recover_live_turn",
-                "a live turn was left registered by a writer that never committed; recovering it"
-            );
-        }
 
         let Some(data) = data else {
             return Ok(None);
@@ -1367,12 +1369,9 @@ mod tests {
                 .ok()
         }
 
-        async fn recover(
-            &self,
-            incoming: Option<TurnId>,
-        ) -> Result<Option<RecoveredTurn>, PersistError> {
+        async fn recover(&self) -> Result<Option<RecoveredTurn>, PersistError> {
             self.store
-                .recover_live_turn(self.project, self.thread, incoming)
+                .recover_live_turn(self.project, self.thread)
                 .await
         }
     }
@@ -1568,7 +1567,7 @@ mod tests {
             vec![next.id, abandoned.id]
         );
 
-        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        let recovered = fixture.recover().await.unwrap().unwrap();
         assert_eq!(recovered.turn_id, abandoned.id);
     }
 
@@ -1596,7 +1595,7 @@ mod tests {
             .unwrap();
         assert_eq!(shown.len(), 1, "the leftover is not a second turn");
         assert_eq!(shown[0].items, vec![first]);
-        assert!(fixture.recover(None).await.unwrap().is_none());
+        assert!(fixture.recover().await.unwrap().is_none());
         assert!(fixture.live_bytes().await.is_none());
     }
 
@@ -2071,7 +2070,7 @@ mod tests {
         assert_eq!(shown[0].status.kind, TurnStatusKind::Interrupted);
         assert_eq!(shown[0].items, vec![reply]);
         let recovered = restarted
-            .recover_live_turn(fixture.project, fixture.thread, None)
+            .recover_live_turn(fixture.project, fixture.thread)
             .await
             .unwrap()
             .unwrap();
@@ -2131,7 +2130,7 @@ mod tests {
         assert_eq!(shown[0].status.kind, TurnStatusKind::Interrupted);
         assert_eq!(shown[0].items, vec![reply]);
         let recovered = restarted
-            .recover_live_turn(fixture.project, fixture.thread, None)
+            .recover_live_turn(fixture.project, fixture.thread)
             .await
             .unwrap()
             .unwrap();
@@ -2166,7 +2165,7 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].status.kind, TurnStatusKind::Interrupted);
 
-        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        let recovered = fixture.recover().await.unwrap().unwrap();
         assert_eq!(recovered.turn_id, turn.id);
         assert!(fixture.live_bytes().await.is_none());
         assert!(paths.turn_payload(turn.id).exists());
@@ -2183,7 +2182,7 @@ mod tests {
         tokio::fs::write(paths.turn_payload(other.id), "unrelated")
             .await
             .unwrap();
-        assert!(fixture.recover(None).await.is_err());
+        assert!(fixture.recover().await.is_err());
         assert_eq!(
             tokio::fs::read_to_string(paths.turn_payload(other.id))
                 .await
@@ -2474,7 +2473,7 @@ mod tests {
             .unwrap()
             .updated_at;
 
-        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        let recovered = fixture.recover().await.unwrap().unwrap();
         assert_eq!(recovered.turn_id, turn.id);
         assert_eq!(recovered.items, 2);
         assert_eq!(recovered.usage, TokenUsage::new(20, 2));
@@ -2514,7 +2513,7 @@ mod tests {
             "an older crash does not touch recency"
         );
         assert!(
-            fixture.recover(None).await.unwrap().is_none(),
+            fixture.recover().await.unwrap().is_none(),
             "nothing left to recover"
         );
     }
@@ -2529,7 +2528,7 @@ mod tests {
             .await
             .unwrap();
 
-        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        let recovered = fixture.recover().await.unwrap().unwrap();
         assert_eq!(recovered.turn_id, turn.id);
         let all = fixture
             .store
@@ -2572,14 +2571,14 @@ mod tests {
             .await
             .unwrap();
         tokio::fs::write(paths.live_turn(), &bytes).await.unwrap();
-        assert!(fixture.recover(None).await.unwrap().is_none());
+        assert!(fixture.recover().await.unwrap().is_none());
         assert!(logs_contain("already committed; deleting the leftover"));
         assert!(fixture.live_bytes().await.is_none());
 
         tokio::fs::write(paths.live_turn(), bytes.lines().next().unwrap())
             .await
             .unwrap();
-        assert!(fixture.recover(None).await.unwrap().is_none());
+        assert!(fixture.recover().await.unwrap().is_none());
         assert!(logs_contain("never completed its prologue"));
         assert!(fixture.live_bytes().await.is_none());
 
@@ -2592,7 +2591,7 @@ mod tests {
             &lines.next().unwrap()[..20]
         );
         tokio::fs::write(paths.live_turn(), torn).await.unwrap();
-        assert!(fixture.recover(None).await.unwrap().is_none());
+        assert!(fixture.recover().await.unwrap().is_none());
         assert!(fixture.live_bytes().await.is_none());
         assert!(std::fs::read_dir(paths.dir()).unwrap().all(|entry| {
             !entry
@@ -2633,7 +2632,7 @@ mod tests {
             Some(damaged.as_str())
         );
 
-        assert!(fixture.recover(None).await.unwrap().is_none());
+        assert!(fixture.recover().await.unwrap().is_none());
         assert!(logs_contain("live turn file cannot name its turn"));
         assert!(fixture.live_bytes().await.is_none());
         let aside: Vec<_> = std::fs::read_dir(paths.dir())
@@ -2690,9 +2689,9 @@ mod tests {
         tokio::fs::create_dir_all(paths.turn_payload(turn.id))
             .await
             .unwrap();
-        assert!(fixture.recover(None).await.is_err());
+        assert!(fixture.recover().await.is_err());
         let after_first = fixture.live_bytes().await.unwrap();
-        assert!(fixture.recover(None).await.is_err());
+        assert!(fixture.recover().await.is_err());
         assert_eq!(
             fixture.live_bytes().await.as_deref(),
             Some(after_first.as_str())
@@ -2701,7 +2700,7 @@ mod tests {
             .await
             .unwrap();
 
-        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        let recovered = fixture.recover().await.unwrap().unwrap();
         assert_eq!(recovered.turn_id, turn.id);
         assert_eq!(recovered.items, 2);
         // A fresh store reads the committed payload from disk, through the strict reader.
@@ -2756,7 +2755,7 @@ mod tests {
         let third = store.load_all_turns(project, thread).await.unwrap();
         assert_eq!(third[0].started_at, old.created_at);
 
-        fixture.recover(None).await.unwrap().unwrap();
+        fixture.recover().await.unwrap().unwrap();
         let records = store.load_turn_records(project, thread).await.unwrap();
         assert_eq!(records[0].started_at, old.created_at);
     }
@@ -2771,7 +2770,7 @@ mod tests {
         tokio::fs::create_dir_all(paths.turn_payload(turn.id))
             .await
             .unwrap();
-        assert!(fixture.recover(None).await.is_err());
+        assert!(fixture.recover().await.is_err());
         assert!(fixture.live_bytes().await.is_some());
         tokio::fs::remove_dir(paths.turn_payload(turn.id))
             .await
@@ -2781,7 +2780,7 @@ mod tests {
         tokio::fs::write(paths.turn_payload(turn.id), "unrelated")
             .await
             .unwrap();
-        assert!(fixture.recover(None).await.is_err());
+        assert!(fixture.recover().await.is_err());
         assert!(fixture.live_bytes().await.is_some());
         assert_eq!(
             tokio::fs::read_to_string(paths.turn_payload(turn.id))
@@ -2801,7 +2800,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(
-            fixture.recover(None).await,
+            fixture.recover().await,
             Err(PersistError::Invalid(_))
         ));
         assert!(
@@ -2826,7 +2825,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            fixture.recover(None).await,
+            fixture.recover().await,
             Err(PersistError::Invalid(_))
         ));
         assert_eq!(
@@ -2854,11 +2853,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(fixture.recover(None).await.is_err());
+        assert!(fixture.recover().await.is_err());
         let after_first = fixture.live_bytes().await.unwrap();
         assert_eq!(statuses(&after_first), 1);
         for _ in 0..3 {
-            assert!(fixture.recover(None).await.is_err());
+            assert!(fixture.recover().await.is_err());
         }
         assert_eq!(
             fixture.live_bytes().await.as_deref(),
@@ -2869,7 +2868,7 @@ mod tests {
         tokio::fs::remove_dir(paths.turn_payload(turn.id))
             .await
             .unwrap();
-        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        let recovered = fixture.recover().await.unwrap().unwrap();
         assert_eq!(recovered.turn_id, turn.id);
         let committed = tokio::fs::read_to_string(paths.turn_payload(turn.id))
             .await
@@ -2906,7 +2905,7 @@ mod tests {
             return;
         }
 
-        let failed = fixture.recover(None).await;
+        let failed = fixture.recover().await;
         std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(failed.is_err());
         assert!(
@@ -2924,37 +2923,81 @@ mod tests {
         assert_eq!(shown.len(), 1, "still read from the live file");
         assert_eq!(shown[0].id, turn.id);
 
-        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        let recovered = fixture.recover().await.unwrap().unwrap();
         assert_eq!(recovered.turn_id, turn.id);
         assert!(fixture.live_bytes().await.is_none());
         assert!(paths.turn_payload(turn.id).exists());
     }
 
-    /// An entry left by a writer that never committed: for another turn, its file is recovered;
-    /// for the turn being re-attached, the file is discarded so the new writer starts clean.
+    /// A forwarder that stops without committing its turn lets go of the file. The claim goes,
+    /// the file stays untouched, and with no writer it is an ordinary crashed turn: shown as
+    /// interrupted at once, and committed by the next recovery.
     #[tokio::test]
-    async fn an_abandoned_entry_is_recovered_or_discarded() {
+    #[traced_test]
+    async fn an_abandoned_turn_is_left_as_a_crashed_turn() {
         let fixture = Fixture::new().await;
         let first = message("one", Utc::now());
         let abandoned = turn(vec![first.clone()]);
         fixture.begin(&abandoned).await;
         fixture.append(abandoned.id, 0, &first, &[]).await;
-        let recovered = fixture.recover(None).await.unwrap().unwrap();
-        assert_eq!(recovered.turn_id, abandoned.id);
-        assert!(!fixture.registered().await);
-
-        let reattached = turn(vec![]);
-        fixture.begin(&reattached).await;
+        let bytes = fixture.live_bytes().await.unwrap();
         assert!(
             fixture
-                .recover(Some(reattached.id))
+                .store
+                .load_all_turns(fixture.project, fixture.thread)
                 .await
                 .unwrap()
-                .is_none()
+                .is_empty(),
+            "owned, so not shown"
         );
-        assert!(fixture.live_bytes().await.is_none());
+
+        // Naming another turn lets go of nothing.
+        fixture
+            .store
+            .abandon_live_turn(fixture.project, fixture.thread, TurnId::new())
+            .await;
+        assert!(fixture.registered().await);
+
+        fixture
+            .store
+            .abandon_live_turn(fixture.project, fixture.thread, abandoned.id)
+            .await;
+        assert!(logs_contain("stopped without committing it"));
         assert!(!fixture.registered().await);
-        assert_eq!(fixture.begin(&reattached).await, LiveTurnOutcome::Begun);
+        assert_eq!(fixture.live_bytes().await.as_deref(), Some(bytes.as_str()));
+        let shown = fixture
+            .store
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, abandoned.id);
+        assert_eq!(shown[0].status.kind, TurnStatusKind::Interrupted);
+        assert_eq!(shown[0].items, vec![first]);
+
+        let recovered = fixture.recover().await.unwrap().unwrap();
+        assert_eq!(recovered.turn_id, abandoned.id);
+        assert!(fixture.live_bytes().await.is_none());
+    }
+
+    /// A claim whose forwarder died without letting go is stale by the time recovery runs: the
+    /// thread's one forwarder calls it while it owns no turn. The claim is released and the file
+    /// recovered like any other.
+    #[tokio::test]
+    #[traced_test]
+    async fn a_claim_left_by_a_writer_that_is_gone_is_recovered() {
+        let fixture = Fixture::new().await;
+        let first = message("one", Utc::now());
+        let abandoned = turn(vec![first.clone()]);
+        fixture.begin(&abandoned).await;
+        fixture.append(abandoned.id, 0, &first, &[]).await;
+
+        let recovered = fixture.recover().await.unwrap().unwrap();
+        assert!(logs_contain("still claimed by a writer that is gone"));
+        assert_eq!(recovered.turn_id, abandoned.id);
+        assert_eq!(recovered.items, 1);
+        assert!(!fixture.registered().await);
+        assert!(fixture.live_bytes().await.is_none());
     }
 
     /// An indexed turn whose payload never landed takes its live file as the payload; one whose
@@ -2975,13 +3018,13 @@ mod tests {
             .await
             .unwrap();
         tokio::fs::write(paths.live_turn(), &bytes).await.unwrap();
-        assert!(fixture.recover(None).await.is_err());
+        assert!(fixture.recover().await.is_err());
         assert_eq!(fixture.live_bytes().await.as_deref(), Some(bytes.as_str()));
 
         tokio::fs::remove_file(paths.turn_payload(turn.id))
             .await
             .unwrap();
-        assert!(fixture.recover(None).await.unwrap().is_none());
+        assert!(fixture.recover().await.unwrap().is_none());
         assert!(fixture.live_bytes().await.is_none());
         let items = fixture
             .store
@@ -2990,59 +3033,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(items.len(), 2, "the live file became the payload");
-    }
-
-    /// An entry left by a birth that found another turn's file in place names the re-attached
-    /// turn, but the file is the other turn's: re-attaching recovers that crashed turn instead of
-    /// discarding it.
-    #[tokio::test]
-    async fn a_reattach_never_discards_another_turns_file() {
-        let fixture = Fixture::new().await;
-        let crashed_turn = crashed(&fixture).await;
-        let reattached = turn(vec![]);
-        assert_eq!(fixture.begin(&reattached).await, LiveTurnOutcome::Failed);
-
-        let recovered = fixture.recover(Some(reattached.id)).await.unwrap().unwrap();
-        assert_eq!(recovered.turn_id, crashed_turn.id);
-        assert!(fixture.live_bytes().await.is_none());
-        assert!(fixture.paths().await.turn_payload(crashed_turn.id).exists());
-    }
-
-    /// If discarding a re-attached turn's file fails, the recovery fails and the caller blocks the
-    /// thread. The file is then nobody's: it reads as the interrupted turn it holds, and the next
-    /// turn start commits it.
-    #[tokio::test]
-    async fn a_failed_reattach_cleanup_fails_and_leaves_a_crashed_turn() {
-        use std::os::unix::fs::PermissionsExt;
-        let fixture = Fixture::new().await;
-        let first = message("one", Utc::now());
-        let reattached = turn(vec![first.clone()]);
-        fixture.begin(&reattached).await;
-        fixture.append(reattached.id, 0, &first, &[]).await;
-        let dir = fixture.paths().await.dir();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        if std::fs::write(dir.join("probe"), "").is_ok() {
-            // Running as root: permissions cannot make the unlink fail here.
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-            return;
-        }
-
-        let failed = fixture.recover(Some(reattached.id)).await;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(failed.is_err());
-        assert!(!fixture.registered().await);
-        let shown = fixture
-            .store
-            .load_all_turns(fixture.project, fixture.thread)
-            .await
-            .unwrap();
-        assert_eq!(shown.len(), 1);
-        assert_eq!(shown[0].id, reattached.id);
-        assert_eq!(shown[0].status.kind, TurnStatusKind::Interrupted);
-
-        let recovered = fixture.recover(None).await.unwrap().unwrap();
-        assert_eq!(recovered.turn_id, reattached.id);
-        assert!(fixture.live_bytes().await.is_none());
     }
 
     /// A live file left beside its committed turn is not a second turn: every read deduplicates
@@ -3344,7 +3334,7 @@ mod tests {
         assert_eq!(shown[0].items, expected);
         assert_eq!(shown[0].skipped_records, 0);
 
-        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        let recovered = fixture.recover().await.unwrap().unwrap();
         assert_eq!(recovered.turn_id, turn.id);
         assert_eq!(recovered.items, 3);
         let committed = fixture

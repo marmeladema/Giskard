@@ -164,10 +164,11 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   - **Clean stop.** On a stream end with a turn in flight, `handle_stream_error` (`:1288-1387`)
     synthesizes an `Interrupted` completion through the same path. A clean stop already persists
     the turn, so P1's target is the unclean one.
-  - **Exit without a commit.** `RuntimeAuthorityReplaced` and `EventPreparationFailed` exit the
-    forwarder without one. The owner is cleared (`OwnerExitOutcome::ClearFailed`,
-    `registry/thread.rs:219-226`), so a later forwarder can start on the same thread in the same
-    process. `PersistenceBlocked` retains the failure and blocks the thread.
+  - **Exit without a commit.** A requested detach (`Detached`) and a retired runtime
+    (`RuntimeAuthorityReplaced`) end the forwarder without one. The owner is cleared, so a later
+    forwarder can start on the same thread in the same process. `PersistenceBlocked` retains the
+    failure and blocks the thread. `ForwarderExitReason` documents every ending. A panic while
+    preparing an item no longer ends the forwarder: it costs that item.
 - **The model can change mid-turn, in two ways.** A turn's `TurnContext.model` is `Unknown` when the
   harness did not acknowledge a model at start.
   - **Giskard-started turns.** `record_turn_usage` adopts the model a `TurnUsageUpdated` names when
@@ -300,8 +301,9 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   ```
 
   The forwarder calls these through `ThreadMetadataService`:
-  - `recover_live_turn(project, thread, incoming: Option<TurnId>) ->
-    Result<Option<RecoveredTurn>, PersistError>` (D7)
+  - `recover_live_turn(project, thread) -> Result<Option<RecoveredTurn>, PersistError>` (D7)
+  - `abandon_live_turn(project, thread, turn_id)`: the forwarder is stopping without committing
+    the turn, and lets go of its file (D7)
   - `begin_live_turn(project, thread, turn_id, &UserInput, &TurnModel, TurnMode, started_at) ->
     LiveTurnOutcome`
   - `append_live_item(project, thread, turn_id, index, &Item, &[CapturedDiffRecord])`
@@ -379,8 +381,8 @@ one property the milestone exists to deliver: finishing a turn is a rename.
     the next write starts on a new line, as an amendment does. Logged at `warn` (`action =
     "append_live_item"` / `"append_live_usage"`), then at `debug` while the failures continue.
   - **Nothing deletes.** Apart from the husk of a failed birth, the writer never removes a live
-    file. What recovery removes is listed in D7: a birth that never finished, a leftover whose
-    turn is already committed, and the file of a turn being re-attached.
+    file. What recovery removes is listed in D7: a birth that never finished, and a leftover
+    whose turn is already committed. Neither holds a turn that is not saved elsewhere.
 
   Birth and appends happen after the harness has the prompt, so they stay best effort. A commit
   whose live file cannot be finished fails where the whole-file write of 1.106 might, rarely, have
@@ -431,9 +433,9 @@ one property the milestone exists to deliver: finishing a turn is a rename.
     tokens are never counted twice and the sweep sees only the index.
   - Public `load_all_turns` appends the turn; `load_all_turns_unlocked` and its cache stay
     index-only. This also puts the id in a starting forwarder's `seen_turn_ids`, so a replayed event
-    for the crashed turn takes the late path instead of attaching it as a new turn. A file that
-    becomes unowned while a forwarder runs (an abandoned writer, below) is not in that set, so
-    recovery inserts the recovered id into the calling forwarder's `seen_turn_ids`.
+    for the crashed turn takes the late path instead of attaching it as a new turn. A claim that
+    was still registered when the forwarder started hid its turn from that read, so recovery also
+    inserts the recovered id into the calling forwarder's `seen_turn_ids`.
   - One helper resolves a turn's payload path: `turns/<id>.jsonl` first, else `live.jsonl` when its
     header names that turn, including when the committed path is occupied by something
     unreadable. A live payload's `status` record is ignored, so a process that died between the
@@ -448,16 +450,18 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   `debug`, and left for recovery. The browser receives an ordinary `Interrupted`
   `WireTurn`, so neither the wire nor `app.js` changes.
 
+  **One kind of leftover file.** A forwarder that stops without committing its turn (detached,
+  or its runtime retired) calls `abandon_live_turn` on its way out: the claim goes and the file
+  stays. With no writer it is exactly what a process crash leaves, so there is nothing to tell
+  apart: it reads as interrupted at once and the next recovery commits it. A forwarder whose
+  commit failed keeps its claim, since that turn is still shown from memory. If the harness keeps
+  working on a turn after its forwarder stopped, a later forwarder does not pick the turn up
+  again: it knows the turn as saved, so those events are late ones for a persisted turn.
+
   **Commit (the only trigger).** `recover_live_turn` runs under the thread lock. It is called only
-  while the calling forwarder owns no turn, so any entry it finds belongs to a forwarder that exited
-  without committing (Facts):
-  1. An entry for a turn other than `incoming` is dropped, and its file is treated as crashed. An
-     entry for `incoming` itself, an external re-attach of the same turn, discards the file and
-     returns: the new forwarder's `CurrentTurnItems` restarts at index 0, and continuing the file
-     would collide slots. A late append from the old forwarder hits D4's mismatch rule. If that
-     delete fails, the recovery fails and the entry is not put back: the external attach that
-     asked blocks the thread, and the file, now unowned, reads as the interrupted turn it holds
-     until the thread's next turn start commits it.
+  by the thread's one forwarder, while it owns no turn:
+  1. A claim still registered is one whose forwarder died without letting go. It is released,
+     logged at `warn`, and its file is recovered like any other.
   2. No file: done. If the index already names its turn and its committed payload is readable, the
      file is a leftover: delete it, log at `warn`, done. If the payload is missing, the live file is
      the only copy and is moved into its place. If it is unreadable, the live file stays and the
@@ -496,7 +500,7 @@ one property the milestone exists to deliver: finishing a turn is a rename.
     existing `turn_persistence_blocked` code and naming the path. The harness never sees the prompt,
     the crashed turn stays visible, and the next send retries.
   - **External turns** (sub-agent, orphan, discovered): in `attach_to_turn`'s external branch,
-    before `reserve_turn`, with `incoming = Some(turn)`. These turns are already running and cannot
+    before `reserve_turn`. These turns are already running and cannot
     be refused, so failure logs at `error`, publishes `turn_persistence_blocked`, and returns
     `Err(ForwarderExitReason::PersistenceBlocked)`. That is the existing path that blocks the thread.
 
@@ -520,11 +524,6 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   The mutex is held only for a lookup and an `open`, never while a file is read or written. Results
   are deduplicated by turn id against the index. A read inside recovery's rename-to-index window can
   miss the turn once: the same window any commit has today between payload and index.
-
-  **An abandoned writer hides its turn until the next turn.** Its entry is still registered, so the
-  read view does not show that turn until the next turn start recovers it (step 1). The thread was
-  mid-turn when its forwarder died, and the live transcript went with the runtime, so the turn
-  disappears from view until then. That is no worse than today, where it is lost outright.
 
 - **D8. Operator surface.** A new `PersistStore::live_turn_files()` lists every `live.jsonl` with its
   turn id and item count, using the same non-migrating reads `validate_all` uses. `validate` prints
@@ -678,7 +677,8 @@ one property the milestone exists to deliver: finishing a turn is a rename.
       file's birth.
     - A file with an incomplete prologue is deleted, and the new turn proceeds. One with format 2 is
       left in place and the recovery fails.
-    - An entry for another turn is recovered, and an entry for `incoming` is discarded.
+    - A turn its forwarder let go of reads as interrupted at once and is recovered; a claim still
+      registered is released and its file recovered.
     - A rename-to-index failure renames the file back.
     - A failing recovery (a directory where `turns/<id>.jsonl` must go) returns an error and leaves
       the file readable.
@@ -738,8 +738,9 @@ carrying the thread and a message naming the path. It maps to the existing
     - A send whose recovery fails is rejected before the fake harness sees `start_turn`, and the
       next send after the obstruction is cleared succeeds.
     - The same failure on an external turn exits with `PersistenceBlocked`.
-  - **Abandoned writer.** A forwarder that exits with `RuntimeAuthorityReplaced` leaves an entry,
-    and the next forwarder's first send recovers that turn.
+  - **A forwarder that stops mid-turn.** One that exits with `RuntimeAuthorityReplaced`, or is
+    detached, lets go of its file: the turn reads as interrupted, the next forwarder's first send
+    commits it, and later events for it are late ones.
 
 ### G. `crates/giskard-persist/src/bin/giskard_admin.rs` (+20)
 

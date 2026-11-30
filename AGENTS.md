@@ -148,7 +148,9 @@ Cargo workspace with 9 crates under `crates/`:
   and renamed into place before its index record. Neither a live file's writer nor its commit ever
   deletes a file that holds a turn, or replaces it by a whole write: it is completed and moved, or
   left in place for recovery. Recovery alone removes a live file, in the cases the spec lists
-  (LF6) and when a turn is re-attached.
+  (LF6), none of which holds a turn that is not saved elsewhere. A forwarder that stops without
+  committing its turn lets go of the file, so a live file with no writer is one case however its
+  writer stopped.
 - Every on-disk format states its own version in the file it governs (the `history.jsonl` header for
   the layout, each payload header for that turn). Unknown `kind` values are skipped with a warning;
   a newer payload format fails that turn only; a newer history format fails the thread.

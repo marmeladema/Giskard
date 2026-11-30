@@ -667,9 +667,13 @@ fn external_turn_defaults(
 /// |---|---|---|---|
 /// | `StreamEndedRecovered` | The harness's event stream ended mid-turn | Committed as interrupted | Unloaded; reopening starts a new forwarder |
 /// | `StreamEndedWithoutTurn` | The stream ended with no turn in flight | None | Same |
-/// | `Detached` | The owner was asked to detach: the thread or its project is being deleted or released | Not committed | Same |
-/// | `RuntimeAuthorityReplaced` | The thread's runtime state was retired under the forwarder | Not committed | Same |
-/// | `PersistenceBlocked` | The turn's commit failed, or a crashed turn could not be recovered before an external one | Kept in memory and in its live file | Blocked until restart: the failed owner is retained |
+/// | `Detached` | The owner was asked to detach: the thread or its project is being deleted or released | Not committed; its live file is let go of | Same |
+/// | `RuntimeAuthorityReplaced` | The thread's runtime state was retired under the forwarder | Not committed; its live file is let go of | Same |
+/// | `PersistenceBlocked` | The turn's commit failed, or a crashed turn could not be recovered before an external one | Kept in memory, and its live file stays claimed | Blocked until restart: the failed owner is retained |
+///
+/// A live file that is let go of has no writer, exactly like one a process crash leaves, so a turn
+/// a forwarder stopped inside and a turn the process died inside are one case: it reads as
+/// interrupted and the thread's next recovery commits it (spec LF5, LF6).
 ///
 /// What follows an exit is decided by `ThreadCoordinator::owner_exited` (`registry/thread.rs`) from
 /// this reason and the owner's phase: a requested detach clears the owner and wakes its waiters,
@@ -1068,7 +1072,7 @@ impl ThreadEventForwarder {
         }
         // A crashed turn's live file has to be committed before a new one can be born, and before
         // the harness sees the prompt: past this point the turn can no longer be refused.
-        if let Err(error) = self.recover_crashed_turn(None).await {
+        if let Err(error) = self.recover_crashed_turn().await {
             reject(
                 intent,
                 HarnessError::TurnRecoveryBlocked {
@@ -1242,6 +1246,19 @@ impl ThreadEventForwarder {
     async fn finish(&mut self, exit_reason: ForwarderExitReason) -> ForwarderExitReason {
         let thread_id = self.thread_id();
         let project_id = self.binding.project_id;
+        // A turn still owned here was not committed and never will be by this forwarder, so it
+        // lets go of the turn's live file. With no writer the file is what a crash leaves: the
+        // turn reads as interrupted and the thread's next recovery commits it. A failed commit
+        // is the exception: that turn stays shown from memory, and its file stays claimed so
+        // it is not shown a second time.
+        if exit_reason != ForwarderExitReason::PersistenceBlocked
+            && let Some(turn) = self.turn.owned_turn
+        {
+            self.services
+                .thread_metadata
+                .abandon_live_turn(project_id, thread_id, turn)
+                .await;
+        }
         // Closing first makes the cancellation fence cover every sender clone: intents already
         // queued are rejected below, while blocked and future sends fail at the sender boundary.
         self.intents.close();
@@ -1969,7 +1986,7 @@ impl ThreadEventForwarder {
                 .flatten();
             // An external turn is already running in the harness, so it cannot be refused: if the
             // thread's crashed turn cannot be committed first, the thread is blocked instead.
-            if let Err(error) = self.recover_crashed_turn(Some(turn)).await {
+            if let Err(error) = self.recover_crashed_turn().await {
                 error!(%project_id, %thread_id, %turn, %error,
                     "cannot recover the thread's interrupted turn before an external turn; blocking the thread");
                 self.services
@@ -2210,19 +2227,15 @@ impl ThreadEventForwarder {
     /// Commit the thread's crashed live turn, if it has one, before a new turn starts (spec LF6).
     ///
     /// Credits the recovered usage to the project and global ledgers, as a commit does, and marks
-    /// the turn persisted so a replayed event for it takes the late path. `incoming` is the turn
-    /// about to attach, so an external turn being re-attached discards its own earlier file. An
-    /// error means the file is still in place and the new turn must not start.
-    async fn recover_crashed_turn(
-        &mut self,
-        incoming: Option<TurnId>,
-    ) -> Result<(), giskard_persist::PersistError> {
+    /// the turn persisted so a replayed event for it takes the late path. An error means the
+    /// file is still in place and the new turn must not start.
+    async fn recover_crashed_turn(&mut self) -> Result<(), giskard_persist::PersistError> {
         let project_id = self.binding.project_id;
         let thread_id = self.thread_id();
         let recovered = match self
             .services
             .thread_metadata
-            .recover_live_turn(project_id, thread_id, incoming)
+            .recover_live_turn(project_id, thread_id)
             .await
         {
             Ok(Some(recovered)) => recovered,
@@ -7541,8 +7554,10 @@ mod tests {
         assert_eq!(saved[0].items[0].id, item_id);
     }
 
+    /// A forwarder detached in the middle of a turn does not commit it, and a replacement does
+    /// not pick it up again: the turn is saved as interrupted with what the first one recorded.
     #[tokio::test]
-    async fn replacement_forwarder_persists_events_sent_while_no_forwarder_ran() {
+    async fn a_turn_its_forwarder_was_detached_from_is_saved_as_interrupted() {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = Arc::new(PersistStore::new(tmp.path().to_path_buf()));
         let project_id = ProjectId::new();
@@ -7652,8 +7667,29 @@ mod tests {
         }
         response.await.unwrap();
 
-        assert!(log.append(completed_item("during-gap")));
+        // The detached forwarder let go of the turn's live file: with no writer the turn reads
+        // as interrupted at once, holding what was recorded, and nothing has been committed yet.
+        let live = live_turn_path(&store, project_id, thread_id);
+        assert!(live.exists());
+        let shown = store.load_all_turns(project_id, thread_id).await.unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, turn);
+        assert_eq!(shown[0].status.kind, TurnStatusKind::Interrupted);
+        assert_eq!(shown[0].items.len(), 1);
+        assert_eq!(shown[0].items[0].harness_item_id, "before");
+        assert!(
+            store
+                .load_turn_records(project_id, thread_id)
+                .await
+                .unwrap()
+                .len()
+                == 1
+        );
 
+        // The harness kept going. A replacement forwarder receives what was sent meanwhile, since
+        // the log retains it, but the turn is one it already knows as saved: those events are
+        // late ones for a persisted turn, never a second attach of it.
+        assert!(log.append(completed_item("during-gap")));
         let (_second_forwarder, _runtime, _coordinator, _authority) =
             spawn_forwarder_handle_with_runtime(
                 thread_id,
@@ -7664,7 +7700,7 @@ mod tests {
                 ledger,
                 model,
                 "second",
-                Some(turn),
+                None,
             );
         assert!(log.append(AgentEvent::TurnCompleted {
             thread: thread_id,
@@ -7676,17 +7712,102 @@ mod tests {
             },
         }));
 
-        wait_for_turn_count(&store, project_id, thread_id, 1).await;
+        // The replacement's admitted intent commits the interrupted turn first.
+        tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            while live.exists() {
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the interrupted turn is committed when the next turn is admitted");
         let saved = store.load_all_turns(project_id, thread_id).await.unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, turn);
+        assert_eq!(saved[0].status.kind, TurnStatusKind::Interrupted);
         let item_ids: Vec<&str> = saved[0]
             .items
             .iter()
             .map(|item| item.harness_item_id.as_str())
             .collect();
+        assert_eq!(item_ids, vec!["before"]);
+    }
+
+    /// The event log keeps what is appended while no forwarder reads it, so a replacement
+    /// forwarder starts where the previous one stopped: a turn that begins in the gap is
+    /// attached and persisted whole.
+    #[tokio::test]
+    async fn a_replacement_forwarder_persists_a_turn_that_began_while_no_forwarder_ran() {
+        let (_tmp, store, project_id, thread_id, model) = usage_forwarder_fixture().await;
+        let log = Arc::new(EventLog::new());
+        let hub = Arc::new(Hub::new());
+        let ledger = ledger::spawn(store.clone());
+        let (first_forwarder, runtime, coordinator, authority) =
+            spawn_forwarder_handle_with_runtime(
+                thread_id,
+                project_id,
+                AgentEventStream::new(log.reader()),
+                hub.clone(),
+                store.clone(),
+                ledger.clone(),
+                model.clone(),
+                "first",
+                None,
+            );
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+            while !runtime.has_active_turn(&authority) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let _ = coordinator.request_detach(reply).await;
+        first_forwarder.await.unwrap();
+        let outcome = coordinator
+            .owner_exited(ForwarderExitReason::Detached)
+            .await;
+        if let super::thread::OwnerExitOutcome::Detached(waiters) = outcome {
+            for waiter in waiters {
+                let _ = waiter.send(());
+            }
+        }
+        response.await.unwrap();
         assert!(
-            item_ids.contains(&"during-gap"),
-            "an event sent while no forwarder ran must reach the replacement; persisted items: {item_ids:?}"
+            !live_turn_path(&store, project_id, thread_id).exists(),
+            "no turn was in flight, so there is no file to let go of"
         );
+
+        let turn = TurnId::new();
+        let mut events = turn_events(thread_id, turn, "gap", "during-gap", TokenUsage::new(1, 1));
+        let completed = events.pop().unwrap();
+        for event in events {
+            assert!(log.append(event));
+        }
+        let (_second_forwarder, _runtime, _coordinator, _authority) =
+            spawn_forwarder_handle_with_runtime(
+                thread_id,
+                project_id,
+                AgentEventStream::new(log.reader()),
+                hub,
+                store.clone(),
+                ledger,
+                model,
+                "second",
+                None,
+            );
+        assert!(log.append(completed));
+
+        wait_for_turn_count(&store, project_id, thread_id, 1).await;
+        let saved = store.load_all_turns(project_id, thread_id).await.unwrap();
+        assert_eq!(saved[0].id, turn);
+        assert_eq!(saved[0].status.kind, TurnStatusKind::Completed);
+        let item_ids: Vec<&str> = saved[0]
+            .items
+            .iter()
+            .map(|item| item.harness_item_id.as_str())
+            .collect();
+        assert_eq!(item_ids, vec!["user_gap", "agent_during-gap"]);
     }
 
     async fn wait_for_turn_count(
