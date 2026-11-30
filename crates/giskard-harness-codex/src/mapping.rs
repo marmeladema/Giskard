@@ -12,7 +12,7 @@ use giskard_core::approval::{ApprovalDecision, ApprovalKind, ApprovalMetadata, A
 use giskard_core::diff::{DiffHunk, DiffLine, FileDiff};
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ApprovalId, ItemId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::ids::{ApprovalId, InputId, ItemId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::item::{
     CommandExecutionStart, FileChangeEntry, FileChangeKind, Item, ItemDelta, ItemKind, ItemPayload,
     ItemStart, SubagentAction, SubagentLink, SubagentStatus, ToolCallStart, command_description,
@@ -2767,6 +2767,26 @@ fn map_thread_item_start(
     (thread_item_id(item), kind, command, tool)
 }
 
+/// The input id a `UserMessage` echoes as `clientId`: the `clientUserMessageId` Giskard sent with
+/// `turn/start` or `turn/steer` (spec IN4). Absent for input Giskard did not submit (a synthetic
+/// prompt, another client's turn). One that does not parse as an id Giskard mints was set by
+/// another client, so it is not ours and is left out.
+fn echoed_input_id(client_id: Option<&str>, harness_item_id: &str) -> Option<InputId> {
+    let client_id = client_id?;
+    match client_id.parse::<InputId>() {
+        Ok(input_id) => Some(input_id),
+        Err(error) => {
+            debug!(
+                harness_item_id,
+                client_id,
+                %error,
+                "user message echoes a clientId that is not a Giskard input id; leaving it out"
+            );
+            None
+        }
+    }
+}
+
 fn map_thread_item_complete(
     item: &codex_codes::ThreadItem,
     id: ItemId,
@@ -2774,7 +2794,9 @@ fn map_thread_item_complete(
     completed_at_ms: i64,
 ) -> Item {
     let payload = match item {
-        codex_codes::ThreadItem::UserMessage { content, .. } => {
+        codex_codes::ThreadItem::UserMessage {
+            content, client_id, ..
+        } => {
             let text = content
                 .iter()
                 .filter_map(|c| match c {
@@ -2785,7 +2807,7 @@ fn map_thread_item_complete(
                 .join("\n");
             ItemPayload::UserMessage {
                 text,
-                input_id: None,
+                input_id: echoed_input_id(client_id.as_deref(), &harness_item_id),
             }
         }
         codex_codes::ThreadItem::AgentMessage { text, .. } => {
@@ -4395,6 +4417,42 @@ mod tests {
                 .pending_server_request(&ServerRequestId("42".into()))
                 .is_err()
         );
+    }
+
+    /// The `clientId` Codex echoes on a `UserMessage` is the input id Giskard sent as
+    /// `clientUserMessageId` (spec IN4); absent, it is `None`, and one in another client's scheme
+    /// is not ours.
+    #[test]
+    #[traced_test]
+    fn a_user_message_carries_the_client_id_codex_echoes() {
+        let echoed = |client_id: Option<&str>| {
+            let mut mapper = CodexMapper::new(PathBuf::from("/tmp"));
+            let mut item = serde_json::json!({
+                "type": "userMessage",
+                "id": "um1",
+                "content": [{ "type": "text", "text": "fix the bug" }],
+            });
+            if let Some(client_id) = client_id {
+                item["clientId"] = serde_json::json!(client_id);
+            }
+            match mapper.map_notification(&completed_item(item), ThreadId::new()) {
+                Some(AgentEvent::ItemCompleted { item, .. }) => match item.payload {
+                    ItemPayload::UserMessage { text, input_id } => {
+                        assert_eq!(text, "fix the bug");
+                        input_id
+                    }
+                    other => panic!("expected a user message, got {other:?}"),
+                },
+                other => panic!("expected an item completion, got {other:?}"),
+            }
+        };
+
+        let ours = InputId::new();
+        assert_eq!(echoed(Some(&ours.to_string())), Some(ours));
+        assert_eq!(echoed(None), None);
+        assert!(!logs_contain("not a Giskard input id"));
+        assert_eq!(echoed(Some("tui-7")), None);
+        assert!(logs_contain("not a Giskard input id"));
     }
 
     #[test]

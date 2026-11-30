@@ -106,6 +106,7 @@ substitute one category for the other.
 | `TurnId` | Giskard | Durable Giskard turn | Yes | Identifies a turn in events and history |
 | Codex `turnId` | Codex | Native Codex turn | Indirectly, through the mapped `TurnId` | Correlates native turn events |
 | `ItemId` | Giskard | One logical transcript item | Yes | Correlates item start, deltas, completion, and UI state |
+| `InputId` | Giskard server | One submitted prompt or steer | Yes, in the turn payload (incidentally) | Sent as `turn/start` / `turn/steer` `clientUserMessageId`; read back from the `UserMessage` item's `clientId` so the browser knows which send an echo answers |
 | Codex item `id` / tool `call_id` | Codex | One item lifecycle in its originating turn | Yes, as `harness_item_id` | Correlates native item events |
 | Unified-exec `processId` | Codex | Loaded Codex thread session | Stored in command metadata, but live only in Codex memory | Controls an agent command process |
 | `write_stdin.session_id` | Codex tool schema | Same lifetime as unified-exec `processId` | No additional value | Model-facing name for the unified-exec process ID |
@@ -220,6 +221,13 @@ Reusing `call_7` in another turn or thread produces another Giskard `ItemId`.
 Some Codex notifications carry an item ID without producing a visible Giskard
 item. The mapper may seed the scoped item registry from those notifications so
 that later deltas and completion still resolve to the same `ItemId`.
+
+A `userMessage` item's `clientId` is the `clientUserMessageId` Giskard sent with the `turn/start`
+or `turn/steer` that submitted it, and becomes the Giskard `UserMessage` payload's `input_id`
+(spec IN4). Codex echoes it on `item/started` and `item/completed`; only the completion carries a
+payload, so only it is read. A missing `clientId` (a synthetic prompt, another client's turn) maps
+to no id, and one that does not parse as a Giskard input id (another client's id scheme) is left
+out with a `debug` line naming the item.
 
 A `functionCallOutput` item is mapped to a Giskard `ToolCall`. Codex emits it for a tool result the
 client supplied on `turn/start`, so the item carries the tool name, its optional namespace, and the
@@ -413,6 +421,10 @@ Cleanup failures are logged but do not replace the turn result. Giskard omits
 raw attachment bytes from persisted history and the parsed in-memory history
 cache.
 
+Appending the upload paths builds a new `UserInput`, so the input id sent as
+`clientUserMessageId` is read from the input Giskard submitted, not from the
+rewritten one; the prompt's echo carries it either way.
+
 ## Turn steering
 
 The adapter advertises `turn_steering` and sends text-only steering input through `turn/steer`.
@@ -424,6 +436,8 @@ turn's Codex-native ID, sends the native ID as `expectedTurnId`, and requires th
 it exactly. A missing, completed, or stale turn, a missing native mapping, a response mismatch, and
 a timeout all fail the steering request without changing the active turn or its mapper state.
 Steering does not apply turn overrides or upload attachments and does not create another turn.
+The steer's input id is sent as `clientUserMessageId`, so its `userMessage` echo carries it back as
+`clientId`; the pending request keeps it for its settlement logs.
 
 Harness shutdown is completion-based: every caller waits until the single worker has cleaned active
 turn uploads and closed the Codex transport. Transport shutdown is bounded; on timeout the adapter
@@ -434,7 +448,8 @@ not cancel worker teardown.
 
 ## Permission presets
 
-Giskard sends Codex `turn/start` overrides for every turn. Plan/Build mode maps
+Giskard sends Codex `turn/start` overrides for every turn, together with the prompt's
+`clientUserMessageId` when the input has an id. Plan/Build mode maps
 only to Codex collaboration mode (`plan` or `default`); it does not select the
 sandbox. The thread permission preset selects Codex's built-in permission
 profile and permission preset:
@@ -592,10 +607,17 @@ Codex's metrics bucket an unlisted originator as `other`. Codex stores the origi
 thread and a resume keeps the stored one, so threads created under an earlier name keep reporting
 it. `clientInfo.title` (`Giskard`) is accepted and discarded by Codex.
 
-## Version, for `/models` discovery
+## Version: the minimum, and `/models` discovery
 
 `initialize` answers with a `user_agent` like `codex_cli_rs/0.58.0 (Linux …) …`. The adapter keeps
 the version out of it and reports it as `client_version()`.
+
+The adapter needs Codex **0.136.0** or later (`MIN_CODEX_VERSION`), the first release that echoes
+`clientUserMessageId` as the `UserMessage` item's `clientId` (codex #24653). Without that echo the
+browser cannot confirm which of its sends an item answers, so an older Codex, or one whose user
+agent yields no version, is refused at the handshake with a `Spawn` error naming both versions.
+The check reads the version with its pre-release suffix dropped, so `0.136.0-alpha.N` passes; a
+pre-release that old is not a supported install.
 
 This is the only place the running Codex states its own version over the protocol. It is not used
 verbatim: the user agent carries the full `CARGO_PKG_VERSION`, while Codex's own
@@ -607,7 +629,6 @@ way it would answer Codex. Codex asks for that catalog whenever the provider use
 Codex's own backend; the metadata never reaches Giskard through `model/list`, which carries no
 context window at all — hence fetching it directly.
 
-A user agent that does not parse yields `None`, and the parameter is omitted rather than guessed.
 
 The same version doubles as a protocol-drift signal. `codex-codes` publishes the Codex release its
 own suite was last run against as `version::tested_cli_version()`, and the adapter warns once per
@@ -765,6 +786,10 @@ share the same browser-facing generic server-request and MCP approval behavior.
 - [`src/uploads.rs`](src/uploads.rs) owns attachment upload preparation and cleanup.
 - [`src/lib.rs`](src/lib.rs) owns the public harness handle, timeouts, and process termination calls.
 - Mapper tests assert same-lifecycle stability, cross-turn and cross-thread
-  separation, and independent running commands when Codex reuses an item ID.
+  separation, and independent running commands when Codex reuses an item ID, and that a
+  `userMessage`'s `clientId` becomes its input id (present, absent, another client's).
+- Worker tests assert that `turn/start` (including the upload-rewritten path) and `turn/steer`
+  carry the input id as `clientUserMessageId`, and that the handshake refuses a Codex older than
+  the minimum or one without a readable version.
 - Worker tests assert background-terminal and `command/exec` termination routing
   and verify that process termination never falls back to turn interruption.

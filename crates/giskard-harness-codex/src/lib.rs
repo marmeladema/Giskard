@@ -202,6 +202,8 @@ struct PendingSteer {
     response: oneshot::Sender<Result<(), HarnessError>>,
     thread: ThreadHandle,
     expected_turn: TurnId,
+    /// The steer's id, sent as `clientUserMessageId`; kept for the settlement logs.
+    input_id: InputId,
     native_turn_id: String,
     started_at: Instant,
     request: PendingSteerFuture,
@@ -257,6 +259,7 @@ enum ControlCommand {
     SteerTurn {
         thread: ThreadHandle,
         expected_turn: TurnId,
+        input_id: InputId,
         text: String,
         response: oneshot::Sender<Result<(), HarnessError>>,
     },
@@ -749,17 +752,51 @@ async fn start_codex_client(
         .send_notification(codex_codes::protocol::methods::INITIALIZED)
         .await
         .map_err(|e| HarnessError::Spawn(e.to_string()))?;
-    let version = codex_version_from_user_agent(&response.user_agent);
-    match version.as_deref() {
-        Some(version) => warn_if_codex_is_newer_than_tested(version),
-        None => warn!(
-            user_agent = %response.user_agent,
-            action = "start_codex_client",
-            "could not read a Codex version out of the app-server user agent; \
-             /models discovery will not identify a client version"
-        ),
+    let version = check_codex_version(&response.user_agent)?;
+    warn_if_codex_is_newer_than_tested(&version);
+    Ok((client, Some(version)))
+}
+
+/// The oldest Codex release the adapter runs: the first that echoes `clientUserMessageId` back as
+/// the `UserMessage` item's `clientId` (codex #24653). Without that echo the browser cannot
+/// confirm which of its sends an item answers (spec IN4), so an older Codex is refused at the
+/// handshake rather than half-supported.
+const MIN_CODEX_VERSION: &str = "0.136.0";
+
+/// Read the running Codex's version out of its `initialize` user agent and refuse one older than
+/// [`MIN_CODEX_VERSION`], or one whose version cannot be read.
+///
+/// The comparison uses the version with any pre-release suffix dropped (see
+/// [`codex_version_from_user_agent`]), so `0.136.0-alpha.1` passes. That is accepted: a
+/// pre-release that old is not a supported install, and the cost would be pending rows in the
+/// browser, never a wrong match.
+fn check_codex_version(user_agent: &str) -> Result<String, HarnessError> {
+    let version = codex_version_from_user_agent(user_agent);
+    let supported = version
+        .as_deref()
+        .is_some_and(|version| !version_is_newer(MIN_CODEX_VERSION, version));
+    match version {
+        Some(version) if supported => Ok(version),
+        version => {
+            warn!(
+                action = "start_codex_client",
+                user_agent,
+                codex_version = display_opt(version.as_deref()),
+                minimum = MIN_CODEX_VERSION,
+                "refusing a Codex release older than the supported minimum"
+            );
+            Err(HarnessError::Spawn(match version {
+                Some(version) => format!(
+                    "Codex {version} is not supported; Giskard needs Codex \
+                     {MIN_CODEX_VERSION} or later"
+                ),
+                None => format!(
+                    "could not read a Codex version out of the app-server user agent \
+                     {user_agent:?}; Giskard needs Codex {MIN_CODEX_VERSION} or later"
+                ),
+            }))
+        }
     }
-    Ok((client, version))
 }
 
 /// Warn when the running Codex CLI is newer than the release the `codex-codes` bindings were last
@@ -1207,7 +1244,7 @@ impl AgentHarness for CodexHarness {
         &self,
         thread: &ThreadHandle,
         expected_turn: TurnId,
-        _input_id: InputId,
+        input_id: InputId,
         text: String,
     ) -> Result<(), HarnessError> {
         let (tx, rx) = oneshot::channel();
@@ -1216,6 +1253,7 @@ impl AgentHarness for CodexHarness {
             ControlCommand::SteerTurn {
                 thread: thread.clone(),
                 expected_turn,
+                input_id,
                 text,
                 response: tx,
             },
@@ -1704,7 +1742,14 @@ async fn handle_start_turn(
     writable_roots: &[PathBuf],
 ) -> Result<StartedTurn, HarnessError> {
     let prepared = prepare_user_input_for_codex_uploads(client, thread, input).await?;
-    let params = match build_turn_start_params(thread, &prepared.input, overrides, writable_roots) {
+    // The upload rewrite builds a new input, so the id is read from the one Giskard submitted.
+    let params = match build_turn_start_params(
+        thread,
+        &prepared.input,
+        input.input_id(),
+        overrides,
+        writable_roots,
+    ) {
         Ok(params) => params,
         Err(error) => {
             cleanup_codex_upload_dir(client, thread, prepared.upload_dir.as_ref()).await;
@@ -1744,9 +1789,13 @@ async fn handle_start_turn(
         }
     }
 }
+/// `input_id` is the id of the input Giskard submitted, sent as `clientUserMessageId` so Codex
+/// echoes it as the `UserMessage` item's `clientId` (spec IN4). It is passed apart from `input`
+/// because `input` may be the upload-rewritten copy.
 fn build_turn_start_params(
     thread: &ThreadHandle,
     input: &UserInput,
+    input_id: Option<InputId>,
     overrides: &TurnOverrides,
     configured_writable_roots: &[PathBuf],
 ) -> Result<serde_json::Value, HarnessError> {
@@ -1772,6 +1821,13 @@ fn build_turn_start_params(
             "turn/start params must serialize as an object".into(),
         ));
     };
+
+    if let Some(input_id) = input_id {
+        map.insert(
+            "clientUserMessageId".into(),
+            serde_json::json!(input_id.to_string()),
+        );
+    }
 
     if overrides.permission_preset == PermissionPreset::AutoApprove {
         map.insert(
@@ -2219,16 +2275,17 @@ fn start_steer_request(
     client: &mut dyn CodexTransport,
     thread: &ThreadHandle,
     native_turn_id: &str,
+    input_id: InputId,
     text: &str,
 ) -> Result<PendingSteerFuture, HarnessError> {
     let params = codex_codes::TurnSteerParams {
         thread_id: thread.harness_thread_id.clone(),
         expected_turn_id: native_turn_id.to_owned(),
+        client_user_message_id: Some(input_id.to_string()),
         input: vec![codex_codes::UserInput::Text {
             text: text.to_owned(),
             text_elements: None,
         }],
-        ..Default::default()
     };
     let params =
         serde_json::to_value(params).map_err(|error| HarnessError::Protocol(error.to_string()))?;
@@ -2800,6 +2857,7 @@ mod tests {
     use std::collections::HashSet;
     use tokio::sync::Mutex;
     use tokio::time::timeout;
+    use tracing_test::traced_test;
 
     fn test_thread() -> ThreadHandle {
         ThreadHandle::opened(
@@ -3419,6 +3477,8 @@ mod tests {
                 data_base64: "aW1hZ2U=".into(),
             }],
         );
+        let input_id = InputId::new();
+        let input = input.with_input_id(input_id);
 
         handle_start_turn(
             &mut transport,
@@ -3444,6 +3504,10 @@ mod tests {
             requests[0].params["input"][1]["url"],
             "data:image/png;base64,aW1hZ2U="
         );
+        assert_eq!(
+            requests[0].params["clientUserMessageId"],
+            input_id.to_string()
+        );
     }
 
     #[tokio::test]
@@ -3461,6 +3525,9 @@ mod tests {
                 data_base64: "ZmlsZQ==".into(),
             }],
         );
+        // The upload rewrite builds a new input; the id must come from the one submitted.
+        let input_id = InputId::new();
+        let input = input.with_input_id(input_id);
 
         let started = handle_start_turn(
             &mut transport,
@@ -3503,6 +3570,10 @@ mod tests {
         );
         assert!(turn_text.contains("notes.pdf: "));
         assert!(turn_text.contains(upload_path));
+        assert_eq!(
+            requests[2].params["clientUserMessageId"],
+            input_id.to_string()
+        );
         assert_eq!(requests[3].params["path"], requests[0].params["path"]);
         assert_eq!(requests[3].params["recursive"], true);
         assert_eq!(requests[3].params["force"], true);
@@ -3757,10 +3828,11 @@ mod tests {
             .await
             .unwrap();
         let native_turn = controller.started_turns().await[0].native_turn_id.clone();
+        let input_id = InputId::new();
 
         timeout(
             Duration::from_secs(1),
-            harness.steer_turn(&thread, turn, InputId::new(), "additional direction".into()),
+            harness.steer_turn(&thread, turn, input_id, "additional direction".into()),
         )
         .await
         .expect("steering must be serviced while the turn is active")
@@ -3777,6 +3849,7 @@ mod tests {
             steer.params["input"],
             json!([{ "type": "text", "text": "additional direction" }])
         );
+        assert_eq!(steer.params["clientUserMessageId"], input_id.to_string());
 
         harness
             .steer_turn(&thread, turn, InputId::new(), "one more detail".into())
@@ -6111,6 +6184,43 @@ mod tests {
         }
     }
 
+    /// A Codex older than the first release that echoes `clientUserMessageId`, or one whose version
+    /// cannot be read, is refused at the handshake, naming both versions (spec IN4).
+    #[test]
+    #[traced_test]
+    fn a_codex_older_than_the_minimum_or_unversioned_is_refused() {
+        assert_eq!(
+            check_codex_version("codex_cli_rs/0.136.0 (Linux)").unwrap(),
+            "0.136.0"
+        );
+        assert_eq!(
+            check_codex_version("codex_cli_rs/0.172.0 (Linux)").unwrap(),
+            "0.172.0"
+        );
+        // A pre-release reads as its whole version; accepted (see `check_codex_version`).
+        assert!(check_codex_version("codex_cli_rs/0.136.0-alpha.2 (Linux)").is_ok());
+        assert!(!logs_contain("refusing a Codex release"));
+
+        let HarnessError::Spawn(old) = check_codex_version("codex_cli_rs/0.135.9 (Linux)")
+            .expect_err("an older Codex is refused")
+        else {
+            panic!("expected a spawn error");
+        };
+        assert!(
+            old.contains("0.135.9") && old.contains(MIN_CODEX_VERSION),
+            "{old}"
+        );
+        let HarnessError::Spawn(unread) = check_codex_version("codex_cli_rs (Linux)")
+            .expect_err("an unversioned Codex is refused")
+        else {
+            panic!("expected a spawn error");
+        };
+        assert!(unread.contains(MIN_CODEX_VERSION), "{unread}");
+        assert!(logs_contain(
+            "refusing a Codex release older than the supported minimum"
+        ));
+    }
+
     /// The drift warning fires only for a Codex that is strictly newer than the tested release, so
     /// an exact match and every older release stay quiet.
     #[test]
@@ -6202,6 +6312,7 @@ mod tests {
         let params = build_turn_start_params(
             &test_thread(),
             &UserInput::text("implement it"),
+            None,
             &overrides,
             &roots,
         )
@@ -6221,6 +6332,7 @@ mod tests {
         let params = build_turn_start_params(
             &test_thread(),
             &UserInput::text("inspect it"),
+            None,
             &overrides,
             &roots,
         )
@@ -6231,6 +6343,7 @@ mod tests {
         let params = build_turn_start_params(
             &test_thread(),
             &UserInput::text("run it"),
+            None,
             &overrides,
             &roots,
         )
@@ -6241,6 +6354,7 @@ mod tests {
         let params = build_turn_start_params(
             &test_thread(),
             &UserInput::text("continue"),
+            None,
             &overrides,
             &roots,
         )
@@ -6263,6 +6377,7 @@ mod tests {
         let params = build_turn_start_params(
             &test_thread(),
             &UserInput::text("implement it"),
+            None,
             &overrides,
             &[],
         )
@@ -6280,6 +6395,7 @@ mod tests {
         let params = build_turn_start_params(
             &test_thread(),
             &UserInput::text("make a plan"),
+            None,
             &turn_overrides(Mode::Plan, Some(Effort::new("medium"))),
             &[],
         )
@@ -6301,10 +6417,35 @@ mod tests {
     }
 
     #[test]
+    fn build_turn_start_params_sends_the_input_id_only_when_there_is_one() {
+        let input_id = InputId::new();
+        let params = build_turn_start_params(
+            &test_thread(),
+            &UserInput::text("implement it"),
+            Some(input_id),
+            &turn_overrides(Mode::Build, None),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(params["clientUserMessageId"], input_id.to_string());
+
+        let params = build_turn_start_params(
+            &test_thread(),
+            &UserInput::text("implement it"),
+            None,
+            &turn_overrides(Mode::Build, None),
+            &[],
+        )
+        .unwrap();
+        assert!(params.get("clientUserMessageId").is_none());
+    }
+
+    #[test]
     fn build_turn_start_params_reset_collaboration_mode_to_default() {
         let params = build_turn_start_params(
             &test_thread(),
             &UserInput::text("implement it"),
+            None,
             &turn_overrides(Mode::Build, None),
             &[],
         )
@@ -6327,6 +6468,7 @@ mod tests {
         let params = build_turn_start_params(
             &test_thread(),
             &UserInput::text("implement it"),
+            None,
             &overrides,
             &[],
         )
