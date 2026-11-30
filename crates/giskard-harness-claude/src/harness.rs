@@ -2203,7 +2203,7 @@ impl AgentHarness for ClaudeHarness {
         &self,
         thread: &ThreadHandle,
         expected_turn: TurnId,
-        _input_id: InputId,
+        input_id: InputId,
         text: String,
     ) -> Result<(), HarnessError> {
         if is_task_native_id(&thread.harness_thread_id) {
@@ -2215,6 +2215,7 @@ impl AgentHarness for ClaudeHarness {
         let sent = self.enqueue(thread.thread, "steer_turn", |_, _, reply| {
             Ok(ChildCommand::Steer {
                 turn: expected_turn,
+                input_id,
                 text,
                 reply,
             })
@@ -2267,13 +2268,21 @@ impl AgentHarness for ClaudeHarness {
         overrides: TurnOverrides,
     ) -> Result<TurnId, HarnessError> {
         let UserInput::Text {
-            text, attachments, ..
+            text,
+            attachments,
+            input_id,
         } = input;
-        let command_uuid = uuid::Uuid::new_v4().to_string();
+        // The server's id is the line's uuid (spec IN4); an input without one (a test, an
+        // adapter-internal caller) gets a uuid of the adapter's, which is not an input id.
+        let command_uuid = input_id.map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |input_id| input_id.to_string(),
+        );
         let line = UserLine {
             line: user_message_line(&text, &attachments, &command_uuid)?,
             prompt: text,
             command_uuid,
+            input_id,
         };
         let turn = TurnId::new();
         let mode = turn_mode(&overrides);
@@ -2966,11 +2975,12 @@ mod tests {
         let (options, _updates) = open_options(ThreadId::new(), None, "sonnet");
         let handle = harness.open_thread(options).await.unwrap();
         let mut stream = harness.subscribe(&handle);
+        let input_id = InputId::new();
 
         let turn = harness
             .start_turn(
                 &handle,
-                text("Reply with exactly one word: pong"),
+                text("Reply with exactly one word: pong").with_input_id(input_id),
                 overrides(),
             )
             .await
@@ -2978,6 +2988,18 @@ mod tests {
         let events = until_completed(&mut stream).await;
 
         assert!(matches!(events[0], AgentEvent::TurnStarted { turn: t, .. } if t == turn));
+        // The prompt's echo carries the id the server gave it (spec IN4).
+        let echoed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ItemCompleted { item, .. } => match &item.payload {
+                    ItemPayload::UserMessage { input_id, .. } => Some(*input_id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(echoed, vec![Some(input_id)]);
         assert!(
             events
                 .iter()
@@ -2994,7 +3016,14 @@ mod tests {
         assert!(usage_models.iter().all(|m| *m == Some(model("sonnet"))));
         assert_eq!(completion(&events), (turn, TurnStatusKind::Completed, None));
 
-        let message = without_command_uuid(written(&record).pop().unwrap());
+        let mut message = written(&record).pop().unwrap();
+        // The input's id is the line's uuid.
+        assert_eq!(
+            message
+                .as_object_mut()
+                .and_then(|object| object.remove("uuid")),
+            Some(json!(input_id.to_string()))
+        );
         assert_eq!(
             message,
             json!({"type": "user", "message": {"role": "user", "content": [
@@ -8836,8 +8865,9 @@ mod tests {
         );
         let (harness, handle, mut stream, turn) =
             steerable_turn(child, ClaudeLaunchOptions::default()).await;
+        let input_id = InputId::new();
         harness
-            .steer_turn(&handle, turn, InputId::new(), "also say KIWI".into())
+            .steer_turn(&handle, turn, input_id, "also say KIWI".into())
             .await
             .unwrap();
         let events = until_completed(&mut stream).await;
@@ -8845,6 +8875,16 @@ mod tests {
             steer_items(&events),
             vec![(turn, "also say KIWI".to_owned())]
         );
+        // The steer's echo carries its input id (spec IN4).
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ItemCompleted { item, .. }
+                if item.harness_item_id.contains(":steer:")
+                    && matches!(
+                        item.payload,
+                        ItemPayload::UserMessage { input_id: Some(id), .. } if id == input_id
+                    )
+        )));
         assert_eq!(completion(&events), (turn, TurnStatusKind::Completed, None));
         // The steer line: the text, as typed, with its own uuid.
         let steer = written(&record)
@@ -8853,7 +8893,8 @@ mod tests {
             .nth(1)
             .unwrap();
         assert_eq!(steer["message"]["content"][0]["text"], "also say KIWI");
-        assert!(uuid::Uuid::parse_str(steer["uuid"].as_str().unwrap()).is_ok());
+        // The steer's input id is its line's uuid.
+        assert_eq!(steer["uuid"], input_id.to_string());
         logs_assert(lines_with(1, &[r#"action="steer_written""#]));
         logs_assert(lines_with(1, &[r#"action="steer_settled""#, "ok=true"]));
         logs_assert(no_line_with("also say KIWI"));

@@ -118,8 +118,9 @@ routes*). A child idle for `idle_shutdown_secs` is stopped and its thread respaw
 | `TurnId` | minted by Giskard at `start_turn` (`begin_turn`), or by the mapper for a continuation turn the CLI started on its own |
 | `ItemId` | minted on first sight of a native key: a `tool_use` block's `id`, or `(message.id, block index)` for a text or thinking block; reused for the item's start, deltas and completion within the turn |
 | `Item.harness_item_id` | the tool-use id, `<message_id>:<index>`, `compact_boundary:<uuid>`, `user:<uuid>:<index>` for a user-frame activity or a sub-agent's delegated prompt, `user:<turn_id>:sent` for a primary turn's prompt, `task_started:<task_id>` for the activity announcing a forked skill's sub-agent, `task_started:<task_id>:<run_id>` for a resumed run's row, `task_prompt:<task_id>` for a backgrounded sub-agent's delegated prompt, `task_prompt:<run_id>` for a resumed run's message, or `task_updated:<task_id>` for a backgrounded sub-agent's outcome (`task_updated:<task_id>:<run_id>` for a resumed run's) |
+| `InputId` | minted by the server for a prompt or a steer and written as its line's `uuid`; carried on the mapper's turn (`note_command`) and steer entry (`note_steer`), never parsed back out of a uuid, and set on the `UserMessage` that echoes the input. `None` on every other `UserMessage` (a sub-agent's delegated prompt) |
 | `ApprovalId`, `ServerRequestId` | the `control_request`'s `request_id`, a UUID the CLI mints and the reply must carry; the trait's instance-wide uniqueness across children rests on the CLI minting UUIDs |
-| command uuid | a fresh v4 UUID the adapter mints for every stdin `user` line it writes (a turn's prompt, `/compact`) and sends as the line's top-level `uuid`; the CLI names it as `command_uuid` in that line's `command_lifecycle` frames and lists it in the consuming turn's `user_message_uuids`. Never an item id; it lives in the mapper's command table until the line's terminal lifecycle state (*Process control*, **Command lifecycle**) |
+| command uuid | the top-level `uuid` of every stdin `user` line the adapter writes: for a turn's prompt and for a steer, the input id the server minted (spec IN4; an `InputId` is a v4 UUID, and a prompt without one gets a fresh v4 of the adapter's), and for `/compact` a fresh v4 the adapter mints; the CLI names it as `command_uuid` in that line's `command_lifecycle` frames and lists it in the consuming turn's `user_message_uuids`. Never an item id; it lives in the mapper's command table until the line's terminal lifecycle state (*Process control*, **Command lifecycle**) |
 
 `assistant` frames arrive **one content block per frame**, each repeating the whole message
 envelope with the same `message.id`. The mapper numbers the blocks of one message across its frames,
@@ -134,11 +135,11 @@ so a block's index matches the `content_block_*.index` of the stream events for 
 | `tool_use` `Bash` | `assistant` frame → `CommandExecution` with `command`, `cwd` = workspace root, `status: in_progress` | none (Claude streams no command output) | the `tool_result` → `CommandExecution` with `output` = `tool_use_result.stdout` then `stderr`, else the result text; `exit_code: None`. A **background** call (a `local_bash` task names it) completes `in_progress` with `process_id` = the task id and no output, then completes again on its original turn when the task ends (*Background commands*) |
 | `tool_use` `Write`, `Edit`, `NotebookEdit` | `FileChange` | none | `FileChange { path: input.file_path, change }`, `Created` when `tool_use_result.type == "create"`, else `Modified`; no diff |
 | `tool_use` `Agent` | `ToolCall { name: "Agent", subagent }` with the route's link (`task:<id>`, `initial_prompt` = `input.prompt`, `Spawned`, `Pending`), preceded by `MapperOutput::RouteOpened` | none | `ToolCall { output: the result content, subagent }` with the link as the route stands: `Completed` (or `Interrupted`) for an ended route, `Started` / `Running` for one still running (a backgrounded delegation) |
-| the turn's `system/init` (else, as a backstop, its first answer frame: a primary `assistant`, `stream_event`, non-replayed `user`, `result` or `can_use_tool`) | `UserMessage` started and completed together, `text` = the text the adapter wrote for the turn (`note_prompt`): the turn's acknowledgement. Not for a compaction turn, and once per turn | | |
+| the turn's `system/init` (else, as a backstop, its first answer frame: a primary `assistant`, `stream_event`, non-replayed `user`, `result` or `can_use_tool`) | `UserMessage` started and completed together, `text` = the text the adapter wrote for the turn (`note_prompt`), `input_id` = the prompt's input id (`note_command`): the turn's acknowledgement. Not for a compaction turn, and once per turn | | |
 | `user` frame with `isReplay: true` | ignored, bookkeeping (`replay_ignored` at `debug`, with `origin.kind` when present): the CLI marks some of its own frames so (the `<local-command-stdout>` after `/compact`), and recordings made with `--replay-user-messages` carry prompts and queued inputs | | |
 | `system/task_started` of a `local_agent` task naming an open call that is no `Agent` call (a forked skill's `Skill`) | `Activity`, started and completed together on the call's turn: `title` = the task's `description`, `detail` = `<tool> sub-agent`, `subagent` = the route's link (`task:<id>`, `initial_prompt` = the task's `prompt`, `Spawned`, `Pending`), `harness_item_id = task_started:<task_id>`; preceded by `MapperOutput::RouteOpened`. The call's own item keeps its single start; its `tool_result` completes it with the link as for an `Agent` call | | |
-| a sub-agent's first `user` text block equal to its delegated prompt | on the route: `UserMessage` started and completed together, `text` = the prompt; skipped (`prompt_repeated` at `debug`) once delivered | | |
-| `system/task_started` of a backgrounded (`is_backgrounded: true`) route's first run | on the route, right after its `TurnStarted`: `UserMessage` started and completed together, `text` = the delegated prompt, `harness_item_id = task_prompt:<task_id>`. The CLI forwards no `user` frame with a background delegation's prompt (the `delegation-background*` and `delegation-interrupted` fixtures), unlike a foreground one | | |
+| a sub-agent's first `user` text block equal to its delegated prompt | on the route: `UserMessage` started and completed together, `text` = the prompt, no `input_id`; skipped (`prompt_repeated` at `debug`) once delivered | | |
+| `system/task_started` of a backgrounded (`is_backgrounded: true`) route's first run | on the route, right after its `TurnStarted`: `UserMessage` started and completed together, `text` = the delegated prompt, no `input_id`, `harness_item_id = task_prompt:<task_id>`. The CLI forwards no `user` frame with a background delegation's prompt (the `delegation-background*` and `delegation-interrupted` fixtures), unlike a foreground one | | |
 | terminal `system/task_updated` of a route's `local_agent` task, or the terminal `system/task_notification` of one that got no update (a forked skill that completed) | | | on the route: open tool calls `interrupted`, then `TurnCompleted`; for a backgrounded delegation, on the spawning thread: `Activity { title: description, detail: completed / killed / failed, subagent: the link }` |
 | `tool_use` `mcp__<server>__<tool>` | `ToolCall { server: <server>, name: <tool> }` | none | `ToolCall` |
 | any other `tool_use` | `ToolCall { name, input }` | `input_json_delta` is ignored; the `assistant` frame has the final input | `ToolCall`, with `error` = the result text when `is_error` |
@@ -401,43 +402,43 @@ deduplicated away), since the server reads no handle.
     none of which is an answer.
   - Per-prompt `init` re-emission is observed behaviour, not documented. That is what the backstop
     is for.
-- **Command lifecycle.** Every stdin `user` line (a turn's prompt, `/compact`) carries a fresh
-  command uuid as its top-level `uuid`, so the CLI reports its fate in `command_lifecycle`
-  frames: `queued` and `started` on the write, then one terminal state, `completed` (after the
-  turn's `result` for a line that opened its turn), `cancelled` (after an interrupted turn's
-  `result`), `discarded` (the session ended with it queued) or `refused` (2.1.330 added it;
-  `claude-codes` 2.1.333 reads it as `Unknown("refused")`). A line without a `uuid` gets none,
-  and no opt-in field (`requeue_if_interrupted_within_ms`, `priority`) is sent. The mapper's
-  command table joins each frame to the turn the adapter opened for the line (`note_command`,
-  right after `begin_turn`); a terminal state removes the entry, an unknown state is logged at
-  `warn` and kept (it may be an intermediate one), and `child_exited` clears the table. A frame
-  naming no tracked uuid is `debug` (`lifecycle_untracked`). The lifecycle decides nothing yet:
-  the prompt is still acknowledged at its turn's `system/init`. It is cross-checked, at `warn`:
-  a prompt acknowledged before its `started` arrived while the latest `init` advertised
-  `msg_lifecycle_v1` (`prompt_lifecycle_missing`; on 2.1.330 `started` precedes `init` by
-  ~0.1 s, and by seconds for `/compact`, whose `init` comes once compaction is done), a
-  `started` for a turn no longer active (`command_started`), and a `result` whose non-empty
-  `user_message_uuids` lacks the uuid of the line that opened its turn (`result_uuid_mismatch`;
-  a turn the CLI started itself that consumed client messages is `debug`,
-  `result_foreign_uuids`). A CLI whose `init` lacks `msg_lifecycle_v1` sends no lifecycle
-  frames, so the table is emptied at that `init` and nothing is tracked after it. Recorded in
-  `lifecycle-prompt` and `lifecycle-interrupted`. The frame and `cancel_async_message` are
-  `@internal` in the CLI's schema; the plan for steering on top of them is
+- **Command lifecycle.** Every stdin `user` line (a turn's prompt, a steer, `/compact`) carries a
+  command uuid as its top-level `uuid`: the input id the server minted for a prompt or a steer (spec
+  IN4), a fresh v4 the adapter mints for `/compact` or a prompt without one. Server ids are unique
+  by construction, which the per-uuid maps below rely on. The CLI reports the line's fate in
+  `command_lifecycle` frames: `queued` and `started` on the write, then one terminal state,
+  `completed` (after the turn's `result` for a line that opened its turn), `cancelled` (after an
+  interrupted turn's `result`), `discarded` (the session ended with it queued) or `refused` (2.1.330
+  added it; `claude-codes` 2.1.333 reads it as `Unknown("refused")`). A line without a `uuid` gets
+  none, and no opt-in field (`requeue_if_interrupted_within_ms`, `priority`) is sent. The mapper's
+  command table joins each frame to the turn the adapter opened for the line (`note_command`, right
+  after `begin_turn`); a terminal state removes the entry, an unknown state is logged at `warn` and
+  kept (it may be an intermediate one), and `child_exited` clears the table. A frame naming no
+  tracked uuid is `debug` (`lifecycle_untracked`). The lifecycle decides nothing yet: the prompt is
+  still acknowledged at its turn's `system/init`. It is cross-checked, at `warn`: a prompt
+  acknowledged before its `started` arrived while the latest `init` advertised `msg_lifecycle_v1`
+  (`prompt_lifecycle_missing`; on 2.1.330 `started` precedes `init` by ~0.1 s, and by seconds for
+  `/compact`, whose `init` comes once compaction is done), a `started` for a turn no longer active
+  (`command_started`), and a `result` whose non-empty `user_message_uuids` lacks the uuid of the
+  line that opened its turn (`result_uuid_mismatch`; a turn the CLI started itself that consumed
+  client messages is `debug`, `result_foreign_uuids`). A CLI whose `init` lacks `msg_lifecycle_v1`
+  sends no lifecycle frames, so the table is emptied at that `init` and nothing is tracked after it.
+  Recorded in `lifecycle-prompt` and `lifecycle-interrupted`. The frame and `cancel_async_message`
+  are `@internal` in the CLI's schema; the plan for steering on top of them is
   `specs/claude-code-harness-plan/turn-steering-plan.md`. `steer_turn` writes a steer into the
   acknowledged active user turn and resolves once its fate is known (that plan's §4); it is not
-  advertised yet (`turn_steering` is false until the browser change of its step 4). The
-  supervisor refuses a steer into a turn being stopped, withdraws unstarted steers
-  (`cancel_async_message`) before every interrupt, a `Cancel` answer and a stop (which, with a
-  steer pending and no turn running, still interrupts: the CLI aborts the turn the steer starts),
-  withdraws one the CLI never reports after
-  `NOTIFICATION_GRACE` (not while stopping),
-  answers every steer at child exit at the latest, refuses a new prompt (`ThreadBusy`) and
-  never reaps while a steer is unsettled. The mapper maps a steer's lifecycle: at
-  `started` its `UserMessage` (`user:<turn_id>:steer:<command_uuid>`) goes on the turn it was
-  written into while that turn runs, else on the next turn, which the mapper opens for it; it
-  settles each steer once (`MapperOutput::SteerSettled`), and a definite failure needs positive
-  evidence (a confirmed withdrawal, `discarded`, `refused`, or a `cancelled` the next `result`
-  does not list). The `steer-*` fixtures drive these tests.
+  advertised yet (`turn_steering` is false until the browser change of its step 4). The supervisor
+  refuses a steer into a turn being stopped, withdraws unstarted steers (`cancel_async_message`)
+  before every interrupt, a `Cancel` answer and a stop (which, with a steer pending and no turn
+  running, still interrupts: the CLI aborts the turn the steer starts), withdraws one the CLI never
+  reports after `NOTIFICATION_GRACE` (not while stopping), answers every steer at child exit at the
+  latest, refuses a new prompt (`ThreadBusy`) and never reaps while a steer is unsettled. The mapper
+  maps a steer's lifecycle: at `started` its `UserMessage` (`user:<turn_id>:steer:<command_uuid>`,
+  carrying the steer's `input_id`) goes on the turn it was written into while that turn runs, else
+  on the next turn, which the mapper opens for it; it settles each steer once
+  (`MapperOutput::SteerSettled`), and a definite failure needs positive evidence (a confirmed
+  withdrawal, `discarded`, `refused`, or a `cancelled` the next `result` does not list). The
+  `steer-*` fixtures drive these tests.
 - **Interrupt** writes the `interrupt` control request and resolves on its response, within 10 s.
   The response (`interrupt_receipt_v1`) lists under `still_queued` the stamped messages the
   interrupt left queued and under `cancelled` those it withdrew; their counts are logged
