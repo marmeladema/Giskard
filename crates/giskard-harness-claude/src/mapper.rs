@@ -21,7 +21,7 @@ use claude_codes::{
 use giskard_core::approval::{ApprovalDecision, ApprovalKind, ApprovalMetadata, ApprovalRequest};
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ApprovalId, ItemId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::ids::{ApprovalId, InputId, ItemId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::item::{
     CommandExecutionStart, FileChangeEntry, FileChangeKind, Item, ItemDelta, ItemKind, ItemPayload,
     ItemStart, SubagentAction, SubagentLink, SubagentStatus, ToolCallStart, command_description,
@@ -137,6 +137,8 @@ struct CommandEntry {
 struct SteerState {
     /// The text the adapter wrote, which its `UserMessage` says.
     text: String,
+    /// The steer's input id, which its `UserMessage` carries (spec IN4). Also its command uuid.
+    input_id: InputId,
     /// `MapperOutput::SteerSettled` was emitted for it.
     settled: bool,
     /// Its `UserMessage` was emitted.
@@ -583,6 +585,11 @@ struct TurnState {
     /// The `uuid` of the stdin line that opened this turn (`note_command`); `None` for a turn the
     /// CLI started on its own.
     command_uuid: Option<String>,
+    /// The id of the input that opened this turn (`note_command`), which the prompt's
+    /// `UserMessage` carries (spec IN4). `None` for a turn the CLI started on its own, for
+    /// `/compact`, and for a prompt the server gave no id. Carried, never parsed out of
+    /// `command_uuid`, so an adapter-minted uuid never surfaces as an input id.
+    input_id: Option<InputId>,
     items: TurnItems,
 }
 
@@ -667,6 +674,7 @@ impl TurnState {
             prompt_acknowledged: false,
             prompt: None,
             command_uuid: None,
+            input_id: None,
             items: TurnItems::default(),
         }
     }
@@ -1578,6 +1586,7 @@ impl ClaudeMapper {
             turn,
             harness_item_id,
             prompt,
+            None,
             out,
         );
     }
@@ -2715,6 +2724,7 @@ impl ClaudeMapper {
             turn,
             harness_item_id,
             prompt,
+            None,
             out,
         );
     }
@@ -3753,7 +3763,7 @@ impl ClaudeMapper {
                     );
                     match self.take_delegated_prompt(&route, &text.text) {
                         DelegatedPrompt::First => {
-                            self.user_message(&route, turn, harness_item_id, text.text, out)
+                            self.user_message(&route, turn, harness_item_id, text.text, None, out)
                         }
                         // A backgrounded route's prompt was delivered at its `task_started`; a
                         // CLI that also forwards it would only repeat it.
@@ -3794,7 +3804,13 @@ impl ClaudeMapper {
 
     /// The `uuid` of the stdin line the adapter is about to write for the active turn, called
     /// right after `begin_turn`. The CLI reports the line's fate under it (`command_lifecycle`).
-    pub fn note_command(&mut self, command_uuid: String, kind: CommandKind) {
+    /// `input_id` is the id of the input the line submits, when the server gave it one.
+    pub fn note_command(
+        &mut self,
+        command_uuid: String,
+        kind: CommandKind,
+        input_id: Option<InputId>,
+    ) {
         let Some(turn) = self.turn.as_mut() else {
             warn!(
                 thread_id = %self.thread,
@@ -3807,6 +3823,9 @@ impl ClaudeMapper {
             return;
         };
         turn.command_uuid = Some(command_uuid.clone());
+        // Set before the lifecycle gate below: the prompt's echo reads it whether or not the CLI
+        // reports command lifecycles.
+        turn.input_id = input_id;
         // Before the first `init` the capability is unknown, so the entry is kept until it says.
         if self.session.lifecycle_supported == Some(false) {
             return;
@@ -3958,7 +3977,13 @@ impl ClaudeMapper {
     /// A steer the adapter is writing into `turn`: tracked under `command_uuid` until its
     /// lifecycle settles it (`MapperOutput::SteerSettled`) and, if a turn took it in, its
     /// `UserMessage` is emitted.
-    pub fn note_steer(&mut self, command_uuid: String, turn: TurnId, text: String) {
+    pub fn note_steer(
+        &mut self,
+        command_uuid: String,
+        turn: TurnId,
+        input_id: InputId,
+        text: String,
+    ) {
         let entry = CommandEntry {
             turn,
             kind: CommandKind::Steer,
@@ -3966,6 +3991,7 @@ impl ClaudeMapper {
             terminated: false,
             steer: Some(SteerState {
                 text,
+                input_id,
                 settled: false,
                 emitted: false,
                 withdrawing: None,
@@ -4202,6 +4228,7 @@ impl ClaudeMapper {
         let interrupted = steer.interrupted;
         let listed = steer.listed_turn;
         let text = steer.text.clone();
+        let input_id = steer.input_id;
         let active = self.turn.as_ref().map(|turn| turn.id);
         // On `started` the active turn is where the CLI put it. A late confirmation names its
         // turn only as the steered one or the one whose `result` listed it: any other active
@@ -4290,7 +4317,14 @@ impl ClaudeMapper {
             );
         }
         let harness_item_id = format!("user:{turn}:steer:{command_uuid}");
-        self.user_message(&Route::Primary, turn, harness_item_id, text, out);
+        self.user_message(
+            &Route::Primary,
+            turn,
+            harness_item_id,
+            text,
+            Some(input_id),
+            out,
+        );
         if let Some(steer) = self.steer_mut(command_uuid) {
             steer.emitted = true;
             steer.received_turn = Some(turn);
@@ -4476,8 +4510,9 @@ impl ClaudeMapper {
             );
         }
         let command_uuid = state.command_uuid.clone();
+        let input_id = state.input_id;
         let harness_item_id = format!("user:{turn}:sent");
-        self.user_message(&Route::Primary, turn, harness_item_id, text, out);
+        self.user_message(&Route::Primary, turn, harness_item_id, text, input_id, out);
         self.check_prompt_started(turn, command_uuid.as_deref(), trigger);
     }
 
@@ -4527,12 +4562,15 @@ impl ClaudeMapper {
     }
 
     /// The user message of a turn: a primary turn's prompt, or a sub-agent's delegated prompt.
+    /// Emit a `UserMessage` item. `input_id` is the id of the input Giskard submitted that it
+    /// echoes (a prompt or a steer); `None` for a sub-agent's delegated prompt (spec IN4).
     fn user_message(
         &mut self,
         route: &Route,
         turn: TurnId,
         harness_item_id: String,
         text: String,
+        input_id: Option<InputId>,
         out: &mut Out,
     ) {
         let id = ItemId::new();
@@ -4554,10 +4592,7 @@ impl ClaudeMapper {
             item: Item {
                 id,
                 harness_item_id,
-                payload: ItemPayload::UserMessage {
-                    text,
-                    input_id: None,
-                },
+                payload: ItemPayload::UserMessage { text, input_id },
                 created_at: Utc::now(),
             },
         }));
@@ -9545,11 +9580,13 @@ mod tests {
                 let (uuid, text) = commands.pop_front().unwrap();
                 if text == "/compact" {
                     outputs.extend(mapper.begin_turn(TurnId::new(), TurnKind::Compaction));
-                    mapper.note_command(uuid, CommandKind::Compact);
+                    mapper.note_command(uuid, CommandKind::Compact, None);
                 } else {
                     outputs.extend(mapper.begin_turn(TurnId::new(), TurnKind::User));
                     mapper.note_prompt(text);
-                    mapper.note_command(uuid, CommandKind::Prompt);
+                    // The supervisor writes the server's input id as the line's uuid.
+                    let input_id = recorded_input_id(&uuid);
+                    mapper.note_command(uuid, CommandKind::Prompt, Some(input_id));
                 }
                 if interrupt {
                     mapper.note_interrupt_sent();
@@ -9558,7 +9595,39 @@ mod tests {
             outputs.extend(mapper.map_line(&line));
         }
         assert!(commands.is_empty(), "every stamped line was queued");
+        assert_user_messages_carry_their_input_ids(&outputs);
         outputs
+    }
+
+    /// The input id a recorded stdin line's uuid stands for. Every stamped line in the fixtures
+    /// carries a v4 uuid, as the server's ids are.
+    fn recorded_input_id(uuid: &str) -> InputId {
+        uuid.parse()
+            .unwrap_or_else(|error| panic!("recorded uuid {uuid:?} is not an input id: {error}"))
+    }
+
+    /// Every `UserMessage` the adapter emits for a prompt or a steer carries that input's id
+    /// (spec IN4): a steer's is the uuid in its item id; a prompt's, the uuid it was sent under.
+    fn assert_user_messages_carry_their_input_ids(outputs: &[MapperOutput]) {
+        for event in events(outputs) {
+            let AgentEvent::ItemCompleted { item, .. } = event else {
+                continue;
+            };
+            let ItemPayload::UserMessage { input_id, .. } = &item.payload else {
+                continue;
+            };
+            let id = &item.harness_item_id;
+            if let Some((_, uuid)) = id.split_once(":steer:") {
+                assert_eq!(*input_id, Some(recorded_input_id(uuid)), "{id}");
+            } else if id.ends_with(":sent") {
+                assert!(
+                    input_id.is_some(),
+                    "the prompt echo {id} carries its input id"
+                );
+            } else {
+                assert_eq!(*input_id, None, "{id} echoes no input Giskard submitted");
+            }
+        }
     }
 
     fn lifecycle_line(command_uuid: &str, state: &str) -> String {
@@ -9645,7 +9714,7 @@ mod tests {
         let mut mapper = new_mapper();
         mapper.begin_turn(TurnId::new(), TurnKind::User);
         mapper.note_prompt("ping".into());
-        mapper.note_command("c-1".into(), CommandKind::Prompt);
+        mapper.note_command("c-1".into(), CommandKind::Prompt, None);
         let outputs = mapper.map_line(&init_line(&["msg_lifecycle_v1"]));
         // The acknowledgement still happens: the cross-check only reports.
         assert!(
@@ -9663,13 +9732,39 @@ mod tests {
         ));
     }
 
+    /// Without the lifecycle capability `note_command` keeps no command entry, and the prompt's
+    /// echo still carries its input id: the id rides on the turn, not on the entry (spec IN4).
+    #[test]
+    fn without_the_capability_the_prompt_echo_still_carries_its_input_id() {
+        let mut mapper = new_mapper();
+        mapper.session.lifecycle_supported = Some(false);
+        let input_id = InputId::new();
+        mapper.begin_turn(TurnId::new(), TurnKind::User);
+        mapper.note_prompt("ping".into());
+        mapper.note_command(input_id.to_string(), CommandKind::Prompt, Some(input_id));
+        assert!(mapper.session.commands.is_empty());
+
+        let outputs = mapper.map_line(&init_line(&[]));
+        let echoed: Vec<_> = events(&outputs)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::ItemCompleted { item, .. } => match &item.payload {
+                    ItemPayload::UserMessage { text, input_id } => Some((text.clone(), *input_id)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(echoed, vec![("ping".to_owned(), Some(input_id))]);
+    }
+
     #[test]
     #[traced_test]
     fn without_the_capability_a_missing_started_frame_is_not_reported() {
         let mut mapper = new_mapper();
         mapper.begin_turn(TurnId::new(), TurnKind::User);
         mapper.note_prompt("ping".into());
-        mapper.note_command("c-1".into(), CommandKind::Prompt);
+        mapper.note_command("c-1".into(), CommandKind::Prompt, None);
         mapper.map_line(&init_line(&[]));
         assert_eq!(mapper.session.lifecycle_supported, Some(false));
         logs_assert(lines_with(0, &["prompt_lifecycle_missing"]));
@@ -9680,7 +9775,7 @@ mod tests {
     fn a_result_that_does_not_list_the_turns_message_is_reported() {
         let mut mapper = new_mapper();
         mapper.begin_turn(TurnId::new(), TurnKind::User);
-        mapper.note_command("c-1".into(), CommandKind::Prompt);
+        mapper.note_command("c-1".into(), CommandKind::Prompt, None);
         mapper.map_line(&result_line(&["c-other"]));
         logs_assert(lines_with(
             1,
@@ -9693,10 +9788,10 @@ mod tests {
 
         // Listed, or a result that lists nothing (an older CLI): no report.
         mapper.begin_turn(TurnId::new(), TurnKind::User);
-        mapper.note_command("c-2".into(), CommandKind::Prompt);
+        mapper.note_command("c-2".into(), CommandKind::Prompt, None);
         mapper.map_line(&result_line(&["c-2"]));
         mapper.begin_turn(TurnId::new(), TurnKind::User);
-        mapper.note_command("c-3".into(), CommandKind::Prompt);
+        mapper.note_command("c-3".into(), CommandKind::Prompt, None);
         mapper.map_line(&result_line(&[]));
         logs_assert(lines_with(1, &[r#"action="result_uuid_mismatch""#]));
     }
@@ -9724,7 +9819,7 @@ mod tests {
         let mut mapper = new_mapper();
         let turn = TurnId::new();
         mapper.begin_turn(turn, TurnKind::User);
-        mapper.note_command("c-1".into(), CommandKind::Prompt);
+        mapper.note_command("c-1".into(), CommandKind::Prompt, None);
         // A state the adapter does not know may be an intermediate one: still tracked.
         assert!(mapper.map_line(&lifecycle_line("c-1", "parked")).is_empty());
         assert!(mapper.session.commands.contains_key("c-1"));
@@ -9734,7 +9829,7 @@ mod tests {
         assert!(!mapper.session.commands.contains_key("c-1"));
         logs_assert(lines_with(1, &[" WARN ", "state=refused", "will not run"]));
 
-        mapper.note_command("c-2".into(), CommandKind::Prompt);
+        mapper.note_command("c-2".into(), CommandKind::Prompt, None);
         mapper.map_line(&lifecycle_line("c-2", "discarded"));
         assert!(mapper.session.commands.is_empty());
         logs_assert(lines_with(1, &[" WARN ", r#"action="command_discarded""#]));
@@ -9756,7 +9851,7 @@ mod tests {
     fn a_command_started_after_its_turn_ended_is_reported() {
         let mut mapper = new_mapper();
         mapper.begin_turn(TurnId::new(), TurnKind::User);
-        mapper.note_command("c-1".into(), CommandKind::Prompt);
+        mapper.note_command("c-1".into(), CommandKind::Prompt, None);
         mapper.map_line(&result_line(&[]));
         mapper.map_line(&lifecycle_line("c-1", "started"));
         logs_assert(lines_with(
@@ -9769,7 +9864,7 @@ mod tests {
     #[traced_test]
     fn a_command_noted_without_a_turn_is_not_tracked() {
         let mut mapper = new_mapper();
-        mapper.note_command("c-1".into(), CommandKind::Prompt);
+        mapper.note_command("c-1".into(), CommandKind::Prompt, None);
         assert!(mapper.session.commands.is_empty());
         logs_assert(lines_with(1, &[" WARN ", r#"action="note_command""#]));
     }
@@ -9781,7 +9876,7 @@ mod tests {
         // The first prompt is noted before any `init` says whether frames will come.
         mapper.begin_turn(TurnId::new(), TurnKind::User);
         mapper.note_prompt("ping".into());
-        mapper.note_command("c-1".into(), CommandKind::Prompt);
+        mapper.note_command("c-1".into(), CommandKind::Prompt, None);
         assert!(mapper.session.commands.contains_key("c-1"));
         mapper.map_line(&init_line(&[]));
         assert!(mapper.session.commands.is_empty(), "nothing would end it");
@@ -9789,7 +9884,7 @@ mod tests {
         // Later prompts are not tracked at all, so the table never grows.
         for uuid in ["c-2", "c-3"] {
             mapper.begin_turn(TurnId::new(), TurnKind::User);
-            mapper.note_command(uuid.into(), CommandKind::Prompt);
+            mapper.note_command(uuid.into(), CommandKind::Prompt, None);
             mapper.map_line(&result_line(&[]));
         }
         assert!(mapper.session.commands.is_empty());
@@ -9801,7 +9896,7 @@ mod tests {
     fn the_child_exiting_drops_every_command() {
         let mut mapper = new_mapper();
         mapper.begin_turn(TurnId::new(), TurnKind::User);
-        mapper.note_command("c-1".into(), CommandKind::Prompt);
+        mapper.note_command("c-1".into(), CommandKind::Prompt, None);
         mapper.child_exited("exit status: 1");
         assert!(mapper.session.commands.is_empty());
     }
@@ -9886,13 +9981,15 @@ mod tests {
                     let turn = TurnId::new();
                     outputs.extend(mapper.begin_turn(turn, TurnKind::User));
                     mapper.note_prompt(texts[&uuid].clone());
-                    mapper.note_command(uuid, CommandKind::Prompt);
+                    let input_id = recorded_input_id(&uuid);
+                    mapper.note_command(uuid, CommandKind::Prompt, Some(input_id));
                     prompt_turn = Some(turn);
                 } else if steers.contains(&uuid) {
                     let turn = mapper
                         .active_turn()
                         .expect("a steer is written into a turn");
-                    mapper.note_steer(uuid.clone(), turn, texts[&uuid].clone());
+                    let input_id = recorded_input_id(&uuid);
+                    mapper.note_steer(uuid.clone(), turn, input_id, texts[&uuid].clone());
                 }
             }
             outputs.extend(mapper.map_line(line));
@@ -9904,6 +10001,7 @@ mod tests {
                 outputs.extend(mapper.note_steer_withdrawal_answer(&uuid, cancelled));
             }
         }
+        assert_user_messages_carry_their_input_ids(&outputs);
         SteerRun {
             mapper,
             outputs,
@@ -10301,7 +10399,7 @@ mod tests {
         let mut mapper = new_mapper();
         let turn = TurnId::new();
         mapper.begin_turn(turn, TurnKind::User);
-        mapper.note_steer("s-1".into(), turn, "steer text".into());
+        mapper.note_steer("s-1".into(), turn, InputId::new(), "steer text".into());
         (mapper, turn)
     }
 
@@ -10623,7 +10721,7 @@ mod tests {
         assert!(mapper.unstarted_steers().is_empty());
         assert!(!mapper.has_unsettled_steers());
         // A prompt is never a steer.
-        mapper.note_command("p-1".into(), CommandKind::Prompt);
+        mapper.note_command("p-1".into(), CommandKind::Prompt, None);
         assert!(mapper.unstarted_steers().is_empty());
     }
 }

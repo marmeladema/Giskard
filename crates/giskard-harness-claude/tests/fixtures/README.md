@@ -24,11 +24,12 @@ Every scenario ran with `--model haiku`, `--permission-prompt-tool stdio`, `--se
 a fresh `--session-id`, a throwaway working directory holding one file `data.txt` whose content is
 `the magic number is 4271`, and an environment reduced to `PATH`, `HOME` and the variables that
 carry authentication. The `lifecycle-*` and `steer-*` scenarios also set
-`ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the recording account's claude.ai connectors appear
-neither in a re-emitted `init` nor in what the model reads (a compaction summary would name
-them), and stamp every stdin `user` line with a `uuid`; the `steer-*` scenarios also pass
-`--forward-subagent-text`, as the adapter does. The recorder answered every `can_use_tool` per
-the scenario's policy below and closed stdin when the scenario's stop condition was met.
+`ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the recording account's claude.ai connectors appear neither
+in a re-emitted `init` nor in what the model reads (a compaction summary would name them), and stamp
+every stdin `user` line with a `uuid`, a v4 UUID as the server's input ids are, so the mapper tests
+replay each prompt's and steer's uuid as its input id; the `steer-*` scenarios also pass
+`--forward-subagent-text`, as the adapter does. The recorder answered every `can_use_tool` per the
+scenario's policy below and closed stdin when the scenario's stop condition was met.
 
 | Scenario | Mode | What it exercises | Policy / stop |
 | --- | --- | --- | --- |

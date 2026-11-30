@@ -15,7 +15,7 @@ use claude_codes::{ApplyFlagSettingsRequest, ControlRequestPayload, EffortLevel}
 use giskard_core::approval::ApprovalDecision;
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ApprovalId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::ids::{ApprovalId, InputId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::model::ModelRef;
 use giskard_core::server_request::ServerRequestResponse;
 use giskard_harness::EventLog;
@@ -74,8 +74,11 @@ pub(crate) struct UserLine {
     /// `system/init` (`ClaudeMapper::note_prompt`).
     pub prompt: String,
     /// The line's top-level `uuid`, under which the CLI reports its `command_lifecycle`
-    /// (`ClaudeMapper::note_command`).
+    /// (`ClaudeMapper::note_command`). The input's id when it has one.
     pub command_uuid: String,
+    /// The id the server gave the input, which the turn's `UserMessage` carries (spec IN4).
+    /// `None` when the input had none and `command_uuid` was minted by the adapter.
+    pub input_id: Option<InputId>,
 }
 
 /// What the façade asks a supervisor to do.
@@ -129,6 +132,8 @@ pub(crate) enum ChildCommand {
     /// steer's fate is known: the reply can wait as long as the turn runs.
     Steer {
         turn: TurnId,
+        /// The steer's id: its line's `uuid`, and what its `UserMessage` carries.
+        input_id: InputId,
         text: String,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     },
@@ -1523,7 +1528,12 @@ impl Supervisor {
                 self.begin_turn_setup(line, turn, model, settings, notice, reply)
                     .await
             }
-            ChildCommand::Steer { turn, text, reply } => self.steer(turn, text, reply).await,
+            ChildCommand::Steer {
+                turn,
+                input_id,
+                text,
+                reply,
+            } => self.steer(turn, input_id, text, reply).await,
             ChildCommand::Interrupt { reply } => {
                 // A plain interrupt leaves a queued steer to run as the next turn.
                 if let Err(error) = self.withdraw_unstarted_steers(WithdrawReason::Stop).await {
@@ -1625,6 +1635,7 @@ impl Supervisor {
     async fn steer(
         &mut self,
         turn: TurnId,
+        input_id: InputId,
         text: String,
         reply: oneshot::Sender<Result<(), HarnessError>>,
     ) -> Result<(), HarnessError> {
@@ -1643,7 +1654,9 @@ impl Supervisor {
             let _ = reply.send(Err(HarnessError::Protocol(reason)));
             return Ok(());
         }
-        let command_uuid = uuid::Uuid::new_v4().to_string();
+        // The server's id is the line's uuid: unique by construction (spec IN3), which the
+        // per-uuid maps below rely on.
+        let command_uuid = input_id.to_string();
         let line = match user_message_line(&text, &[], &command_uuid) {
             Ok(line) => line,
             Err(error) => {
@@ -1655,7 +1668,8 @@ impl Supervisor {
             let _ = reply.send(Err(error.clone()));
             return Err(error);
         }
-        self.mapper.note_steer(command_uuid.clone(), turn, text);
+        self.mapper
+            .note_steer(command_uuid.clone(), turn, input_id, text);
         info!(
             thread_id = %self.thread,
             harness_thread_id = display_opt(self.context.harness_thread_id.as_deref()),
@@ -2234,11 +2248,13 @@ impl Supervisor {
             line,
             prompt,
             command_uuid,
+            input_id,
         } = line;
         let outputs = self.mapper.begin_turn(turn, TurnKind::User);
         self.mapper.note_turn_model(model);
         self.mapper.note_prompt(prompt);
-        self.mapper.note_command(command_uuid, CommandKind::Prompt);
+        self.mapper
+            .note_command(command_uuid, CommandKind::Prompt, input_id);
         for output in outputs {
             if let MapperOutput::Event(event) = output {
                 self.append(event);
@@ -2693,7 +2709,7 @@ impl Supervisor {
             }
         }
         self.mapper
-            .note_command(command_uuid.clone(), CommandKind::Compact);
+            .note_command(command_uuid.clone(), CommandKind::Compact, None);
         if let Some(message) = notice {
             self.append(AgentEvent::Notice {
                 thread: self.thread,
