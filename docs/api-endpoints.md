@@ -176,8 +176,10 @@ Agent-produced diffs are advertised as bounded descriptors in live events and hi
 unified or structured content on demand. It reads active runtime state or the immutable completed
 turn payload; it never recomputes the current workspace diff. A superseded active identity returns
 JSON `409 diff_superseded` with the current descriptor, while an unknown turn or identity returns
-404. This endpoint is distinct from `/api/projects/{id}/git/diff`, which intentionally answers a
-current-worktree question.
+404. A descriptor in history can carry `available: false`: the saved turn names the diff but no
+longer holds its content, the endpoint returns 404 for it, and the browser shows "Diff unavailable"
+instead of offering to open it. This endpoint is distinct from `/api/projects/{id}/git/diff`, which
+intentionally answers a current-worktree question.
 
 Completed command events and history carry a bounded 8 KiB tail preview and output statistics,
 not the completed output body. `GET
@@ -185,6 +187,8 @@ not the completed output body. `GET
 all durably retained output as `text/plain; charset=utf-8`. The
 `X-Giskard-Output-Truncated`, `X-Giskard-Output-Original-Bytes`, and
 `X-Giskard-Output-Original-Lines` headers describe the provider output before durable truncation.
+For a stored item that marks its output truncated without recording those sizes, which Giskard
+never writes, they carry the sizes of the retained output instead: a floor, not the original.
 Its strong `ETag` identifies the exact retained bytes. `GET` on the sibling `command-output-links`
 path accepts that value in the required `If-Output-Match` header and returns only link spans,
 without uploading or echoing the output. A missing precondition returns 428 and a stale version

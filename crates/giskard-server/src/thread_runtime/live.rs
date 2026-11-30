@@ -279,28 +279,12 @@ impl LiveTurn {
         tool_output: Option<WireToolOutput>,
     ) {
         match &mut item.payload {
-            ItemPayload::CommandExecution {
-                output,
-                output_truncated,
-                output_original_bytes,
-                output_original_lines,
-                ..
-            } => {
+            ItemPayload::CommandExecution { output, .. } => {
+                // Every completed command arrives with the descriptor its preparation built: the
+                // buffer keeps the bounded preview, never the completed output.
                 if let Some(descriptor) = command_output {
                     *output = descriptor.preview.clone();
                     self.command_output_descriptors.insert(item.id, descriptor);
-                } else {
-                    // Invalid truncation metadata makes the completed output unusable. Do not keep
-                    // its potentially large payload in reconnect state or let a descriptor from an
-                    // earlier completion of the same item leak into this replacement.
-                    output.clear();
-                    *output_truncated = false;
-                    *output_original_bytes = None;
-                    *output_original_lines = None;
-                    self.command_output_descriptors.insert(
-                        item.id,
-                        CommandOutputDescriptor::from_durable("", false, 0, 0, false),
-                    );
                 }
             }
             ItemPayload::ToolCall { output, .. } => {
@@ -1393,94 +1377,6 @@ mod tests {
         assert!(output.preview.ends_with("\ntail"));
         assert_eq!(output.original_bytes, original_bytes);
         assert_eq!(output.durable_bytes, original_bytes);
-    }
-
-    #[tokio::test]
-    async fn rejected_command_output_replaces_stale_descriptor_with_unavailable_snapshot() {
-        let mut store = LiveTurnState::new();
-        let thread = ThreadId::new();
-        let turn = TurnId::new();
-        let item_id = ItemId::new();
-        store.replace_turn_with_user_input(thread, turn, None);
-
-        let completed =
-            |output: String, output_truncated, output_original_lines| AgentEvent::ItemCompleted {
-                thread,
-                turn,
-                item: Item {
-                    id: item_id,
-                    harness_item_id: "cmd_1".into(),
-                    payload: ItemPayload::CommandExecution {
-                        description: None,
-                        command: "yes".into(),
-                        cwd: "/tmp/project".into(),
-                        output,
-                        output_truncated,
-                        output_original_bytes: output_truncated.then_some(100_000),
-                        output_original_lines,
-                        exit_code: Some(0),
-                        status: Some("completed".into()),
-                        process_id: Some("proc_1".into()),
-                        duration_ms: Some(500),
-                    },
-                    created_at: Utc::now(),
-                },
-            };
-
-        let first_output = "first output".to_owned();
-        let first_descriptor = CommandOutputDescriptor::from_durable(
-            &first_output,
-            false,
-            first_output.len() as u64,
-            1,
-            true,
-        );
-        store.append_with_command_output(
-            thread,
-            completed(first_output, false, None),
-            Some(first_descriptor),
-        );
-        store.append_with_command_output(
-            thread,
-            completed("x".repeat(MAX_LIVE_COMMAND_OUTPUT * 4), true, None),
-            None,
-        );
-
-        let Some(LiveItem::Completed {
-            item:
-                Item {
-                    payload:
-                        ItemPayload::CommandExecution {
-                            output: retained, ..
-                        },
-                    ..
-                },
-            ..
-        }) = store.live_item(thread, turn, item_id)
-        else {
-            panic!("completed command item");
-        };
-        assert_eq!(retained, "");
-
-        let snapshot = store.snapshot(thread, usize::MAX).expect("snapshot");
-        let outputs = snapshot
-            .accumulated
-            .iter()
-            .filter_map(|event| {
-                let WireAgentEvent::ItemCompleted { item, .. } = event else {
-                    return None;
-                };
-                let WireItemPayload::CommandExecution { output, .. } = &item.payload else {
-                    return None;
-                };
-                Some(output)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(outputs.len(), 1);
-        assert_eq!(outputs[0].preview, "");
-        assert_eq!(outputs[0].durable_bytes, 0);
-        assert_eq!(outputs[0].original_bytes, 0);
-        assert!(!outputs[0].output_available);
     }
 
     #[tokio::test]

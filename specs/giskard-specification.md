@@ -9,7 +9,16 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.107
+**Version:** 1.108
+
+> **Amendment — no record is refused for what it says (1.108).** Two checks in the payload
+> reader failed a whole turn over one item: a command item marked truncated without its original
+> size, and a diff descriptor whose body is not in the file. Neither is something Giskard writes,
+> but either one hid a committed turn from history, and in a crashed live file it refused every
+> later turn on the thread. The original sizes are now optional, and a diff without its body is
+> kept and shown as unavailable. `giskard-admin validate` reports the missing body as damage, and
+> now lists the torn lines a crash leaves as information. No wire type, route or on-disk format
+> changes. See the changelog (BR1–BR3) and §5.4.
 
 > **Amendment — the live turn file (1.107).** A turn in flight now accumulates its payload in
 > `threads/<thread_id>/live.jsonl`, in the payload format, so a process crash, OOM or `kill -9`
@@ -362,6 +371,23 @@
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
 
+**Changelog (1.107 → 1.108), no record is refused for what it says:**
+- **BR1:** A command item's `output_original_bytes` and `output_original_lines` are optional even
+  when `output_truncated` is set. A record without them is read as written, and where a size is
+  needed, for the output descriptor and the output route, it falls back to that of the output that
+  was kept, with a warning in the log: a floor, not the original. Giskard still always writes both.
+  Such a record used to fail its whole turn, on a flat-layout thread its whole history, and a live
+  command completion was denied its output.
+- **BR2:** A diff descriptor marked available whose body is not in the file keeps its item, or
+  its place among the turn's diffs, and is marked unavailable. The transcript shows the file
+  change with "Diff unavailable" where the "View diff" button would be. Nothing was skipped, so
+  it is not counted in `skipped_records`.
+- **BR3:** `giskard-admin validate` reads a payload that parses and still reports what was wrong
+  in it, by kind. A missing diff body (BR2), and a record of a known kind whose shape this build
+  cannot read, are damage: reported with their item or line, and failing the command. A line that
+  is not JSON is what a crash mid-append leaves, tolerated and left in place (LA5): listed as
+  information, never a failure, since nothing would ever clear it.
+
 **Changelog (1.106 → 1.107), the live turn file:**
 - **LF1:** While a turn runs, its payload accumulates in `threads/<thread_id>/live.jsonl`. When the
   server attaches to a turn it registers the thread's live writer, then creates the file, only if
@@ -548,7 +574,8 @@
   error, counted, and skipped, and the turn loads from what remains. The count is delivered on the
   turn as `skipped_records` (omitted when zero) and the transcript shows a warning row under such a
   turn. A payload `format` newer than this build, and a payload that has lost its `user_input`
-  record, still fail that turn alone.
+  record, still fail that turn alone. (Since 1.108 a record that parses is never refused for what
+  it says, BR1–BR2. A file that is not valid UTF-8 still fails as a whole.)
 
 **Changelog (1.94 → 1.95), cancellable subscribe:**
 - **CS1:** A subscribe bootstrap runs in a connection-owned task with a server-side generation;
@@ -2519,8 +2546,8 @@ pub enum ItemPayload {
         cwd: PathBuf,
         output: String,               // durably retained stdout+stderr (bounded head + tail)
         output_truncated: bool,       // serde default false; omitted when false
-        output_original_bytes: Option<u64>, // present exactly when truncated
-        output_original_lines: Option<u64>, // present exactly when truncated
+        output_original_bytes: Option<u64>, // written exactly when truncated; a reader that
+        output_original_lines: Option<u64>, // finds one missing uses the kept output's (BR1)
         exit_code: Option<i32>,
         status: Option<String>,       // completed / failed / in_progress / declined
         process_id: Option<String>,   // retained for UI correlation / terminate affordance
@@ -3087,8 +3114,10 @@ exposes a small maintenance API used by a `giskard-admin` binary (or hidden UI p
 - `list_projects`, `list_threads(project)` (including active/archived status),
   `dump_thread(id)` (pretty JSON to stdout),
 - `delete_thread(id)`, `delete_project(id)` (with confirmation),
-- `validate_all` (parse every file, report corruption — per turn for an unreadable payload). The
-  `validate` command also lists every live turn file as information without failing: under a
+- `validate_report` (parse every file, report corruption — per turn for an unreadable payload, and
+  per record for damage inside a readable one, BR3). The `validate` command also lists,
+  as information without failing, the torn lines a crash left in a payload and every live turn
+  file: under a
   running server it is a turn in flight, otherwise one the thread's next turn start will commit,
 - `compact_thread(id)` (rewrite/prune the jsonl log),
 - `migrate-storage` (bulk format 1 → format 2, with `--dry-run`),

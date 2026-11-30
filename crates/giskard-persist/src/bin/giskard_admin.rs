@@ -8,8 +8,9 @@
 //!   giskard-admin dump-thread <project> <thread>   Pretty-print thread metadata JSON.
 //!   giskard-admin delete-thread <id>        Delete a thread.
 //!   giskard-admin delete-project <id>       Delete a project.
-//!   giskard-admin validate                  Validate all files, report corruption, and list live
-//!                                           turn files (information, not corruption).
+//!   giskard-admin validate                  Validate all files, report corruption, and list torn
+//!                                           payload lines and live turn files (information,
+//!                                           not corruption).
 //!   giskard-admin migrate-storage           Migrate every thread to the current storage layout.
 //!   giskard-admin prune-legacy              Delete retained pre-migration originals.
 //!   giskard-admin sweep-orphan-payloads     Delete payload files no turn record references.
@@ -293,7 +294,13 @@ async fn run() -> Result<(), String> {
         "validate" => {
             warn_if_locked(&data_dir);
             let store = giskard_persist::PersistStore::new(data_dir);
-            let errors = store.validate_all().await;
+            let giskard_persist::store::ValidationReport { errors, notes } =
+                store.validate_report().await;
+            // A torn line is what a crash mid-append leaves in a payload: tolerated, left in
+            // place as evidence, and so reported without failing. Nothing can make it go away.
+            for (path, note) in &notes {
+                println!("{}: {}", path.display(), note);
+            }
             // A live turn file is a turn in flight under a running server, or one a crash left for
             // the thread's next turn start to commit: worth knowing about, never a failure.
             for live in store.live_turn_files().await {
@@ -474,7 +481,7 @@ Commands:
   dump-thread <project> <thread>   Pretty-print thread metadata JSON
   delete-thread <project> <thread> Delete a thread
   delete-project <project>         Delete a project
-  validate                  Validate all files, report corruption, list live turn files
+  validate                  Validate all files, report corruption, list torn lines and live turn files
   migrate-storage [--dry-run]      Migrate every thread from the flat <id>.json/<id>.jsonl pair
                             to the <id>/ directory layout (index + per-turn payload files).
                             Runs automatically per thread on open; this only does it in bulk.

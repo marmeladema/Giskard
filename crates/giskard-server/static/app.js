@@ -9542,7 +9542,15 @@ function renderFileChange(body, p) {
     kind.className = "mono";
     kind.textContent = c.change || "modified";
     row.append(kind, document.createTextNode(" "), makePathLink(c.path || "", displayPathForWorkspace(c.path), null));
-    if (c.diff) {
+    if (c.diff && c.diff.available === false) {
+      // The server has this change but not its diff body, which the saved turn no longer holds
+      // (spec BR2). Say so where the button would be: a button that opened nothing would not.
+      const gone = document.createElement("span");
+      gone.className = "muted diff-unavailable";
+      gone.textContent = "Diff unavailable";
+      gone.title = "The content of this diff could not be read from the saved turn";
+      row.append(document.createTextNode(" "), gone);
+    } else if (c.diff) {
       row.append(document.createTextNode(" "));
       const diffBtn = document.createElement("button");
       diffBtn.type = "button";

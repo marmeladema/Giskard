@@ -696,3 +696,105 @@ async fn validate_lists_a_live_turn_file_and_reads_leave_it_alone() {
     assert!(run(&["dump-thread", &project, &thread]).status.success());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), live);
 }
+
+/// `validate` passes over a torn line, which a crash mid-append leaves and nothing repairs, and
+/// says so; it fails on a record that is whole but unreadable, naming its line.
+#[tokio::test]
+async fn validate_notes_a_torn_line_and_fails_on_an_unreadable_record() {
+    use giskard_core::ids::{ItemId, TurnId};
+    use giskard_core::item::{Item, ItemPayload};
+    use giskard_core::token::TokenUsage;
+    use giskard_core::turn::{Turn, TurnMode, TurnModel, TurnStatus, TurnStatusKind};
+    use giskard_core::user_input::UserInput;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let store = PersistStore::new(tmp.path().to_path_buf());
+    let project_id = ProjectId::new();
+    let thread_id = ThreadId::new();
+    store
+        .create_project(project_id, "proj", "/tmp/proj", "codex")
+        .await
+        .unwrap();
+    store
+        .create_thread(
+            project_id,
+            test_thread(project_id, thread_id, "Thread", Mode::Build, false),
+        )
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let turn = Turn {
+        id: TurnId::new(),
+        user_input: UserInput::text("hello"),
+        items: vec![Item {
+            id: ItemId::new(),
+            harness_item_id: "agent".into(),
+            payload: ItemPayload::AgentMessage { text: "hi".into() },
+            created_at: now,
+        }],
+        model: TurnModel::Known(test_model()),
+        mode: TurnMode::Known(Mode::Build),
+        status: TurnStatus {
+            kind: TurnStatusKind::Completed,
+            message: None,
+        },
+        usage: TokenUsage::new(1, 1),
+        diffs: Vec::new(),
+        started_at: now,
+        completed_at: Some(now),
+        skipped_records: 0,
+    };
+    store
+        .append_turn(project_id, thread_id, &turn)
+        .await
+        .unwrap();
+    let payload = tmp
+        .path()
+        .join("projects")
+        .join(project_id.to_string())
+        .join("threads")
+        .join(thread_id.to_string())
+        .join("turns")
+        .join(format!("{}.jsonl", turn.id));
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_giskard-admin"))
+            .env("GISKARD_DATA_DIR", tmp.path())
+            .arg("validate")
+            .output()
+            .unwrap()
+    };
+
+    let mut bytes = std::fs::read_to_string(&payload).unwrap();
+    bytes.push_str(r#"{"kind":"item","item":{"id":"#);
+    std::fs::write(&payload, &bytes).unwrap();
+    let torn = run();
+    assert!(
+        torn.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&torn.stderr)
+    );
+    let stdout = String::from_utf8(torn.stdout).unwrap();
+    assert!(
+        stdout.contains(&format!("{}.jsonl: 1 torn line skipped", turn.id)),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("All files valid."), "stdout: {stdout}");
+
+    // A whole record of a shape this build cannot read: not something a crash leaves.
+    bytes.push('\n');
+    bytes.push_str(r#"{"kind":"item","item":{"a_later_shape":true}}"#);
+    bytes.push('\n');
+    std::fs::write(&payload, &bytes).unwrap();
+    let damaged = run();
+    assert_eq!(damaged.status.code(), Some(1));
+    let stderr = String::from_utf8(damaged.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!(
+            "{}.jsonl: line 6: unreadable item record",
+            turn.id
+        )),
+        "stderr: {stderr}"
+    );
+    let stdout = String::from_utf8(damaged.stdout).unwrap();
+    assert!(stdout.contains("1 torn line skipped"), "stdout: {stdout}");
+}
