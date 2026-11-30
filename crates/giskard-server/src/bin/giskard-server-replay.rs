@@ -564,6 +564,12 @@ impl AgentHarness for ScriptedHarness {
         };
 
         let input_text = input.as_text();
+        // Every scripted turn echoes its prompt, carrying its input id, as both real adapters do
+        // (spec IN4).
+        let prompt = ScriptedPrompt {
+            text: input_text.unwrap_or_default().to_owned(),
+            input_id: input.input_id(),
+        };
         let subagent_native_thread_id = match input_text {
             Some(SCRIPTED_SUBAGENT_TRIGGER | SCRIPTED_BACKGROUND_SUBAGENT_TRIGGER) => {
                 Some(format!(
@@ -652,10 +658,7 @@ impl AgentHarness for ScriptedHarness {
         // WebSocket layer observes distinct frames (the transcript renders progressively).
         tokio::spawn(async move {
             if wait_for_steering {
-                let _ = sender.append(AgentEvent::TurnStarted {
-                    thread: thread_id,
-                    turn,
-                });
+                start_scripted_turn(&sender, thread_id, turn, &prompt);
                 return;
             }
 
@@ -677,10 +680,7 @@ impl AgentHarness for ScriptedHarness {
                     },
                     created_at: chrono::Utc::now(),
                 };
-                let _ = sender.append(AgentEvent::TurnStarted {
-                    thread: thread_id,
-                    turn,
-                });
+                start_scripted_turn(&sender, thread_id, turn, &prompt);
                 tokio::task::yield_now().await;
                 let _ = sender.append(AgentEvent::ItemCompleted {
                     thread: thread_id,
@@ -726,10 +726,7 @@ impl AgentHarness for ScriptedHarness {
                 // response to `respond_server_request`, which deliberately stays silent: a browser
                 // reload must still render the card resolved, from the server's recorded answer
                 // rather than from a harness resolved event that never comes.
-                let _ = sender.append(AgentEvent::TurnStarted {
-                    thread: thread_id,
-                    turn,
-                });
+                start_scripted_turn(&sender, thread_id, turn, &prompt);
                 tokio::task::yield_now().await;
                 let _ = sender.append(AgentEvent::ServerRequestReceived {
                     thread: thread_id,
@@ -768,10 +765,7 @@ impl AgentHarness for ScriptedHarness {
             if raise_approval {
                 // Raise an approval and deliberately leave the turn in-flight (no TurnCompleted), so
                 // the live buffer keeps the answered state for reconnect assertions.
-                let _ = sender.append(AgentEvent::TurnStarted {
-                    thread: thread_id,
-                    turn,
-                });
+                start_scripted_turn(&sender, thread_id, turn, &prompt);
                 tokio::task::yield_now().await;
                 let _ = sender.append(AgentEvent::ApprovalRequested {
                     thread: thread_id,
@@ -830,10 +824,7 @@ impl AgentHarness for ScriptedHarness {
                 } else {
                     SCRIPTED_SUBAGENT_AGENT_NAME
                 };
-                let _ = sender.append(AgentEvent::TurnStarted {
-                    thread: thread_id,
-                    turn,
-                });
+                start_scripted_turn(&sender, thread_id, turn, &prompt);
                 tokio::task::yield_now().await;
                 let _ = sender.append(AgentEvent::ItemCompleted {
                     thread: thread_id,
@@ -871,36 +862,8 @@ impl AgentHarness for ScriptedHarness {
             }
 
             if long_then_hold {
-                let _ = sender.append(AgentEvent::TurnStarted {
-                    thread: thread_id,
-                    turn,
-                });
+                start_scripted_turn(&sender, thread_id, turn, &prompt);
                 tokio::task::yield_now().await;
-                let echo_id = ItemId::new();
-                let _ = sender.append(AgentEvent::ItemStarted {
-                    thread: thread_id,
-                    turn,
-                    item: ItemStart {
-                        id: echo_id,
-                        harness_item_id: "scripted_long_turn_user".into(),
-                        kind: ItemKind::UserMessage,
-                        command: None,
-                        tool: None,
-                    },
-                });
-                let _ = sender.append(AgentEvent::ItemCompleted {
-                    thread: thread_id,
-                    turn,
-                    item: Item {
-                        id: echo_id,
-                        harness_item_id: "scripted_long_turn_user".into(),
-                        payload: ItemPayload::UserMessage {
-                            text: SCRIPTED_LONG_TURN_TRIGGER.into(),
-                            input_id: None,
-                        },
-                        created_at: chrono::Utc::now(),
-                    },
-                });
                 for k in 1..=SCRIPTED_LONG_TURN_REPLIES {
                     let item_id = ItemId::new();
                     let harness_item_id = format!("scripted_long_turn_reply_{k}");
@@ -934,10 +897,7 @@ impl AgentHarness for ScriptedHarness {
             }
 
             let item_id = ItemId::new();
-            let _ = sender.append(AgentEvent::TurnStarted {
-                thread: thread_id,
-                turn,
-            });
+            start_scripted_turn(&sender, thread_id, turn, &prompt);
             tokio::task::yield_now().await;
             if stream_reasoning {
                 // Stream the note the way a real harness does — start, text deltas, completion — so
@@ -1044,7 +1004,7 @@ impl AgentHarness for ScriptedHarness {
         &self,
         thread: &ThreadHandle,
         expected_turn: TurnId,
-        _input_id: InputId,
+        input_id: InputId,
         text: String,
     ) -> Result<(), HarnessError> {
         let Some(sender) = self.sender_for(thread.thread).await else {
@@ -1070,7 +1030,7 @@ impl AgentHarness for ScriptedHarness {
                     harness_item_id: format!("scripted_steering_user_{expected_turn}"),
                     payload: ItemPayload::UserMessage {
                         text,
-                        input_id: None,
+                        input_id: Some(input_id),
                     },
                     created_at: chrono::Utc::now(),
                 },
@@ -1244,6 +1204,52 @@ fn hash_password(password: &str) -> Result<String, String> {
         .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| format!("failed to hash replay password: {e}"))
+}
+
+/// The prompt a scripted turn echoes as its `UserMessage`.
+struct ScriptedPrompt {
+    text: String,
+    input_id: Option<InputId>,
+}
+
+/// Open a scripted turn the way a real adapter does: `TurnStarted`, then the prompt's echo,
+/// carrying the input id the server gave it (spec IN4).
+fn start_scripted_turn(
+    sender: &EventLog,
+    thread_id: ThreadId,
+    turn: TurnId,
+    prompt: &ScriptedPrompt,
+) {
+    let _ = sender.append(AgentEvent::TurnStarted {
+        thread: thread_id,
+        turn,
+    });
+    let echo_id = ItemId::new();
+    let harness_item_id = format!("scripted_user_{turn}");
+    let _ = sender.append(AgentEvent::ItemStarted {
+        thread: thread_id,
+        turn,
+        item: ItemStart {
+            id: echo_id,
+            harness_item_id: harness_item_id.clone(),
+            kind: ItemKind::UserMessage,
+            command: None,
+            tool: None,
+        },
+    });
+    let _ = sender.append(AgentEvent::ItemCompleted {
+        thread: thread_id,
+        turn,
+        item: Item {
+            id: echo_id,
+            harness_item_id,
+            payload: ItemPayload::UserMessage {
+                text: prompt.text.clone(),
+                input_id: prompt.input_id,
+            },
+            created_at: chrono::Utc::now(),
+        },
+    });
 }
 
 /// Start a reasoning note and stream `SCRIPTED_REASONING_DETAIL` into it word by word, leaving it
@@ -1573,5 +1579,42 @@ mod scripted_harness_tests {
             .unwrap();
 
         assert_eq!(claimed.thread, thread);
+    }
+
+    /// Every scripted turn opens with its prompt's echo, carrying the input id, as the real
+    /// adapters' turns do (spec IN4).
+    #[tokio::test]
+    async fn a_scripted_turn_echoes_its_prompt_with_its_input_id() {
+        let (thread, turn, input_id) = (ThreadId::new(), TurnId::new(), InputId::new());
+        let log = Arc::new(EventLog::new());
+        let mut reader = log.reader();
+        start_scripted_turn(
+            &log,
+            thread,
+            turn,
+            &ScriptedPrompt {
+                text: "fix the bug".into(),
+                input_id: Some(input_id),
+            },
+        );
+
+        assert!(matches!(
+            reader.recv().await.unwrap(),
+            AgentEvent::TurnStarted { turn: started, .. } if started == turn
+        ));
+        assert!(matches!(
+            reader.recv().await.unwrap(),
+            AgentEvent::ItemStarted { item, .. } if item.kind == ItemKind::UserMessage
+        ));
+        let AgentEvent::ItemCompleted { item, .. } = reader.recv().await.unwrap() else {
+            panic!("expected the prompt's echo");
+        };
+        assert_eq!(
+            item.payload,
+            ItemPayload::UserMessage {
+                text: "fix the bug".into(),
+                input_id: Some(input_id),
+            }
+        );
     }
 }
