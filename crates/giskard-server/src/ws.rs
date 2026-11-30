@@ -123,6 +123,11 @@ impl WsError {
         self
     }
 
+    fn request_id(mut self, request_id: Option<String>) -> Self {
+        self.info.request_id = request_id;
+        self
+    }
+
     fn process_id(mut self, process_id: impl Into<String>) -> Self {
         self.info.process_id = Some(process_id.into());
         self
@@ -211,7 +216,11 @@ fn harness_error_means_command_unmanaged(error: &HarnessError) -> bool {
         || message.contains("no background command")
 }
 
-fn steer_ws_error(error: SteerTurnError, thread_id: ThreadId) -> WsError {
+fn steer_ws_error(
+    error: SteerTurnError,
+    thread_id: ThreadId,
+    request_id: Option<String>,
+) -> WsError {
     let (code, message) = match &error {
         SteerTurnError::NotSteerable { .. }
         | SteerTurnError::Harness(HarnessError::Unsupported(_)) => (
@@ -227,6 +236,46 @@ fn steer_ws_error(error: SteerTurnError, thread_id: ThreadId) -> WsError {
         .detail(error.to_string())
         .thread(thread_id)
         .action("steer_input")
+        .request_id(request_id)
+}
+
+/// Tell the sending connection the id the server minted for its input (spec IN2): after the checks
+/// that need no harness, before the harness is called. Direct replies share the connection's
+/// ordered channel with its transcript events, so this precedes every event for that input. A
+/// frame without a `request_id` gets no reply: nothing could correlate it.
+async fn assign_input_id(
+    tx: &mpsc::Sender<ServerMessage>,
+    client_id: usize,
+    thread_id: ThreadId,
+    request_id: Option<&str>,
+    input_id: InputId,
+    action: &'static str,
+) {
+    debug!(
+        %client_id,
+        %thread_id,
+        request_id = display_opt(request_id),
+        %input_id,
+        action,
+        "minted an input id"
+    );
+    let Some(request_id) = request_id else {
+        return;
+    };
+    let reply = ServerMessage::InputAssigned {
+        thread_id,
+        request_id: request_id.to_owned(),
+        input_id,
+    };
+    if tx.send(reply).await.is_err() {
+        debug!(
+            %client_id,
+            %thread_id,
+            request_id,
+            action,
+            "input id reply could not be delivered because the WebSocket writer ended"
+        );
+    }
 }
 
 /// Tell a just-connected client which threads are already waiting on it.
@@ -394,17 +443,21 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                         continue;
                     }
                 };
-                let metadata_request_id = match &msg {
+                // A failed direct action carries the token of the frame that asked for it, so the
+                // browser fails exactly that pending action or input (spec IN5).
+                let request_id = match &msg {
                     ClientMessage::SwitchMode { request_id, .. }
                     | ClientMessage::SelectModel { request_id, .. }
                     | ClientMessage::SetPermissionPreset { request_id, .. } => {
                         Some(request_id.clone())
                     }
+                    ClientMessage::SendInput { request_id, .. }
+                    | ClientMessage::SteerInput { request_id, .. } => request_id.clone(),
                     _ => None,
                 };
                 if let Err(mut e) = handle_client_msg(&state, client_id, &tx, &mut slots, msg).await
                 {
-                    e.info.request_id = metadata_request_id;
+                    e.info.request_id = request_id;
                     error!(
                         %client_id,
                         code = %e.info.code,
@@ -509,7 +562,7 @@ async fn handle_client_msg(
         }
         ClientMessage::SendInput {
             thread_id,
-            request_id: _,
+            request_id,
             text,
             attachments,
         } => {
@@ -627,11 +680,22 @@ async fn handle_client_msg(
                 permission_preset: tf.permission_preset,
             };
 
+            // Every check that needs no harness has passed: name the input, then submit it.
+            let input_id = InputId::new();
+            assign_input_id(
+                tx,
+                client_id,
+                thread_id,
+                request_id.as_deref(),
+                input_id,
+                "send_input",
+            )
+            .await;
             state
                 .registry
                 .start_turn(
                     thread_id,
-                    UserInput::text_with_attachments(text, attachments),
+                    UserInput::text_with_attachments(text, attachments).with_input_id(input_id),
                     overrides,
                     effective_model,
                 )
@@ -640,7 +704,7 @@ async fn handle_client_msg(
         }
         ClientMessage::SteerInput {
             thread_id,
-            request_id: _,
+            request_id,
             turn_id,
             text,
         } => {
@@ -665,11 +729,19 @@ async fn handle_client_msg(
             // still be able to press Stop from the same tab while steering is pending. Codex bounds
             // its own JSON-RPC request; dropping an outer timeout future could report failure while
             // the already-queued provider request later succeeds.
+            let input_id = InputId::new();
+            assign_input_id(
+                tx,
+                client_id,
+                thread_id,
+                request_id.as_deref(),
+                input_id,
+                "steer_input",
+            )
+            .await;
             let state = state.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
-                // Minted here until step 5 answers the send with it (spec IN2).
-                let input_id = InputId::new();
                 if let Err(error) = state
                     .registry
                     .steer_turn(thread_id, turn_id, input_id, text)
@@ -679,12 +751,15 @@ async fn handle_client_msg(
                         %project_id,
                         %thread_id,
                         %turn_id,
+                        %input_id,
                         action = "steer_input",
                         %error,
                         "steering input failed"
                     );
                     if tx
-                        .send(steer_ws_error(error, thread_id).into_server_message())
+                        .send(
+                            steer_ws_error(error, thread_id, request_id).into_server_message(),
+                        )
                         .await
                         .is_err()
                     {
@@ -2220,8 +2295,10 @@ mod tests {
                 active_turn: None,
             },
             thread_id,
+            None,
         );
         assert_eq!(authority_error.info.code, "turn_not_steerable");
+        assert_eq!(authority_error.info.request_id, None);
         assert!(
             !authority_error
                 .info
@@ -2234,13 +2311,17 @@ mod tests {
         let unsupported = steer_ws_error(
             SteerTurnError::Harness(HarnessError::Unsupported("steering disabled".into())),
             thread_id,
+            None,
         );
         assert_eq!(unsupported.info.code, "turn_not_steerable");
 
         let provider_failure = steer_ws_error(
             SteerTurnError::Harness(HarnessError::Protocol("provider rejected steering".into())),
             thread_id,
+            Some("steer-1".into()),
         );
         assert_eq!(provider_failure.info.code, "turn_steer_failed");
+        // The steer's token rides on its error, so the browser fails exactly that steer (IN5).
+        assert_eq!(provider_failure.info.request_id.as_deref(), Some("steer-1"));
     }
 }

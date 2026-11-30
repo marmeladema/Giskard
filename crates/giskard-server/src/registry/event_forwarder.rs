@@ -1459,6 +1459,7 @@ impl ThreadEventForwarder {
                     event: Box::new(completion_event),
                     user_input: None,
                     command_output: None,
+                    input_id: None,
                 },
             )
             .await;
@@ -1707,6 +1708,7 @@ impl ThreadEventForwarder {
                         event: Box::new(event.clone()),
                         user_input: None,
                         command_output,
+                        input_id: None,
                     },
                 )
                 .await;
@@ -1869,6 +1871,7 @@ impl ThreadEventForwarder {
                     event: Box::new(event),
                     user_input: None,
                     command_output: None,
+                    input_id: None,
                 },
             )
             .await;
@@ -1947,6 +1950,7 @@ impl ThreadEventForwarder {
                     event: Box::new(event),
                     user_input: None,
                     command_output: None,
+                    input_id: None,
                 },
             )
             .await;
@@ -2022,6 +2026,7 @@ impl ThreadEventForwarder {
             Outbound::Transcript {
                 event: Box::new(event),
                 user_input: live_turn_user_input(&self.turn.context),
+                input_id: self.turn.context.user_input.input_id(),
                 command_output: None,
             },
         )
@@ -2450,6 +2455,7 @@ impl ThreadEventForwarder {
                 &self.authority,
                 buffer_turn,
                 live_turn_user_input(&self.turn.context),
+                self.turn.context.user_input.input_id(),
             )
         {
             if matches!(event, AgentEvent::TurnStarted { .. }) {
@@ -2464,6 +2470,7 @@ impl ThreadEventForwarder {
                     &self.authority,
                     buffer_turn,
                     live_turn_user_input(&self.turn.context),
+                    self.turn.context.user_input.input_id(),
                 );
             } else {
                 error!(
@@ -2528,6 +2535,7 @@ impl ThreadEventForwarder {
                 event: Box::new(event),
                 user_input: None,
                 command_output: None,
+                input_id: None,
             },
         )
         .await;

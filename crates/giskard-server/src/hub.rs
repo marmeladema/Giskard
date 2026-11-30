@@ -6,7 +6,7 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, warn};
 
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ProjectId, ThreadId};
+use giskard_core::ids::{InputId, ProjectId, ThreadId};
 use giskard_core::user_input::UserInput;
 use giskard_proto::{
     ErrorInfo, RunningTask, ServerMessage, ThreadDeletionProgress, ThreadRuntimeOverview,
@@ -26,6 +26,10 @@ pub enum Outbound {
         event: Box<AgentEvent>,
         /// Attached to `TurnStarted` only: the prompt text for externally started turns.
         user_input: Option<UserInput>,
+        /// Attached to `TurnStarted` only: the id of the prompt that started the turn, for every
+        /// turn Giskard started (spec IN1). `user_input` above is filled for external turns only,
+        /// so it cannot carry it.
+        input_id: Option<InputId>,
         /// Attached to `ItemCompleted` only: the durable command output of a late completion.
         command_output: Option<WireCommandOutput>,
     },
@@ -267,6 +271,7 @@ impl Hub {
             Outbound::Transcript {
                 event,
                 user_input,
+                input_id,
                 command_output,
             } => {
                 if is_internal_event(&event) {
@@ -304,10 +309,13 @@ impl Hub {
                         // `from_agent_event` always writes `user_input: None`; the prompt of an
                         // externally started turn is filled in here rather than by a second mapping.
                         if let WireAgentEvent::TurnStarted {
-                            user_input: slot, ..
+                            user_input: input_slot,
+                            input_id: id_slot,
+                            ..
                         } = &mut agent_event
                         {
-                            *slot = user_input;
+                            *input_slot = user_input;
+                            *id_slot = input_id;
                         }
                         agent_event
                     }
@@ -418,6 +426,7 @@ mod tests {
                 }),
                 user_input: None,
                 command_output: None,
+                input_id: None,
             },
         )
         .await;
@@ -445,6 +454,7 @@ mod tests {
                 }),
                 user_input: None,
                 command_output: None,
+                input_id: None,
             },
         )
         .await;
@@ -459,6 +469,7 @@ mod tests {
                 }),
                 user_input: None,
                 command_output: None,
+                input_id: None,
             },
         )
         .await;
@@ -483,6 +494,7 @@ mod tests {
                 }),
                 user_input: Some(UserInput::text("prompt")),
                 command_output: None,
+                input_id: None,
             },
         )
         .await;
@@ -514,6 +526,7 @@ mod tests {
                 }),
                 user_input: Some(UserInput::text("prompt")),
                 command_output: None,
+                input_id: None,
             },
         )
         .await;
@@ -584,6 +597,7 @@ mod tests {
                 }),
                 user_input: None,
                 command_output: Some(descriptor.clone()),
+                input_id: None,
             },
         )
         .await;
@@ -599,6 +613,7 @@ mod tests {
                 }),
                 user_input: None,
                 command_output: None,
+                input_id: None,
             },
         )
         .await;

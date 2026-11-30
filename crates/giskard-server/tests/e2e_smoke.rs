@@ -6286,6 +6286,7 @@ async fn websocket_serializes_harness_error_events() {
                 }),
                 user_input: None,
                 command_output: None,
+                input_id: None,
             },
         )
         .await;

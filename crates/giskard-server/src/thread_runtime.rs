@@ -13,7 +13,7 @@ use giskard_core::diff::CapturedDiffRecord;
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
 use giskard_core::ids::{ApprovalId, ServerRequestId, ThreadId, TurnId};
-use giskard_core::ids::{DiffId, ItemId};
+use giskard_core::ids::{DiffId, InputId, ItemId};
 use giskard_core::item::ItemPayload;
 use giskard_core::turn::Turn;
 use giskard_core::user_input::UserInput;
@@ -343,7 +343,7 @@ impl ResolvedThreadRuntime {
     #[doc(hidden)]
     pub fn replace_live_turn_for_test(&self, turn_id: TurnId, user_input: Option<UserInput>) {
         self.support
-            .replace_live_turn(&self.authority, turn_id, user_input);
+            .replace_live_turn(&self.authority, turn_id, user_input, None);
     }
 
     /// Integration-test setup that bypasses normal event orchestration to seed runtime state.
@@ -655,13 +655,14 @@ impl ThreadRuntimeSupport {
         authority: &Arc<ThreadAuthority>,
         turn_id: TurnId,
         user_input: Option<UserInput>,
+        input_id: Option<InputId>,
     ) -> Result<(), TurnId> {
         let thread_id = authority.thread_id();
         let entry = self.entry_or_create(authority);
         let mut entry = lock_unpoison(&entry, "thread runtime entry");
         entry
             .live
-            .ensure_turn_with_user_input(thread_id, turn_id, user_input)
+            .ensure_turn_with_user_input(thread_id, turn_id, user_input, input_id)
     }
 
     pub(crate) fn replace_live_turn(
@@ -669,13 +670,14 @@ impl ThreadRuntimeSupport {
         authority: &Arc<ThreadAuthority>,
         turn_id: TurnId,
         user_input: Option<UserInput>,
+        input_id: Option<InputId>,
     ) {
         let thread_id = authority.thread_id();
         let entry = self.entry_or_create(authority);
         let mut entry = lock_unpoison(&entry, "thread runtime entry");
         entry
             .live
-            .replace_turn_with_user_input(thread_id, turn_id, user_input);
+            .replace_turn_with_user_input(thread_id, turn_id, user_input, input_id);
     }
 
     pub(crate) fn resolve_live_approval(
