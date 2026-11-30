@@ -47,6 +47,7 @@ fn make_fixture() -> (ReplayFixture, ThreadId, TurnId) {
                 harness_item_id: "it_1".into(),
                 payload: ItemPayload::UserMessage {
                     text: "Fix the auth module".into(),
+                    input_id: None,
                 },
                 created_at: now,
             },
@@ -188,7 +189,7 @@ async fn open_thread_one_turn_assert_state() {
     // Event 3: ItemCompleted (UserMessage)
     if let AgentEvent::ItemCompleted { item, .. } = &events[3] {
         match &item.payload {
-            ItemPayload::UserMessage { text } => assert_eq!(text, "Fix the auth module"),
+            ItemPayload::UserMessage { text, .. } => assert_eq!(text, "Fix the auth module"),
             _ => panic!("expected UserMessage"),
         }
     } else {

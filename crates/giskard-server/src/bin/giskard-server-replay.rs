@@ -896,6 +896,7 @@ impl AgentHarness for ScriptedHarness {
                         harness_item_id: "scripted_long_turn_user".into(),
                         payload: ItemPayload::UserMessage {
                             text: SCRIPTED_LONG_TURN_TRIGGER.into(),
+                            input_id: None,
                         },
                         created_at: chrono::Utc::now(),
                     },
@@ -1066,7 +1067,10 @@ impl AgentHarness for ScriptedHarness {
                 item: Item {
                     id: ItemId::new(),
                     harness_item_id: format!("scripted_steering_user_{expected_turn}"),
-                    payload: ItemPayload::UserMessage { text },
+                    payload: ItemPayload::UserMessage {
+                        text,
+                        input_id: None,
+                    },
                     created_at: chrono::Utc::now(),
                 },
             });

@@ -168,6 +168,7 @@ async fn diff_accumulation_persists_turn_diffs() {
             thread_id,
             text: "modify files".into(),
             attachments: Vec::new(),
+            request_id: None,
         })
         .unwrap()
         .into(),

@@ -7059,7 +7059,10 @@ mod tests {
                 item: Item {
                     id: ItemId::new(),
                     harness_item_id: format!("user_{input}"),
-                    payload: ItemPayload::UserMessage { text: input.into() },
+                    payload: ItemPayload::UserMessage {
+                        text: input.into(),
+                        input_id: None,
+                    },
                     created_at: now,
                 },
             },

@@ -175,6 +175,13 @@ pub struct Item {
 pub enum ItemPayload {
     UserMessage {
         text: String,
+        /// The id of the input this item echoes, when Giskard submitted it (spec IN4).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::ids::lenient_input_id"
+        )]
+        input_id: Option<crate::ids::InputId>,
     },
     AgentMessage {
         text: String,

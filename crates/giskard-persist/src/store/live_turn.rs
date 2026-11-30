@@ -1304,7 +1304,7 @@ mod tests {
     use super::super::tests::{test_model, test_thread, write_format1_thread};
     use super::*;
     use giskard_core::diff::CapturedDiffContent;
-    use giskard_core::ids::ItemId;
+    use giskard_core::ids::{InputId, ItemId};
     use giskard_core::item::FileChangeKind;
     use giskard_core::item::{FileChangeEntry, ItemPayload};
     use giskard_core::turn::{Mode, TurnStatus, TurnStatusKind};
@@ -1743,6 +1743,93 @@ mod tests {
             all[0].usage, turn.usage,
             "the index record, not the usage records"
         );
+    }
+
+    fn user_message(text: &str, input_id: InputId, created_at: DateTime<Utc>) -> Item {
+        Item {
+            id: ItemId::new(),
+            harness_item_id: format!("user-{text}"),
+            payload: ItemPayload::UserMessage {
+                text: text.into(),
+                input_id: Some(input_id),
+            },
+            created_at,
+        }
+    }
+
+    /// Input ids ride in the payload only: the prompt's on the prologue's `user_input` record, a
+    /// steer's on its `user_message` item. Both read back from the live file and, after the commit
+    /// renames it into `turns/`, from the committed payload (spec IN1).
+    #[tokio::test]
+    async fn input_ids_ride_the_live_file_into_the_committed_payload() {
+        let fixture = Fixture::new().await;
+        let (prompt_id, steer_id) = (InputId::new(), InputId::new());
+        let echo = user_message("fix the bug", prompt_id, at("2026-10-19T09:01:00Z"));
+        let steer = user_message("and the test", steer_id, at("2026-10-19T09:02:00Z"));
+        let mut turn = turn(vec![echo.clone(), steer.clone()]);
+        turn.user_input = UserInput::text("fix the bug").with_input_id(prompt_id);
+        fixture.begin(&turn).await;
+        fixture.append(turn.id, 0, &echo, &[]).await;
+        fixture.append(turn.id, 1, &steer, &[]).await;
+
+        let live = fixture.live_bytes().await.unwrap();
+        let payload = history::parse_turn_payload(Path::new("live.jsonl"), &live).unwrap();
+        assert_eq!(payload.user_input.input_id(), Some(prompt_id));
+        assert_eq!(payload.items, vec![echo.clone(), steer.clone()]);
+
+        fixture.commit(&turn, &[]).await;
+        assert!(committed_by_rename(&fixture, turn.id).await);
+        let restarted = PersistStore::new(fixture._tmp.path().to_path_buf());
+        let committed = restarted
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(committed[0].user_input.input_id(), Some(prompt_id));
+        assert_eq!(committed[0].items, vec![echo, steer]);
+    }
+
+    /// An input id that does not parse costs only itself: its `user_input` and `item` records
+    /// still read, with the id as `None` (spec 1.108, BR1–BR2).
+    #[tokio::test]
+    #[traced_test]
+    async fn an_input_id_that_does_not_parse_reads_as_none_and_keeps_its_record() {
+        let fixture = Fixture::new().await;
+        let (prompt_id, steer_id) = (InputId::new(), InputId::new());
+        let steer = user_message("and the test", steer_id, at("2026-10-19T09:02:00Z"));
+        let mut turn = turn(vec![steer.clone()]);
+        turn.user_input = UserInput::text("fix the bug").with_input_id(prompt_id);
+        fixture.begin(&turn).await;
+        fixture.append(turn.id, 0, &steer, &[]).await;
+        fixture.crash().await;
+        let damaged = fixture
+            .live_bytes()
+            .await
+            .unwrap()
+            .replace(&prompt_id.to_string(), "NOT-AN-ID")
+            .replace(&steer_id.to_string(), "{}");
+        tokio::fs::write(fixture.paths().await.live_turn(), damaged)
+            .await
+            .unwrap();
+
+        let shown = fixture
+            .store
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(shown[0].user_input.as_text(), Some("fix the bug"));
+        assert_eq!(shown[0].user_input.input_id(), None);
+        assert_eq!(shown[0].skipped_records, 0);
+        let [item] = shown[0].items.as_slice() else {
+            panic!("expected the steer's item, got {:?}", shown[0].items);
+        };
+        assert_eq!(
+            item.payload,
+            ItemPayload::UserMessage {
+                text: "and the test".into(),
+                input_id: None
+            }
+        );
+        assert!(logs_contain("dropping an input id"));
     }
 
     /// A failed append never costs the file: it keeps what it holds, later appends carry on, and

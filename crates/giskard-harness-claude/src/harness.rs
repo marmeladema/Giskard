@@ -2265,7 +2265,9 @@ impl AgentHarness for ClaudeHarness {
         input: UserInput,
         overrides: TurnOverrides,
     ) -> Result<TurnId, HarnessError> {
-        let UserInput::Text { text, attachments } = input;
+        let UserInput::Text {
+            text, attachments, ..
+        } = input;
         let command_uuid = uuid::Uuid::new_v4().to_string();
         let line = UserLine {
             line: user_message_line(&text, &attachments, &command_uuid)?,
@@ -2576,6 +2578,7 @@ mod tests {
         UserInput::Text {
             text: value.into(),
             attachments: Vec::new(),
+            input_id: None,
         }
     }
 
@@ -2856,7 +2859,7 @@ mod tests {
             .enumerate()
             .filter_map(|(at, event)| match event {
                 AgentEvent::ItemCompleted { item, .. } => match &item.payload {
-                    giskard_core::item::ItemPayload::UserMessage { text } => {
+                    giskard_core::item::ItemPayload::UserMessage { text, .. } => {
                         Some((at, text.clone()))
                     }
                     _ => None,
@@ -6359,7 +6362,9 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 AgentEvent::ItemCompleted { item, .. } => match &item.payload {
-                    giskard_core::item::ItemPayload::UserMessage { text } => Some(text.as_str()),
+                    giskard_core::item::ItemPayload::UserMessage { text, .. } => {
+                        Some(text.as_str())
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -7527,7 +7532,7 @@ mod tests {
                 AgentEvent::ItemCompleted { item, .. } => Some(&item.payload),
                 _ => None,
             }),
-            Some(giskard_core::item::ItemPayload::UserMessage { text }) if *text == link_prompt
+            Some(giskard_core::item::ItemPayload::UserMessage { text, .. }) if *text == link_prompt
         ));
         assert!(running.iter().any(|event| matches!(
             event,
@@ -8768,7 +8773,7 @@ mod tests {
                     if item.harness_item_id.contains(":steer:") =>
                 {
                     match &item.payload {
-                        ItemPayload::UserMessage { text } => Some((*turn, text.clone())),
+                        ItemPayload::UserMessage { text, .. } => Some((*turn, text.clone())),
                         _ => None,
                     }
                 }

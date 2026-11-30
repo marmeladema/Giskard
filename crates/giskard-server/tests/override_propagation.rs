@@ -104,6 +104,7 @@ async fn send_input_snapshot_carries_model_effort_and_permission_preset() {
         thread_id,
         text: "plan it".into(),
         attachments: Vec::new(),
+        request_id: None,
     }))
     .await
     .unwrap();
@@ -153,6 +154,7 @@ async fn send_input_snapshot_carries_model_effort_and_permission_preset() {
         thread_id,
         text: "again".into(),
         attachments: Vec::new(),
+        request_id: None,
     }))
     .await
     .unwrap();
@@ -201,6 +203,7 @@ async fn send_input_snapshot_carries_model_effort_and_permission_preset() {
         thread_id,
         text: "default effort".into(),
         attachments: Vec::new(),
+        request_id: None,
     }))
     .await
     .unwrap();

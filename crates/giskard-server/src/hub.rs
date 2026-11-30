@@ -378,6 +378,7 @@ fn server_message_kind(msg: &ServerMessage) -> &'static str {
         ServerMessage::ThreadRuntimeOverview(_) => "thread_runtime_overview",
         ServerMessage::ThreadState(_) => "thread_state",
         ServerMessage::ThreadMetadataResult { .. } => "thread_metadata_result",
+        ServerMessage::InputAssigned { .. } => "input_assigned",
         ServerMessage::ThreadCatalogChanged => "thread_catalog_changed",
         ServerMessage::ThreadDeletionProgress(_) => "thread_deletion_progress",
         ServerMessage::HistoryDelta { .. } => "history_delta",

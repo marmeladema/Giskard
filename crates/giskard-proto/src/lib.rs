@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use chrono::{DateTime, Utc};
-use giskard_core::ids::{ProjectId, ThreadId, TurnId};
+use giskard_core::ids::{InputId, ProjectId, ThreadId, TurnId};
 use giskard_core::thread::ThreadKind;
 use giskard_core::user_input::UserInput;
 
@@ -57,16 +57,25 @@ pub enum ClientMessage {
     Unsubscribe {
         thread_id: ThreadId,
     },
+    /// Start a turn. The server answers the sending connection with [`ServerMessage::InputAssigned`]
+    /// before it calls the harness, and puts `request_id` on any `error` for this send (spec IN2).
     SendInput {
         thread_id: ThreadId,
+        /// The browser's token for this send; copied back, never checked (spec IN3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<UserAttachment>,
     },
     /// Append text to an already acknowledged active turn. `turn_id` is an exact precondition:
     /// a late frame must fail rather than steering whichever turn happens to be active next.
+    /// Answered like [`Self::SendInput`].
     SteerInput {
         thread_id: ThreadId,
+        /// The browser's token for this steer; copied back, never checked (spec IN3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         turn_id: TurnId,
         text: String,
     },
@@ -333,7 +342,8 @@ pub struct ErrorInfo {
     pub thread_id: Option<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
-    /// Correlates a failed direct metadata action with its browser-side pending overlay.
+    /// Correlates a failed direct action (a metadata action, `send_input`, `steer_input`) with its
+    /// browser-side pending state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     /// Command process the error refers to, when the failing action targeted a specific command
@@ -360,6 +370,15 @@ pub enum ServerMessage {
         request_id: String,
         #[serde(flatten)]
         metadata: ThreadMetadata,
+    },
+    /// The id the server minted for one `send_input` / `steer_input` (spec IN2), sent only to the
+    /// connection that sent it, after the checks that need no harness and before the harness is
+    /// called, so it precedes every event for that input. It names the input; it does not say the
+    /// agent accepted it.
+    InputAssigned {
+        thread_id: ThreadId,
+        request_id: String,
+        input_id: InputId,
     },
     /// A committed thread-catalog projection changed. The browser refetches the authoritative
     /// project list; repeated invalidations coalesce client-side.
@@ -1004,14 +1023,21 @@ mod tests {
     fn client_message_send_input_serde() {
         let msg = ClientMessage::SendInput {
             thread_id: ThreadId::new(),
+            request_id: Some("send-1".into()),
             text: "Refactor the auth module".into(),
             attachments: Vec::new(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"send_input\""));
+        assert!(json.contains("\"request_id\":\"send-1\""));
         let back: ClientMessage = serde_json::from_str(&json).unwrap();
         match back {
-            ClientMessage::SendInput { text, .. } => assert_eq!(text, "Refactor the auth module"),
+            ClientMessage::SendInput {
+                text, request_id, ..
+            } => {
+                assert_eq!(text, "Refactor the auth module");
+                assert_eq!(request_id.as_deref(), Some("send-1"));
+            }
             _ => panic!("wrong variant"),
         }
     }
@@ -1020,6 +1046,7 @@ mod tests {
     fn client_message_send_input_serde_with_attachments() {
         let msg = ClientMessage::SendInput {
             thread_id: ThreadId::new(),
+            request_id: None,
             text: "Inspect this".into(),
             attachments: vec![UserAttachment {
                 name: "diagram.png".into(),
@@ -1031,6 +1058,7 @@ mod tests {
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"data_base64\":\"aW1hZ2U=\""));
+        assert!(!json.contains("request_id"));
         let back: ClientMessage = serde_json::from_str(&json).unwrap();
         match back {
             ClientMessage::SendInput {
@@ -1051,6 +1079,7 @@ mod tests {
         let turn_id = TurnId::new();
         let msg = ClientMessage::SteerInput {
             thread_id,
+            request_id: Some("steer-1".into()),
             turn_id,
             text: "Use the existing helper instead".into(),
         };
@@ -1064,15 +1093,38 @@ mod tests {
         match back {
             ClientMessage::SteerInput {
                 thread_id: actual_thread,
+                request_id,
                 turn_id: actual_turn,
                 text,
             } => {
+                assert_eq!(request_id.as_deref(), Some("steer-1"));
                 assert_eq!(actual_thread, thread_id);
                 assert_eq!(actual_turn, turn_id);
                 assert_eq!(text, "Use the existing helper instead");
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn input_assigned_names_the_send_and_its_id() {
+        let thread_id = ThreadId::new();
+        let input_id = InputId::new();
+        let json = serde_json::to_value(ServerMessage::InputAssigned {
+            thread_id,
+            request_id: "send-1".into(),
+            input_id,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "input_assigned",
+                "thread_id": thread_id.to_string(),
+                "request_id": "send-1",
+                "input_id": input_id.to_string(),
+            })
+        );
     }
 
     #[test]

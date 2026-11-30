@@ -1643,7 +1643,9 @@ impl ApprovalResponse {
 
 pub fn map_user_input(input: &giskard_core::user_input::UserInput) -> Vec<codex_codes::UserInput> {
     match input {
-        giskard_core::user_input::UserInput::Text { text, attachments } => {
+        giskard_core::user_input::UserInput::Text {
+            text, attachments, ..
+        } => {
             let mut input = Vec::new();
             if !text.is_empty() {
                 input.push(codex_codes::UserInput::Text {
@@ -2781,7 +2783,10 @@ fn map_thread_item_complete(
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            ItemPayload::UserMessage { text }
+            ItemPayload::UserMessage {
+                text,
+                input_id: None,
+            }
         }
         codex_codes::ThreadItem::AgentMessage { text, .. } => {
             ItemPayload::AgentMessage { text: text.clone() }

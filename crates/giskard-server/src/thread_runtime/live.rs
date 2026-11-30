@@ -2867,7 +2867,10 @@ mod tests {
                 thread,
                 turn,
                 id,
-                ItemPayload::UserMessage { text: text.into() },
+                ItemPayload::UserMessage {
+                    text: text.into(),
+                    input_id: None,
+                },
             )
         };
         let prompt = ItemId::new();
