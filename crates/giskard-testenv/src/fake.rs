@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use giskard_core::approval::ApprovalDecision;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ApprovalId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::ids::{ApprovalId, InputId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::mcp::McpServerStatus;
 use giskard_core::model::{ModelDescriptor, ModelRef};
 use giskard_core::server_request::ServerRequestResponse;
@@ -51,6 +51,7 @@ pub enum Call {
     SteerTurn {
         thread: ThreadId,
         expected_turn: TurnId,
+        input_id: InputId,
         text: String,
     },
     RespondApproval {
@@ -293,6 +294,7 @@ pub struct SteerCall {
     pub thread: ThreadId,
     pub harness_thread_id: String,
     pub expected_turn: TurnId,
+    pub input_id: InputId,
     pub text: String,
     pub log: Arc<EventLog>,
 }
@@ -489,17 +491,20 @@ impl<S: Script> AgentHarness for FakeHarness<S> {
         &self,
         thread: &ThreadHandle,
         expected_turn: TurnId,
+        input_id: InputId,
         text: String,
     ) -> Result<(), HarnessError> {
         self.core.record(Call::SteerTurn {
             thread: thread.thread,
             expected_turn,
+            input_id,
             text: text.clone(),
         });
         let call = SteerCall {
             thread: thread.thread,
             harness_thread_id: thread.harness_thread_id.clone(),
             expected_turn,
+            input_id,
             text,
             log: self.core.log(thread.thread),
         };
@@ -810,7 +815,12 @@ mod tests {
         let thread = ThreadHandle::opened(ThreadId::new(), "native".into(), PathBuf::from("/tmp"));
         let expected_turn = TurnId::new();
         let error = harness
-            .steer_turn(&thread, expected_turn, "redirect now".into())
+            .steer_turn(
+                &thread,
+                expected_turn,
+                InputId::new(),
+                "redirect now".into(),
+            )
             .await
             .unwrap_err();
         assert_eq!(
@@ -829,6 +839,7 @@ mod tests {
                 thread: recorded_thread,
                 expected_turn: recorded_turn,
                 text,
+                ..
             } if recorded_thread == thread.thread
                 && recorded_turn == expected_turn
                 && text == "redirect now"

@@ -14,7 +14,9 @@ use tracing::{Instrument, debug, error, info, warn};
 use giskard_core::approval::ApprovalDecision;
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ApprovalId, ItemId, ProjectId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::ids::{
+    ApprovalId, InputId, ItemId, ProjectId, ServerRequestId, ThreadId, TurnId,
+};
 use giskard_core::item::{
     Item, ItemDelta, ItemPayload, command_status_is_running, normalized_command_status,
     tool_status_is_running,
@@ -1244,6 +1246,7 @@ impl HarnessRegistry {
         &self,
         thread_id: ThreadId,
         expected_turn: TurnId,
+        input_id: InputId,
         text: String,
     ) -> Result<(), SteerTurnError> {
         let resolved = self
@@ -1282,16 +1285,20 @@ impl HarnessRegistry {
             %project_id,
             %thread_id,
             turn_id = %expected_turn,
+            %input_id,
             harness_thread_id = %handle.harness_thread_id,
             action = "steer_turn",
             "sending steering input to harness"
         );
-        let result = harness.steer_turn(&handle, expected_turn, text).await;
+        let result = harness
+            .steer_turn(&handle, expected_turn, input_id, text)
+            .await;
         match &result {
             Ok(()) => info!(
                 %project_id,
                 %thread_id,
                 turn_id = %expected_turn,
+                %input_id,
                 harness_thread_id = %handle.harness_thread_id,
                 elapsed_ms = started.elapsed().as_millis(),
                 action = "steer_turn",
@@ -1301,6 +1308,7 @@ impl HarnessRegistry {
                 %project_id,
                 %thread_id,
                 turn_id = %expected_turn,
+                %input_id,
                 harness_thread_id = %handle.harness_thread_id,
                 elapsed_ms = started.elapsed().as_millis(),
                 action = "steer_turn",

@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use giskard_core::approval::ApprovalDecision;
 use giskard_core::error::HarnessError;
-use giskard_core::ids::{ApprovalId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::ids::{ApprovalId, InputId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::mcp::McpServerStatus;
 use giskard_core::model::{Effort, ModelDescriptor, ModelRef};
 use giskard_core::server_request::ServerRequestResponse;
@@ -2203,6 +2203,7 @@ impl AgentHarness for ClaudeHarness {
         &self,
         thread: &ThreadHandle,
         expected_turn: TurnId,
+        _input_id: InputId,
         text: String,
     ) -> Result<(), HarnessError> {
         if is_task_native_id(&thread.harness_thread_id) {
@@ -8752,7 +8753,11 @@ mod tests {
         text: &str,
     ) -> tokio::task::JoinHandle<Result<(), HarnessError>> {
         let (harness, handle, text) = (harness.clone(), handle.clone(), text.to_owned());
-        tokio::spawn(async move { harness.steer_turn(&handle, turn, text).await })
+        tokio::spawn(async move {
+            harness
+                .steer_turn(&handle, turn, InputId::new(), text)
+                .await
+        })
     }
 
     async fn settled_steer(
@@ -8832,7 +8837,7 @@ mod tests {
         let (harness, handle, mut stream, turn) =
             steerable_turn(child, ClaudeLaunchOptions::default()).await;
         harness
-            .steer_turn(&handle, turn, "also say KIWI".into())
+            .steer_turn(&handle, turn, InputId::new(), "also say KIWI".into())
             .await
             .unwrap();
         let events = until_completed(&mut stream).await;
@@ -8875,7 +8880,7 @@ mod tests {
         let (harness, handle, mut stream, turn) =
             steerable_turn(child, ClaudeLaunchOptions::default()).await;
         harness
-            .steer_turn(&handle, turn, "also say KIWI".into())
+            .steer_turn(&handle, turn, InputId::new(), "also say KIWI".into())
             .await
             .unwrap();
         let first = until_completed(&mut stream).await;
@@ -8908,7 +8913,9 @@ mod tests {
         };
         let stale = TurnId::new();
         refused(
-            harness.steer_turn(&handle, stale, "x".into()).await,
+            harness
+                .steer_turn(&handle, stale, InputId::new(), "x".into())
+                .await,
             "no active turn",
         );
         let turn = harness
@@ -8916,18 +8923,24 @@ mod tests {
             .await
             .unwrap();
         refused(
-            harness.steer_turn(&handle, turn, "x".into()).await,
+            harness
+                .steer_turn(&handle, turn, InputId::new(), "x".into())
+                .await,
             "its prompt is not taken in yet",
         );
         refused(
-            harness.steer_turn(&handle, stale, "x".into()).await,
+            harness
+                .steer_turn(&handle, stale, InputId::new(), "x".into())
+                .await,
             &format!("the active turn is {turn}"),
         );
         // A sub-agent thread is refused before anything reaches a child.
         let mut route = handle.clone();
         route.harness_thread_id = "task:toolu_1".into();
         assert!(matches!(
-            harness.steer_turn(&route, turn, "x".into()).await,
+            harness
+                .steer_turn(&route, turn, InputId::new(), "x".into())
+                .await,
             Err(HarnessError::Unsupported(_))
         ));
         assert_eq!(
@@ -9093,7 +9106,7 @@ mod tests {
             steerable_turn(child, ClaudeLaunchOptions::default()).await;
         harness.interrupt(&handle).await.unwrap();
         let error = harness
-            .steer_turn(&handle, turn, "also say KIWI".into())
+            .steer_turn(&handle, turn, InputId::new(), "also say KIWI".into())
             .await
             .unwrap_err();
         assert!(error.to_string().contains("it is being stopped"), "{error}");
@@ -9290,7 +9303,7 @@ mod tests {
             steerable_turn(child, ClaudeLaunchOptions::default()).await;
         let error = tokio::time::timeout(
             Duration::from_secs(10),
-            harness.steer_turn(&handle, turn, "also say KIWI".into()),
+            harness.steer_turn(&handle, turn, InputId::new(), "also say KIWI".into()),
         )
         .await
         .expect("the backstop answered")
@@ -9332,7 +9345,7 @@ mod tests {
             steerable_turn(child, ClaudeLaunchOptions::default()).await;
         let error = tokio::time::timeout(
             Duration::from_secs(10),
-            harness.steer_turn(&handle, turn, "also say KIWI".into()),
+            harness.steer_turn(&handle, turn, InputId::new(), "also say KIWI".into()),
         )
         .await
         .expect("the exit answered the steer")

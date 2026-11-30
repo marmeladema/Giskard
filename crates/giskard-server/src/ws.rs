@@ -14,7 +14,7 @@ use axum::{
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use giskard_core::error::{HarnessError, PersistError};
-use giskard_core::ids::{ProjectId, ThreadId, TurnId};
+use giskard_core::ids::{InputId, ProjectId, ThreadId, TurnId};
 use giskard_core::model::ModelRef;
 use giskard_core::thread::ThreadKind;
 use giskard_core::turn::{TurnMode, TurnModel, TurnOverrides};
@@ -668,7 +668,13 @@ async fn handle_client_msg(
             let state = state.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
-                if let Err(error) = state.registry.steer_turn(thread_id, turn_id, text).await {
+                // Minted here until step 5 answers the send with it (spec IN2).
+                let input_id = InputId::new();
+                if let Err(error) = state
+                    .registry
+                    .steer_turn(thread_id, turn_id, input_id, text)
+                    .await
+                {
                     warn!(
                         %project_id,
                         %thread_id,
