@@ -2945,6 +2945,7 @@ mod tests {
         for reason in [
             ForwarderExitReason::StreamEndedRecovered,
             ForwarderExitReason::StreamEndedWithoutTurn,
+            ForwarderExitReason::Detached,
             ForwarderExitReason::PersistenceBlocked,
             ForwarderExitReason::RuntimeAuthorityReplaced,
         ] {
