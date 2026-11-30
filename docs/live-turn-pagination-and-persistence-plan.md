@@ -407,7 +407,7 @@ Tests: the detailed plan lists them per layer. They cover the following:
 - the read view across every history read, with nothing written;
 - recovery at admission and at external attach (items, usage, resolved model, `completed_at`,
   recency, ledger), including the refusal and retry;
-- an abandoned writer in a running process;
+- a forwarder that stops mid-turn in a running process;
 - `into_turn` ignoring the header and `usage` records, and `validate`, including the
   effective-model comparison;
 - an integration test that starts a server on a directory prepared the way a crash leaves it,
@@ -460,10 +460,9 @@ reconciliation plan asked for amendments.
 - **Disk churn.** One small write per completed item. Thousands of items over days is nothing; a
   pathological burst is bounded by the blocking pool, not the forwarder.
 - **Writer and recovery coexistence.** The two can never coexist: the path is fixed, and a turn
-  may not start until its thread's crashed file is committed or set aside. What remains is a writer
-  abandoned inside a running process (a forwarder that exited without committing). The next turn's
-  recovery treats its entry as crashed, or discards it when the same turn is re-attached (P1 D7),
-  and a test covers it.
+  may not start until its thread's crashed file is committed or set aside. A forwarder that
+  stops without committing inside a running process lets go of its file, which makes it the same
+  case as a crash (P1 D7), and a test covers it.
 - **A crashed thread that never starts another turn.** Its file stays and reads correctly. Only the
   thread's token total, `updated_at` and the ledgers wait for the commit. Accepted.
 - **A recovery that keeps failing refuses turns on that thread.** The refusal names the path, and

@@ -112,12 +112,8 @@ impl ThreadMetadataService {
         &self,
         project_id: ProjectId,
         thread_id: ThreadId,
-        incoming: Option<TurnId>,
     ) -> Result<Option<RecoveredTurn>, PersistError> {
-        let recovered = self
-            .store
-            .recover_live_turn(project_id, thread_id, incoming)
-            .await?;
+        let recovered = self.store.recover_live_turn(project_id, thread_id).await?;
         if let Some(RecoveredTurn {
             commit: TurnCommitOutcome::MetadataMutation(mutation),
             ..
@@ -126,6 +122,19 @@ impl ThreadMetadataService {
             self.publish(project_id, mutation).await;
         }
         Ok(recovered)
+    }
+
+    /// Let go of a turn's live file without committing it, for a forwarder that is stopping.
+    /// Nothing is published: the file's turn was not committed, so no aggregate changed.
+    pub(crate) async fn abandon_live_turn(
+        &self,
+        project_id: ProjectId,
+        thread_id: ThreadId,
+        turn: TurnId,
+    ) {
+        self.store
+            .abandon_live_turn(project_id, thread_id, turn)
+            .await;
     }
 
     /// Begin the turn's live file. Nothing is published: a live file changes no aggregate the
@@ -605,7 +614,7 @@ mod tests {
         tokio::fs::write(&live_path, live).await.unwrap();
 
         let recovered = service
-            .recover_live_turn(project_id, thread_id, None)
+            .recover_live_turn(project_id, thread_id)
             .await
             .unwrap()
             .expect("the crashed turn is committed");
