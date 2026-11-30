@@ -235,7 +235,7 @@ async fn modes_models_approvals_and_plan_dump() {
         thread_id: tid,
         text: "make a plan".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();

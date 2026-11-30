@@ -182,7 +182,13 @@ let state = {
   // `{ turnId, oldestItemId, remaining, hasMore }`. Those items page in under the turn's marker row
   // before any older turn does.
   partialTurn:null, loadingTurnItems:false,
-  models:[], modelsProject:null, modelsLoadingProject:null, streamEl:null, streamItemId:null, pendingUserEl:null, pendingUserText:null,
+  models:[], modelsProject:null, modelsLoadingProject:null, streamEl:null, streamItemId:null,
+  // Optimistic user rows waiting for their echo, keyed by the request token their send carried
+  // (spec IN5): `{ token, kind: "prompt" | "steer", element, turnId, inputId }`, `inputId` null
+  // until the server's `input_assigned` names it. At most one prompt and one steer (TS3).
+  pendingInputs:new Map(),
+  // The open thread's `ThreadState.active_turn` from its latest subscribe bootstrap.
+  threadActiveTurn:null,
   streamElsByItemId:new Map(), renderedItemIds:new Set(), renderedHarnessItemIds:new Set(), renderedItemBodyByKey:new Map(), itemKindsByItemId:new Map(),
   pendingApprovals:new Map(), answeredApprovals:new Map(), answeredApprovalsById:new Map(), renderedApprovalStateKeys:new Set(), pendingServerRequests:new Map(), answeredServerRequests:new Set(), requestStates:new Map(), runtimeOverviewRevision:-1, appStatus:null, appStatusTimer:null, appStatusPoll:0, appStatusSequence:0, appStatusApplied:0,
   runningCommands:new Map(), runningTasks:new Map(), runningTasksRevision:-1, lateItemWatch:new Map(), commandBodyElsByItemId:new Map(), commandMsgElsByItemId:new Map(), commandStopRequestedByItemId:new Set(), selectedCommandId:null, pendingTaskNavigation:null, pendingTaskOpen:null, taskIntentSeq:0, taskHistoryLoading:false, taskHistoryOwner:0,
@@ -196,7 +202,7 @@ let state = {
   // point: a resync rebuilds the same items under the same keys, so the choices still apply. They
   // are dropped only when the thread they belong to is left (see clearReasoningChoices).
   reasoningChoicesByRowKey:new Map(),
-  linkifyCache:new Map(), markdownCache:new Map(), codePath:null, codeLine:null, codeOverlaySource:null, outputOverlay:null, outputOverlayRequestSeq:0, activeTurn:false, turnSteering:false, pendingSteer:null, interruptPending:false, compactPending:false,
+  linkifyCache:new Map(), markdownCache:new Map(), codePath:null, codeLine:null, codeOverlaySource:null, outputOverlay:null, outputOverlayRequestSeq:0, activeTurn:false, turnSteering:false, interruptPending:false, compactPending:false,
   awaitingInitialThreadState:false, awaitingThreadResync:false, awaitingIncrementalResync:false, resyncStickBottom:false, contextWindow:0, contextUsed:null, permissionPreset:"ask_first", currentModel:null, harnessCapabilities:{}, harnesses:[], projectHarness:null, threadHarness:null, knownHarnesses:new Set(),
   threadAuthorities:new Map(), pendingDetailConflictResyncs:new Set(),
   pendingMetadataActions:new Map(), threadListRefreshes:new Map(),
@@ -2781,9 +2787,9 @@ function clearThreadView(tid) {
   renderParentThreadButton();
   state.draftThread = null;
   state.firstTurnStartingThreadId = null;
-  state.pendingUserEl = null; state.pendingUserText = null;
+  state.pendingInputs.clear();
+  state.threadActiveTurn = null;
   state.turnSteering = false;
-  state.pendingSteer = null;
   state.compactPending = false;
   state.currentModel = null;
   state.currentModelUnreported = false;
@@ -3327,10 +3333,9 @@ function openDraftThread(pid) {
     savedModel:savedDraftModel(saved.model), savedMode:saved.mode === "plan" ? "plan" : null };
   setDraftGitStrategy(saved.gitStrategy || GIT_STRATEGY_SHARED);
   state.firstTurnStartingThreadId = null;
-  state.pendingUserEl = null;
-  state.pendingUserText = null;
+  state.pendingInputs.clear();
+  state.threadActiveTurn = null;
   state.turnSteering = false;
-  state.pendingSteer = null;
   state.compactPending = false;
   state.currentModel = null;
   state.currentModelUnreported = false;
@@ -3416,9 +3421,9 @@ async function openThread(pid, tid, title, opts) {
 
   clearThreadActivity(tid);
   setActiveViewIdentity(pid, tid);
-  state.pendingUserEl = null; state.pendingUserText = null;
+  state.pendingInputs.clear();
+  state.threadActiveTurn = null;
   state.turnSteering = !!res.turn_steering;
-  state.pendingSteer = null;
   renderParentThreadButton();
   state.threadReadOnly = false; state.readOnlyProvider = null; state.readOnlyMessage = null;
   updateReadOnlyBanner();
@@ -3810,7 +3815,7 @@ function updateComposerControls() {
   // read as a dead button. Disabling it puts the state on screen instead.
   const nothingToSend = !$("input").value.trim() && state.pendingAttachments.length === 0;
   $("sendBtn").disabled = steering
-    ? readOnly || !canSteer || !state.currentRenderTurnId || !!state.pendingSteer ||
+    ? readOnly || !canSteer || !state.currentRenderTurnId || !!pendingSteerInput() ||
       state.updateRequired || state.uiVersionCheckPending || !steeringText || !ready
     : readOnly || state.updateRequired || state.uiVersionCheckPending ||
       attachmentsLoading || modelUnresolved || nothingToSend ||
@@ -3820,7 +3825,7 @@ function updateComposerControls() {
   $("sendBtn").hidden = steering && (!canSteer || !steeringText);
   $("sendBtn").title = managedReadOnly ? "Agent-owned threads are read-only." :
     readOnly ? "Read-only thread — pick a model from a configured provider to reactivate it." :
-    steering && state.pendingSteer ? "Wait for the current steering input to be accepted." :
+    steering && pendingSteerInput() ? "Wait for the current steering input to be accepted." :
     steering && !state.currentRenderTurnId ? "Wait for the running turn to be acknowledged." :
     steering ? "Send input to the running turn" :
     attachmentsLoading ? "Wait for attached files to finish loading." :
@@ -3982,27 +3987,91 @@ window.addEventListener("offline", () => {
   setWsStatus("reconnecting", "Network is offline. Reconnect will resume when the network returns.");
   surfaceWsProblem("Network is offline. Reconnect will resume when the network returns.", "warning");
 });
+// ---- Pending inputs (spec IN5) ----
+// A prompt or steer is browser-local until its echo, the `user_message` carrying the input id the
+// server assigned it, confirms it. Every lookup is by kind or by id, never by text.
+function pendingPromptInput() {
+  for (const entry of state.pendingInputs.values()) if (entry.kind === "prompt") return entry;
+  return null;
+}
+function pendingSteerInput() {
+  for (const entry of state.pendingInputs.values()) if (entry.kind === "steer") return entry;
+  return null;
+}
+function pendingInputById(inputId) {
+  if (!inputId) return null;
+  for (const entry of state.pendingInputs.values()) {
+    if (entry.inputId && entry.inputId === String(inputId)) return entry;
+  }
+  return null;
+}
+function registerPendingInput(token, kind, element, turnId) {
+  const entry = { token, kind, element, turnId:turnId ? String(turnId) : null, inputId:null };
+  state.pendingInputs.set(token, entry);
+  return entry;
+}
+// `input_assigned`: the id the server minted for one of this tab's sends.
+function assignPendingInput(msg) {
+  const entry = state.pendingInputs.get(String(msg.request_id || ""));
+  if (!entry) return;   // the row was reset or failed since
+  entry.inputId = String(msg.input_id);
+  if (entry.element) entry.element.dataset.inputId = entry.inputId;
+}
+// A failure keeps the row, marked failed; the entry is done either way.
+function failPendingInput(entry) {
+  if (!entry) return;
+  state.pendingInputs.delete(entry.token);
+  if (entry.element && entry.element.isConnected) {
+    entry.element.classList.remove("pending");
+    entry.element.classList.add("failed");
+  }
+  if (entry.kind === "steer") updateComposerControls();
+}
+// The echo confirms the row in place: it takes the item's identity, and its body unless it shows
+// the attachments the echo cannot.
+function confirmPendingInput(entry, item, turnId) {
+  state.pendingInputs.delete(entry.token);
+  entry.element.classList.remove("pending");
+  const body = entry.element.querySelector(".body");
+  if (!preservesUserInputDisplay(body)) renderItemBodyForItem(body, item, turnId);
+  registerRenderedItemBody(body, item, turnId);
+  if (entry.kind === "steer") updateComposerControls();
+}
+// A row a reset removed from the page cannot be confirmed or failed any more.
+function dropDetachedPendingInputs() {
+  for (const [token, entry] of state.pendingInputs) {
+    if (!entry.element || !entry.element.isConnected) state.pendingInputs.delete(token);
+  }
+}
+
 function failPendingUserMessage(text) {
-  if (!state.pendingUserEl) return;
-  state.pendingUserEl.classList.remove("pending");
-  state.pendingUserEl.classList.add("failed");
-  state.pendingUserEl = null;
-  state.pendingUserText = null;
+  const entry = pendingPromptInput();
+  if (!entry) return;
+  failPendingInput(entry);
   if (text) notice(text, "error");
 }
 
-// A steering send is browser-local until Codex echoes it as a same-turn user_message. Keep that
-// optimistic row separate from the ordinary turn-start row: a steer rejection must never make the
-// real turn look idle or fail the prompt that started it.
-function failPendingSteer() {
-  const pending = state.pendingSteer;
-  if (!pending) return;
-  if (pending.element && pending.element.isConnected) {
-    pending.element.classList.remove("pending");
-    pending.element.classList.add("failed");
+// A prompt whose turn ended, or failed, without echoing it was never acknowledged by the agent
+// (a turn stopped before the CLI took its prompt in, say): fail it, so its entry cannot outlive the
+// turn and later be failed in another send's place. `turnId` null fails every pending prompt; an
+// entry not yet stamped by its `turn_started` only goes with `includeUnstarted`.
+function failPendingPrompts(turnId, includeUnstarted) {
+  for (const entry of Array.from(state.pendingInputs.values())) {
+    if (entry.kind !== "prompt") continue;
+    const ofTurn = !turnId || (entry.turnId ? entry.turnId === String(turnId) : includeUnstarted);
+    if (ofTurn) failPendingInput(entry);
   }
-  state.pendingSteer = null;
-  updateComposerControls();
+}
+
+// A steering send is browser-local until the harness echoes it. Keep that optimistic row separate
+// from the ordinary turn-start row: a steer rejection must never make the real turn look idle or
+// fail the prompt that started it. `turnId` limits it to steers into that turn; null fails all.
+function failPendingSteers(turnId) {
+  for (const entry of Array.from(state.pendingInputs.values())) {
+    if (entry.kind !== "steer") continue;
+    if (turnId && entry.turnId && entry.turnId !== String(turnId)) continue;
+    failPendingInput(entry);
+  }
 }
 
 function serverMessageThreadId(msg) {
@@ -4022,6 +4091,7 @@ function isThreadScopedServerMessage(msg) {
     case "live_turn_snapshot":
     case "running_tasks":
     case "event":
+    case "input_assigned":
       return true;
     case "request_state":
       return true;
@@ -4062,6 +4132,7 @@ function handleServer(msg, ws) {
   recordReconnectMessageReceived(ws, messageType);
   switch (msg.type) {
     case "thread_state": renderThreadState(msg, msg.active_turn); break;
+    case "input_assigned": assignPendingInput(msg); break;
     case "thread_metadata_result":
       applyThreadMetadata(msg);
       finishMetadataAction(msg.request_id);
@@ -4080,7 +4151,15 @@ function handleServer(msg, ws) {
     case "request_state": handleRequestState(msg); break;
     case "error":
       finishMetadataAction(msg.request_id);
-      if (msg.action==="steer_input") failPendingSteer();
+      // A direct error names the send it answers by its token; fail exactly that input. One without
+      // a token (`invalid_ws_message`) still fails by action, as before ids.
+      if (msg.request_id != null) {
+        failPendingInput(state.pendingInputs.get(String(msg.request_id)));
+      } else if (msg.action === "steer_input") {
+        failPendingSteers(null);
+      } else if (msg.action === "send_input") {
+        failPendingUserMessage(null);
+      }
       if (msg.code === "thread_read_only") {
         state.threadReadOnly = true;
         state.readOnlyMessage = msg.message || state.readOnlyMessage || "This thread is read-only.";
@@ -4091,9 +4170,6 @@ function handleServer(msg, ws) {
         syncModelOptionAvailability();
         updateComposerControls();
         break;   // the persistent banner replaces the transient toast
-      }
-      if (msg.action==="send_input" && state.pendingUserEl) {
-        failPendingUserMessage(null);
       }
       if (msg.action==="send_input") {
         setTurnActive(msg.code === "thread_turn_active");
@@ -4556,7 +4632,7 @@ function pendingMetadataGroup(tid, group) {
   return false;
 }
 
-function nextMetadataRequestId() {
+function nextRequestId() {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
     return globalThis.crypto.randomUUID();
   }
@@ -4564,7 +4640,7 @@ function nextMetadataRequestId() {
 }
 
 function beginMetadataAction(group, overlay) {
-  const requestId = nextMetadataRequestId();
+  const requestId = nextRequestId();
   state.pendingMetadataActions.set(requestId, {
     threadId:String(state.threadId), group, overlay
   });
@@ -4701,6 +4777,8 @@ function renderThreadState(s, activeTurn) {
   }
   applyThreadMetadata(s, recoverConflict);
   if (appliesBootstrap) {
+    // Read by the history delta that follows: whether a pending send could still become a turn.
+    state.threadActiveTurn = activeTurn;
     if (shouldResetTranscript) resetTranscriptForAuthoritativeSnapshot();
     releaseFirstTurnLockIfIdle(activeTurn);
   }
@@ -4731,9 +4809,7 @@ function resetTranscriptForAuthoritativeSnapshot() {
   // Clear transient browser-only rows first so fallback error/user bubbles cannot be appended
   // again, and so a missed turn_completed while suspended does not leave stale active-turn UI.
   $("transcript").innerHTML="";
-  state.pendingUserEl = null;
-  state.pendingUserText = null;
-  state.pendingSteer = null;
+  state.pendingInputs.clear();
   state.pendingOlder = false;
   state.loadingHistory = false;
   state.oldestTurnId = null;
@@ -4926,7 +5002,15 @@ function renderHistoryDelta(msg) {
     ? String(state.currentRenderTurnId)
     : null;
   const completedLiveTurn = !!(liveId && turns.some(turn => String(turn.id) === liveId));
-  const completedPendingTurn = !liveId && !!state.pendingUserEl && turns.length > 0;
+  // Steer rows the delta fails sit in the live block the reconcile below removes; they are kept
+  // aside and put back after the delta's turns, so the failure stays on screen.
+  const failedSteerRows = reconcilePendingInputsWithDelta(turns);
+  failedSteerRows.forEach(row => row.remove());
+  // A prompt still waiting for its `input_assigned` when the socket dropped has no id to look for
+  // (§6 of the input-ids plan): it keeps the old rule, that any completed turn settled it.
+  const unassignedPrompt = pendingPromptInput();
+  const completedPendingTurn = !liveId && !!unassignedPrompt && !unassignedPrompt.inputId &&
+    turns.length > 0;
 
   if (completedLiveTurn || completedPendingTurn) {
     // The turn that was live, or still an optimistic pending row, completed while we were
@@ -4935,7 +5019,7 @@ function renderHistoryDelta(msg) {
     reconcileInFlightTurn();
     state.pendingLiveSnapshotReconcile = false;
   } else {
-    state.pendingLiveSnapshotReconcile = !!liveId || !!state.pendingUserEl;
+    state.pendingLiveSnapshotReconcile = !!liveId || !!pendingPromptInput();
   }
 
   // Append completed-since turns. If the old live turn is still visible, insert the persisted turns
@@ -4957,11 +5041,51 @@ function renderHistoryDelta(msg) {
     state.newestPersistedTurnId = turns[turns.length - 1].id;   // advance the resume cursor
     updateGaugeFromTurns(turns);   // a live snapshot, if any, overrides this next
   }
+  for (const row of failedSteerRows) $("transcript").appendChild(row);
 
   // If the user was pinned to the bottom before the repaint, keep them there. When the turn is
   // still running the live snapshot re-applies this after it renders; for an idle thread (no live
   // snapshot) this is the final position.
   if (state.resyncStickBottom) keepTranscriptAtBottom(true);
+}
+
+// Settle the pending inputs a reconnect's history delta answers, by id (spec IN5); the one reader of
+// a persisted input id. A delta turn whose prompt is a pending send, or that holds a pending
+// steer's echo, settled it while the socket was down: the row goes, and the persisted turn about
+// to be drawn shows that input in its place. A pending send no delta turn names, on a thread the
+// bootstrap says is idle, never became a turn and is failed. While a turn runs it stays pending
+// for that turn's `turn_started` or live snapshot, which both carry its id. A pending steer whose
+// turn completed in the delta without taking it in is failed, as on `turn_completed`.
+function reconcilePendingInputsWithDelta(turns) {
+  dropDetachedPendingInputs();
+  const failedSteerRows = [];
+  const promptIds = new Set();
+  const echoedIds = new Set();
+  const turnIds = new Set();
+  for (const turn of turns) {
+    turnIds.add(String(turn.id));
+    if (turn.user_input && turn.user_input.input_id) promptIds.add(String(turn.user_input.input_id));
+    for (const item of turn.items || []) {
+      const p = item.payload || item;
+      if (p.kind === "user_message" && p.input_id) echoedIds.add(String(p.input_id));
+    }
+  }
+  for (const entry of Array.from(state.pendingInputs.values())) {
+    if (!entry.inputId) continue;
+    const settled = entry.kind === "prompt"
+      ? promptIds.has(entry.inputId) || echoedIds.has(entry.inputId)
+      : echoedIds.has(entry.inputId);
+    if (settled) {
+      state.pendingInputs.delete(entry.token);
+      if (entry.element) entry.element.remove();
+    } else if (entry.kind === "prompt" ? state.threadActiveTurn === false
+                                       : entry.turnId && turnIds.has(entry.turnId)) {
+      failPendingInput(entry);
+      if (entry.kind === "steer" && entry.element) failedSteerRows.push(entry.element);
+    }
+  }
+  updateComposerControls();
+  return failedSteerRows;
 }
 
 // Remove the in-flight turn's DOM on an incremental resync. Completed turns are immutable and stay
@@ -4981,9 +5105,7 @@ function reconcileInFlightTurn() {
   // (the DOM is the source of truth) so the live snapshot creates fresh rows for the removed turn
   // instead of deduping against stale maps or updating detached bodies.
   rebuildRenderTrackingFromDom();
-  state.pendingUserEl = null;
-  state.pendingUserText = null;
-  state.pendingSteer = null;
+  state.pendingInputs.clear();
   state.currentRenderTurnId = null;
   setTurnActive(false);
   state.streamEl = null;
@@ -5302,7 +5424,9 @@ function renderTurnItemsPage(partial, page) {
       // the row the transcript already has instead. A user turn's echo rode along in the snapshot,
       // so a persisted page returning it is an ordinary upsert.
       const isPromptEcho = p.kind === "user_message" && promptBody && !isRenderedItem(item, turnId) &&
-        p.text === provisional.dataset.copyText;
+        (provisional.dataset.inputId && p.input_id
+          ? p.input_id === provisional.dataset.inputId
+          : p.text === provisional.dataset.copyText);
       if (isPromptEcho) {
         delete provisional.dataset.liveUserInput;
         registerRenderedItemBody(promptBody, item, turnId);
@@ -5374,10 +5498,19 @@ function handleEvent(ev) {
       state.itemKindsByItemId.clear();
       clearPlanCard();   // a new turn starts a fresh plan
       // The live turn id equals its eventual persisted id, so adopt it now for row stamping and
-      // upgrade any optimistic "pending" rows (the user bubble sent before the turn started).
+      // upgrade any optimistic "pending" rows (the user bubble sent before the turn started). A
+      // turn that names its prompt's input id restamps them only when that prompt is this tab's
+      // (spec IN5): another tab's turn must not take this tab's pending send.
       state.currentRenderTurnId = ev.turn;
       if (ev.turn) {
-        document.querySelectorAll('.msg[data-turn="pending"]').forEach(m => { m.dataset.turn = ev.turn; });
+        const prompt = ev.input_id ? pendingInputById(ev.input_id) : null;
+        if (prompt && prompt.kind === "prompt") {
+          prompt.turnId = String(ev.turn);
+          if (prompt.element) prompt.element.dataset.turn = ev.turn;
+        }
+        if (!ev.input_id || (prompt && prompt.kind === "prompt")) {
+          document.querySelectorAll('.msg[data-turn="pending"]').forEach(m => { m.dataset.turn = ev.turn; });
+        }
       }
       renderLiveTurnUserInput(ev.turn, ev.user_input);
       setTurnActive(true);
@@ -5422,8 +5555,10 @@ function handleEvent(ev) {
       break;
     case "turn_completed":
       state.firstTurnStartingThreadId = null;
-      // Without its user_message acknowledgement, a pending steer lost the completion race.
-      failPendingSteer();
+      // Without its user_message acknowledgement, a pending steer lost the completion race, and a
+      // prompt was never taken in.
+      failPendingSteers(ev.turn);
+      if (ev.turn) failPendingPrompts(ev.turn, false);
       // This turn is now persisted; advance the high-water cursor and stop stamping rows to it.
       if (ev.turn) state.newestPersistedTurnId = ev.turn;
       state.currentRenderTurnId = null;
@@ -5477,8 +5612,8 @@ function handleEvent(ev) {
         state.firstTurnStartingThreadId = null;
         setTurnActive(false);
       }
-      failPendingUserMessage(null);   // resolve the optimistic bubble to a failed state
-      failPendingSteer();
+      failPendingPrompts(ev.turn, true);   // resolve the optimistic bubble to a failed state
+      failPendingSteers(ev.turn);
       errorBubble(errorText(ev.error));
       break;
     // A non-fatal advisory: show it as a warning, and do NOT fail the pending message — otherwise
@@ -5511,7 +5646,18 @@ function renderLiveTurnSnapshot(snap) {
   const stick = state.resyncStickBottom || transcriptShouldStickToBottom();
   if (state.pendingLiveSnapshotReconcile) {
     state.pendingLiveSnapshotReconcile = false;
+    // The snapshot's `turn_started` names the prompt that started the turn (spec IN1). If that is
+    // this tab's pending send, its row survives the reconcile, put back where the replay starts,
+    // so the replayed `turn_started` stamps it and the echo, now or later, confirms it by id.
+    const started = (snap && snap.accumulated || []).find(ev => ev && ev.kind === "turn_started");
+    const kept = started && started.input_id ? pendingInputById(started.input_id) : null;
+    const keptPrompt = kept && kept.kind === "prompt" && kept.element ? kept : null;
+    if (keptPrompt) keptPrompt.element.remove();
     reconcileInFlightTurn();
+    if (keptPrompt) {
+      $("transcript").appendChild(keptPrompt.element);
+      state.pendingInputs.set(keptPrompt.token, keptPrompt);
+    }
   }
   if (snap && snap.turn_id) {
     state.firstTurnStartingThreadId = null;
@@ -5649,6 +5795,7 @@ function renderLiveTurnUserInput(turnId, userInput) {
   if (exists) return;
   const body = bubble("user","you");
   body.parentElement.dataset.liveUserInput = "true";
+  if (userInput && userInput.input_id) body.parentElement.dataset.inputId = userInput.input_id;
   markAttachmentUserInput(body.parentElement, userInput && userInput.attachments);
   renderItemBody(body, { kind:"user_message", text });
 }
@@ -8843,8 +8990,9 @@ function addItem(item, turnId, fromHistory) {
     return;
   }
   const key = scopedItemKey(turnId, item && item.id);
+  const echoedInput = p.kind === "user_message" ? pendingInputById(p.input_id) : null;
   const hasPreservedUserDisplay = p.kind === "user_message" &&
-    ((state.pendingUserEl && preservesUserInputDisplay(state.pendingUserEl)) ||
+    ((echoedInput && echoedInput.element && preservesUserInputDisplay(echoedInput.element)) ||
      !!provisionalUserBodyForTurn(turnId));
   const visible = hasVisiblePayload(p) || hasPreservedUserDisplay;
   if (isRenderedItem(item, turnId)) {
@@ -8894,39 +9042,12 @@ function addItem(item, turnId, fromHistory) {
     return;
   }
   if (p.kind==="user_message") {
-    // UserMessage events are ordered within the turn. Reconcile the initiating prompt first: a
-    // user can steer with identical text before its delayed initial echo arrives, and matching the
-    // steer first would attach that initial item to the later optimistic row.
-    if (state.pendingUserEl && !state.pendingUserEl.isConnected) {
-      state.pendingUserEl = null;
-      state.pendingUserText = null;
-    }
-    if (state.pendingUserEl &&
-        (p.text===state.pendingUserText || preservesUserInputDisplay(state.pendingUserEl))) {
-      state.pendingUserEl.classList.remove("pending");
-      const pendingBody = state.pendingUserEl.querySelector(".body");
-      if (!preservesUserInputDisplay(pendingBody)) {
-        renderItemBodyForItem(pendingBody, item, turnId);
-      }
-      registerRenderedItemBody(pendingBody, item, turnId);
-      state.pendingUserEl = null;
-      state.pendingUserText = null;
-      markRenderedItem(item, turnId);
-      return;
-    }
-    if (state.pendingSteer && state.pendingSteer.element &&
-        !state.pendingSteer.element.isConnected) {
-      state.pendingSteer = null;
-    }
-    if (state.pendingSteer && String(turnId || "") === state.pendingSteer.turnId &&
-        p.text === state.pendingSteer.text) {
-      const pending = state.pendingSteer;
-      pending.element.classList.remove("pending");
-      const pendingBody = pending.element.querySelector(".body");
-      renderItemBodyForItem(pendingBody, item, turnId);
-      registerRenderedItemBody(pendingBody, item, turnId);
-      state.pendingSteer = null;
-      updateComposerControls();
+    // The echo of one of this tab's sends carries the id the server assigned it (spec IN5), which
+    // no other item has: a pending id is fresh, so history cannot take a pending row.
+    dropDetachedPendingInputs();
+    const pending = pendingInputById(p.input_id);
+    if (pending) {
+      confirmPendingInput(pending, item, turnId);
       markRenderedItem(item, turnId);
       return;
     }
@@ -11306,15 +11427,15 @@ function sendInput() {
   body.textContent = pendingUserDisplayText(text, attachments);
   const msgEl = body.parentElement;
   markAttachmentUserInput(msgEl, attachments);
-  if (!send({ type:"send_input", thread_id: state.threadId, text, attachments })) {
+  const requestId = nextRequestId();
+  if (!send({ type:"send_input", thread_id: state.threadId, request_id: requestId, text, attachments })) {
     msgEl.classList.remove("pending");
     msgEl.classList.add("failed");
     notice(`Message not sent: WebSocket is ${state.wsStatus}.`, "error");
     return;
   }
   setTurnActive(true);
-  state.pendingUserEl = msgEl;
-  state.pendingUserText = text;
+  registerPendingInput(requestId, "prompt", msgEl, null);
   clearComposerDraft(draftKey);
   clearPendingAttachments();
 }
@@ -11329,7 +11450,7 @@ function steerInput(text) {
     notice("Wait for the running turn to be acknowledged before sending more input.", "warning");
     return;
   }
-  if (state.pendingSteer) {
+  if (pendingSteerInput()) {
     notice("Wait for the current steering input to be accepted.", "warning");
     return;
   }
@@ -11344,13 +11465,14 @@ function steerInput(text) {
   const body = bubble("user pending", "you");
   body.textContent = text;
   const element = body.parentElement;
-  if (!send({ type:"steer_input", thread_id:state.threadId, turn_id:turnId, text })) {
+  const requestId = nextRequestId();
+  if (!send({ type:"steer_input", thread_id:state.threadId, request_id:requestId, turn_id:turnId, text })) {
     element.classList.remove("pending");
     element.classList.add("failed");
     notice(`Steering input not sent: WebSocket is ${state.wsStatus}.`, "error");
     return;
   }
-  state.pendingSteer = { turnId, text, element };
+  registerPendingInput(requestId, "steer", element, turnId);
   clearComposerDraft(draftKey);
   updateComposerControls();
 }
@@ -11441,8 +11563,11 @@ async function startDraftThread(text, attachments) {
   body.textContent = pendingUserDisplayText(text, attachments);
   const msgEl = body.parentElement;
   markAttachmentUserInput(msgEl, attachments);
-  state.pendingUserEl = msgEl;
-  state.pendingUserText = text;
+  // Started over HTTP: the token is never sent, only used to fail this row. On success
+  // `openThread` clears it with the row, and the first turn's prompt is drawn by whatever arrives
+  // for it (spec IN5); nothing is pending for it on the new thread.
+  const pendingToken = nextRequestId();
+  registerPendingInput(pendingToken, "prompt", msgEl, null);
   setTurnActive(true);
 
   try {
@@ -11484,10 +11609,9 @@ async function startDraftThread(text, attachments) {
     if (res.warning) notice(res.warning.message || "warning", res.warning.severity || "warning");
   } catch (e) {
     if (staleDraftContinuation(draft, draftKey, pid)) return;
+    state.pendingInputs.delete(pendingToken);
     msgEl.classList.remove("pending");
     msgEl.classList.add("failed");
-    state.pendingUserEl = null;
-    state.pendingUserText = null;
     setTurnActive(false);
     notice("Message not sent: " + e.message, "error");
   }

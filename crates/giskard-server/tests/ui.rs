@@ -611,8 +611,7 @@ async fn index_page_is_served_and_public() {
     );
     assert!(
         body.contains("function resetTranscriptForAuthoritativeSnapshot()")
-            && body.contains("state.pendingUserEl = null")
-            && body.contains("state.pendingUserText = null")
+            && body.contains("state.pendingInputs.clear();")
             && body.contains("state.oldestTurnId = null")
             && body.contains("state.hasMoreHistory = false")
             && body.contains("setTurnActive(false);"),
@@ -1509,8 +1508,9 @@ async fn index_page_is_served_and_public() {
         "UI requests server-rendered Markdown for agent text"
     );
     assert!(
-        body.contains("renderItemBodyForItem(pendingBody, item, turnId);")
-            && !body.contains("state.pendingUserEl.querySelector(\".body\").textContent = p.text;"),
+        body.contains(
+            "if (!preservesUserInputDisplay(body)) renderItemBodyForItem(body, item, turnId);"
+        ),
         "completed optimistic user messages must use the Markdown rendering path"
     );
     let append_stream = between(
@@ -2099,9 +2099,7 @@ fn browser_resubscribe_replaces_transient_transcript_state() {
     );
     for expected in [
         "$(\"transcript\").innerHTML=\"\";",
-        "state.pendingUserEl = null;",
-        "state.pendingUserText = null;",
-        "state.pendingSteer = null;",
+        "state.pendingInputs.clear();",
         "state.pendingOlder = false;",
         "state.loadingHistory = false;",
         "state.oldestTurnId = null;",
@@ -2134,13 +2132,13 @@ fn browser_marks_turn_active_when_send_is_accepted() {
     );
     assert_order(
         send_input,
-        "if (!send({ type:\"send_input\", thread_id: state.threadId, text, attachments }))",
+        "if (!send({ type:\"send_input\", thread_id: state.threadId, request_id: requestId, text, attachments }))",
         "setTurnActive(true);",
     );
     assert_order(
         send_input,
         "setTurnActive(true);",
-        "state.pendingUserEl = msgEl;",
+        "registerPendingInput(requestId, \"prompt\", msgEl, null);",
     );
 
     let error_case = between(body, "case \"error\":", "      break;\n  }");
@@ -2149,6 +2147,13 @@ fn browser_marks_turn_active_when_send_is_accepted() {
             "if (msg.action===\"send_input\") {\n        setTurnActive(msg.code === \"thread_turn_active\");\n      }"
         ),
         "send_input errors must reconcile optimistic active-turn state"
+    );
+    // A send refused as read-only is failed too: the token lookup runs before that branch's
+    // early `break`, which used to leave the row pending forever.
+    assert_order(
+        error_case,
+        "failPendingInput(state.pendingInputs.get(String(msg.request_id)));",
+        "if (msg.code === \"thread_read_only\") {",
     );
 }
 
@@ -2168,7 +2173,7 @@ fn browser_steers_only_an_acknowledged_supported_active_turn() {
         "function setTurnActive(active) {",
     );
     assert!(controls.contains(
-        "? readOnly || !canSteer || !state.currentRenderTurnId || !!state.pendingSteer ||"
+        "? readOnly || !canSteer || !state.currentRenderTurnId || !!pendingSteerInput() ||"
     ));
     assert!(controls.contains("$(\"sendBtn\").hidden = steering && (!canSteer || !steeringText);"));
     assert!(controls.contains("$(\"stopBtn\").hidden = !state.activeTurn || draft;"));
@@ -2184,11 +2189,11 @@ fn browser_steers_only_an_acknowledged_supported_active_turn() {
         "const attachments = state.pendingAttachments.slice();",
     );
     assert!(send_input.contains(
-        "send({ type:\"steer_input\", thread_id:state.threadId, turn_id:turnId, text })"
+        "send({ type:\"steer_input\", thread_id:state.threadId, request_id:requestId, turn_id:turnId, text })"
     ));
     assert!(send_input.contains("if (!state.currentRenderTurnId)"));
-    assert!(send_input.contains("if (state.pendingSteer)"));
-    assert!(send_input.contains("state.pendingSteer = { turnId, text, element };"));
+    assert!(send_input.contains("if (pendingSteerInput())"));
+    assert!(send_input.contains("registerPendingInput(requestId, \"steer\", element, turnId);"));
 
     let attachment_gate = between(
         body,
@@ -2201,27 +2206,29 @@ fn browser_steers_only_an_acknowledged_supported_active_turn() {
 #[test]
 fn browser_reconciles_pending_steering_without_clearing_the_active_turn() {
     let body = app_js();
-    let fail_steer = between(
+    let fail_input = between(
         body,
-        "function failPendingSteer() {",
+        "function failPendingInput(entry) {",
+        "function confirmPendingInput(",
+    );
+    assert!(fail_input.contains("entry.element.classList.add(\"failed\");"));
+    assert!(fail_input.contains("state.pendingInputs.delete(entry.token);"));
+    assert!(!fail_input.contains("setTurnActive("));
+    let fail_steers = between(
+        body,
+        "function failPendingSteers(turnId) {",
         "function serverMessageThreadId(msg)",
     );
-    assert!(fail_steer.contains("pending.element.classList.add(\"failed\");"));
-    assert!(fail_steer.contains("state.pendingSteer = null;"));
-    assert!(!fail_steer.contains("setTurnActive("));
-    assert!(!fail_steer.contains("pendingUser"));
+    assert!(fail_steers.contains("if (entry.kind !== \"steer\") continue;"));
+    assert!(!fail_steers.contains("setTurnActive("));
 
+    // A direct error fails exactly the input its token names; one without a token by action.
     let error_case = between(body, "case \"error\":", "      break;\n  }");
-    assert!(error_case.contains("if (msg.action===\"steer_input\") failPendingSteer();"));
-
-    let add_item = between(
-        body,
-        "function addItem(item, turnId, fromHistory) {",
-        "function scopedItemKey",
+    assert_order(
+        error_case,
+        "failPendingInput(state.pendingInputs.get(String(msg.request_id)));",
+        "} else if (msg.action === \"steer_input\") {",
     );
-    assert!(add_item.contains("String(turnId || \"\") === state.pendingSteer.turnId &&"));
-    assert!(add_item.contains("p.text === state.pendingSteer.text"));
-    assert!(add_item.contains("state.pendingSteer = null;"));
 
     let reset = between(
         body,
@@ -2233,12 +2240,12 @@ fn browser_reconciles_pending_steering_without_clearing_the_active_turn() {
         "function reconcileInFlightTurn() {",
         "function firstLiveTurnRow",
     );
-    assert!(reset.contains("state.pendingSteer = null;"));
-    assert!(reconcile.contains("state.pendingSteer = null;"));
+    assert!(reset.contains("state.pendingInputs.clear();"));
+    assert!(reconcile.contains("state.pendingInputs.clear();"));
 }
 
 #[test]
-fn browser_reconciles_identical_delayed_initial_echo_before_steering_echo() {
+fn browser_reconciles_optimistic_rows_by_input_id_not_text() {
     let body = app_js();
     let add_item = between(
         body,
@@ -2246,18 +2253,20 @@ fn browser_reconciles_identical_delayed_initial_echo_before_steering_echo() {
         "function scopedItemKey",
     );
 
-    // Both optimistic rows may contain identical text. The ordered first UserMessage must consume
-    // the initiating row; only the later echo may reach the steering-row matcher.
-    assert_order(
-        add_item,
-        "if (state.pendingUserEl &&\n        (p.text===state.pendingUserText",
-        "if (state.pendingSteer && String(turnId || \"\") === state.pendingSteer.turnId",
+    // An echo confirms the row its input id names (spec IN5); identical text, in another turn or
+    // in a prompt and a steer, decides nothing.
+    assert!(add_item.contains("const pending = pendingInputById(p.input_id);"));
+    assert!(add_item.contains("confirmPendingInput(pending, item, turnId);"));
+    assert!(!add_item.contains("p.text===state"));
+    assert!(!add_item.contains("p.text === state"));
+
+    let assigned = between(
+        body,
+        "function assignPendingInput(msg) {",
+        "function failPendingInput(entry) {",
     );
-    assert_order(
-        add_item,
-        "state.pendingUserEl = null;\n      state.pendingUserText = null;",
-        "p.text === state.pendingSteer.text",
-    );
+    assert!(assigned.contains("entry.inputId = String(msg.input_id);"));
+    assert!(body.contains("case \"input_assigned\": assignPendingInput(msg); break;"));
 }
 
 #[test]
@@ -2667,6 +2676,9 @@ fn browser_stamps_transcript_rows_with_their_turn_id() {
         started.contains("document.querySelectorAll('.msg[data-turn=\"pending\"]')"),
         "turn_started re-stamps optimistic pending rows with the real turn id"
     );
+    // ...but only for a turn without an id or one this tab's pending prompt started (spec IN5).
+    assert!(started.contains("const prompt = ev.input_id ? pendingInputById(ev.input_id) : null;"));
+    assert!(started.contains("if (!ev.input_id || (prompt && prompt.kind === \"prompt\")) {"));
 
     // A completing turn advances the high-water cursor and stops stamping rows to it.
     let completed = between(
@@ -2739,7 +2751,7 @@ fn browser_tracks_rendered_items_by_scoped_dom_identity() {
         "Giskard item identity invariant violated; refusing harness-only item upsert.",
         "if (!visible) {\n        markRenderedItem(item, turnId);\n        return;\n      }",
         "registerRenderedItemBody(existing, item, turnId);",
-        "registerRenderedItemBody(pendingBody, item, turnId);",
+        "confirmPendingInput(pending, item, turnId);",
         "registerRenderedItemBody(body, item, turnId);",
         "registerRenderedItemBody(mergedRow.querySelector(\".body\"), item, turnId);",
     ] {
@@ -2755,7 +2767,7 @@ fn browser_tracks_rendered_items_by_scoped_dom_identity() {
     );
     assert!(
         add_item.contains("now-visible upsert fall through")
-            && add_item.contains("if (state.pendingUserEl && !state.pendingUserEl.isConnected)"),
+            && add_item.contains("dropDetachedPendingInputs();"),
         "visible upserts without a body render normally, and detached pending rows are ignored"
     );
     assert!(
@@ -2831,17 +2843,51 @@ fn browser_incremental_resync_reconciles_in_flight_turn() {
         "const completedPendingTurn =",
         "for (const turn of turns) renderPersistedTurn(turn);",
     );
-    assert!(delta.contains("!liveId && !!state.pendingUserEl && turns.length > 0"));
+    // Pending inputs with an id are settled by id first (spec IN5); only a prompt still waiting for
+    // its id keeps the "any completed turn settled it" rule.
+    assert_order(
+        delta,
+        "reconcilePendingInputsWithDelta(turns);",
+        "const completedPendingTurn =",
+    );
+    assert!(delta.contains(
+        "const completedPendingTurn = !liveId && !!unassignedPrompt && !unassignedPrompt.inputId &&"
+    ));
     assert!(delta.contains("if (completedLiveTurn || completedPendingTurn)"));
     assert!(
-        delta.contains("state.pendingLiveSnapshotReconcile = !!liveId || !!state.pendingUserEl;")
+        delta.contains("state.pendingLiveSnapshotReconcile = !!liveId || !!pendingPromptInput();")
     );
+    let settle = between(
+        body,
+        "function reconcilePendingInputsWithDelta(turns) {",
+        "function reconcileInFlightTurn()",
+    );
+    assert!(settle.contains("if (turn.user_input && turn.user_input.input_id)"));
+    assert!(settle.contains("entry.kind === \"prompt\" ? state.threadActiveTurn === false"));
+    assert!(body.contains("state.threadActiveTurn = activeTurn;"));
     assert!(delta.contains("const anchor = !completedLiveTurn ? firstLiveTurnRow(liveId) : null;"));
     assert!(delta.contains("state.newestPersistedTurnId = turns[turns.length - 1].id;"));
     assert!(delta.contains("t.insertBefore(container.firstChild, anchor)"));
-    assert!(
-        body.contains("if (state.pendingLiveSnapshotReconcile) {\n    state.pendingLiveSnapshotReconcile = false;\n    reconcileInFlightTurn();"),
-        "live snapshot should reconcile the stale live block synchronously just before replay"
+    let snapshot = between(
+        body,
+        "function renderLiveTurnSnapshot(snap) {",
+        "for (const ev of (snap.accumulated||[])) handleEvent(ev);",
+    );
+    assert_order(
+        snapshot,
+        "state.pendingLiveSnapshotReconcile = false;",
+        "reconcileInFlightTurn();",
+    );
+    // A pending send the snapshot's turn_started names keeps its row across that reconcile (IN5).
+    assert_order(
+        snapshot,
+        "if (keptPrompt) keptPrompt.element.remove();",
+        "reconcileInFlightTurn();",
+    );
+    assert_order(
+        snapshot,
+        "reconcileInFlightTurn();",
+        "state.pendingInputs.set(keptPrompt.token, keptPrompt);",
     );
     let turn_started = between(body, "case \"turn_started\":", "case \"item_started\":");
     assert!(
@@ -2862,8 +2908,7 @@ fn browser_incremental_resync_reconciles_in_flight_turn() {
         "if (liveId) removeTurnRows(liveId);",
         "rebuildRenderTrackingFromDom();",
     );
-    assert!(reconcile.contains("state.pendingUserEl = null;"));
-    assert!(reconcile.contains("state.pendingUserText = null;"));
+    assert!(reconcile.contains("state.pendingInputs.clear();"));
     assert!(reconcile.contains("setTurnActive(false);"));
     let first_live = between(
         body,

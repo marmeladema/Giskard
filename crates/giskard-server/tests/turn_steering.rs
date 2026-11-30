@@ -327,7 +327,7 @@ async fn steer_input_targets_active_turn_and_persists_same_turn_user_message() {
             thread_id,
             text: "original prompt".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         },
     )
     .await;
@@ -340,7 +340,7 @@ async fn steer_input_targets_active_turn_and_persists_same_turn_user_message() {
             thread_id,
             turn_id: TurnId::new(),
             text: "stale steer".into(),
-            request_id: None,
+            request_id: "steer".into(),
         },
     )
     .await;
@@ -355,7 +355,7 @@ async fn steer_input_targets_active_turn_and_persists_same_turn_user_message() {
             thread_id,
             turn_id,
             text: "steered follow-up".into(),
-            request_id: None,
+            request_id: "steer".into(),
         },
     )
     .await;
@@ -476,7 +476,7 @@ async fn steer_input_rejects_turn_before_harness_acknowledgement() {
             thread_id,
             text: "not acknowledged yet".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         },
     )
     .await;
@@ -487,7 +487,7 @@ async fn steer_input_rejects_turn_before_harness_acknowledgement() {
             thread_id,
             turn_id,
             text: "too early".into(),
-            request_id: None,
+            request_id: "steer".into(),
         },
     )
     .await;
@@ -529,7 +529,7 @@ async fn steer_input_rejects_compaction_owner() {
             thread_id,
             turn_id: TurnId::new(),
             text: "do not steer compaction".into(),
-            request_id: None,
+            request_id: "steer".into(),
         },
     )
     .await;
@@ -560,7 +560,7 @@ async fn steer_input_failure_keeps_active_turn_owned() {
             thread_id,
             text: "keep this turn active".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         },
     )
     .await;
@@ -572,7 +572,7 @@ async fn steer_input_failure_keeps_active_turn_owned() {
             thread_id,
             turn_id,
             text: "this fails".into(),
-            request_id: None,
+            request_id: "steer".into(),
         },
     )
     .await;
@@ -611,7 +611,7 @@ async fn pending_steer_does_not_block_interrupt_on_same_websocket() {
             thread_id,
             text: "interrupt while steering".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         },
     )
     .await;
@@ -623,7 +623,7 @@ async fn pending_steer_does_not_block_interrupt_on_same_websocket() {
             thread_id,
             turn_id,
             text: "held in the harness".into(),
-            request_id: None,
+            request_id: "steer".into(),
         },
     )
     .await;
@@ -657,7 +657,7 @@ async fn reconnect_snapshot_contains_steered_input() {
             thread_id,
             text: "original reconnect prompt".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         },
     )
     .await;
@@ -669,7 +669,7 @@ async fn reconnect_snapshot_contains_steered_input() {
             thread_id,
             turn_id,
             text: "steered before reconnect".into(),
-            request_id: None,
+            request_id: "steer".into(),
         },
     )
     .await;
@@ -838,7 +838,7 @@ async fn sends_and_steers_are_answered_with_their_input_id_ahead_of_their_events
         &mut sender,
         ClientMessage::SendInput {
             thread_id,
-            request_id: Some("send-1".into()),
+            request_id: "send-1".into(),
             text: "original prompt".into(),
             attachments: Vec::new(),
         },
@@ -873,7 +873,7 @@ async fn sends_and_steers_are_answered_with_their_input_id_ahead_of_their_events
         &mut sender,
         ClientMessage::SteerInput {
             thread_id,
-            request_id: Some("steer-1".into()),
+            request_id: "steer-1".into(),
             turn_id,
             text: "steered follow-up".into(),
         },
@@ -946,7 +946,7 @@ async fn refused_sends_carry_their_request_id_and_reused_tokens_get_fresh_ids() 
         &mut socket,
         ClientMessage::SendInput {
             thread_id,
-            request_id: Some("empty".into()),
+            request_id: "empty".into(),
             text: "   ".into(),
             attachments: Vec::new(),
         },
@@ -968,7 +968,7 @@ async fn refused_sends_carry_their_request_id_and_reused_tokens_get_fresh_ids() 
             &mut socket,
             ClientMessage::SendInput {
                 thread_id,
-                request_id: Some("same".into()),
+                request_id: "same".into(),
                 text: "go".into(),
                 attachments: Vec::new(),
             },
@@ -1001,7 +1001,7 @@ async fn refused_sends_carry_their_request_id_and_reused_tokens_get_fresh_ids() 
         &mut socket,
         ClientMessage::SteerInput {
             thread_id,
-            request_id: Some("steer-x".into()),
+            request_id: "steer-x".into(),
             turn_id,
             text: "refused".into(),
         },
@@ -1028,7 +1028,7 @@ async fn the_live_snapshot_names_the_prompt_input_id() {
         &mut first,
         ClientMessage::SendInput {
             thread_id,
-            request_id: Some("send-1".into()),
+            request_id: "send-1".into(),
             text: "original prompt".into(),
             attachments: Vec::new(),
         },

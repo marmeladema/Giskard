@@ -220,7 +220,7 @@ async fn websocket_server_request_response_routes_to_harness() {
         thread_id,
         text: "ask me".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -262,7 +262,7 @@ async fn websocket_server_request_error_response_routes_to_harness() {
         thread_id,
         text: "ask me".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -303,7 +303,7 @@ async fn websocket_server_request_response_failure_can_be_retried() {
         thread_id,
         text: "ask me".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -375,7 +375,7 @@ async fn timed_out_server_request_response_republishes_pending_to_peer_tabs() {
             thread_id,
             text: "ask me".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         }))
         .await
         .unwrap();
@@ -416,7 +416,7 @@ async fn websocket_subscribe_replays_pending_server_request_snapshot() {
         thread_id,
         text: "ask me".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -470,7 +470,7 @@ async fn answered_server_request_is_not_pending_after_reconnect() {
         thread_id,
         text: "ask me".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -539,7 +539,7 @@ async fn server_request_answer_succeeds_when_the_harness_resolves_first() {
         thread_id,
         text: "ask me".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -586,7 +586,7 @@ async fn harness_failure_after_a_native_resolution_leaves_the_request_resolved()
         thread_id,
         text: "ask me".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -665,7 +665,7 @@ async fn timeout_after_a_native_resolution_republishes_resolved_to_peer_tabs() {
             thread_id,
             text: "ask me".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         }))
         .await
         .unwrap();
@@ -724,7 +724,7 @@ async fn reconnect_after_a_native_resolution_during_a_claim_does_not_re_prompt()
         thread_id,
         text: "ask me".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
