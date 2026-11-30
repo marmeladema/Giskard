@@ -2037,7 +2037,6 @@ async fn wait_for_thread_activity(
                     }
                     ServerMessage::Event { thread_id, .. }
                     | ServerMessage::HistoryDelta { thread_id, .. }
-                    | ServerMessage::InputAssigned { thread_id, .. }
                     | ServerMessage::RunningTasks { thread_id, .. } => {
                         assert_eq!(
                             thread_id, active_thread,
@@ -2089,7 +2088,10 @@ async fn wait_for_thread_activity(
                             };
                         }
                     }
+                    // `InputAssigned` is a direct reply to this socket's own send, whichever thread
+                    // it named.
                     ServerMessage::ThreadState(_)
+                    | ServerMessage::InputAssigned { .. }
                     | ServerMessage::ThreadMetadataResult { .. }
                     | ServerMessage::ThreadCatalogChanged
                     | ServerMessage::ThreadDeletionProgress(_)
@@ -2148,7 +2150,7 @@ async fn send_input_rejects_second_turn_before_turn_started() {
                 thread_id,
                 text: "first message".into(),
                 attachments: Vec::new(),
-                request_id: None,
+                request_id: "send".into(),
             })
             .unwrap()
             .into(),
@@ -2166,7 +2168,7 @@ async fn send_input_rejects_second_turn_before_turn_started() {
                 thread_id,
                 text: "overlapping message".into(),
                 attachments: Vec::new(),
-                request_id: None,
+                request_id: "send".into(),
             })
             .unwrap()
             .into(),
@@ -2191,7 +2193,7 @@ async fn send_input_rejects_second_turn_before_turn_started() {
                 thread_id,
                 text: "after completion".into(),
                 attachments: Vec::new(),
-                request_id: None,
+                request_id: "send".into(),
             })
             .unwrap()
             .into(),
@@ -2431,7 +2433,7 @@ async fn subscribe_thread_state_reports_a_turn_the_harness_has_not_streamed_yet(
                 thread_id,
                 text: "held inside the harness".into(),
                 attachments: Vec::new(),
-                request_id: None,
+                request_id: "send".into(),
             })
             .unwrap()
             .into(),
@@ -2523,7 +2525,7 @@ async fn send_input_rejects_same_thread_during_compaction() {
             thread_id,
             text: "overlap compaction".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -2818,7 +2820,7 @@ async fn compact_context_does_not_block_turns_on_other_threads_or_projects() {
             thread_id: other_thread,
             text: "work on another thread".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -2831,7 +2833,7 @@ async fn compact_context_does_not_block_turns_on_other_threads_or_projects() {
             thread_id: other_project_thread,
             text: "work on another project".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -2920,7 +2922,7 @@ async fn inactive_thread_progress_sends_activity_without_full_event_subscription
             thread_id: inactive_thread,
             text: "work in inactive thread".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -2957,7 +2959,6 @@ async fn inactive_thread_progress_sends_activity_without_full_event_subscription
                         );
                     }
                     ServerMessage::HistoryDelta { thread_id, .. }
-                    | ServerMessage::InputAssigned { thread_id, .. }
                     | ServerMessage::RunningTasks { thread_id, .. } => {
                         assert_eq!(
                             thread_id, active_thread,
@@ -2987,6 +2988,8 @@ async fn inactive_thread_progress_sends_activity_without_full_event_subscription
                             saw_final_empty_runtime = true;
                         }
                     }
+                    // A direct reply to this socket's own send, whichever thread it named.
+                    ServerMessage::InputAssigned { .. } => {}
                     ServerMessage::ThreadCatalogChanged
                     | ServerMessage::ThreadDeletionProgress(_)
                     | ServerMessage::ThreadMetadataResult { .. }
@@ -3054,7 +3057,7 @@ async fn inactive_thread_requests_send_activity_and_route_responses() {
             thread_id: inactive_thread,
             text: "approval please".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -3105,7 +3108,7 @@ async fn inactive_thread_requests_send_activity_and_route_responses() {
             thread_id: inactive_thread,
             text: "server request please".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -3192,7 +3195,7 @@ async fn approval_decision_broadcasts_resolution_to_other_tabs() {
                 thread_id,
                 text: "approval please".into(),
                 attachments: Vec::new(),
-                request_id: None,
+                request_id: "send".into(),
             })
             .unwrap()
             .into(),
@@ -4115,7 +4118,7 @@ async fn passive_subagent_command_start_streams_before_completion() {
             thread_id: child_id,
             text: "   ".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -4184,7 +4187,7 @@ async fn passive_subagent_command_start_streams_before_completion() {
                 thread_id: child_id,
                 turn_id: TurnId::new(),
                 text: "must not steer a read-only child".into(),
-                request_id: None,
+                request_id: "steer".into(),
             },
             "steer_input",
         ),
@@ -4300,7 +4303,7 @@ async fn passive_subagent_command_start_streams_before_completion() {
             thread_id: child_id,
             text: "idle child follow-up".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -6534,7 +6537,7 @@ async fn persisted_thread_can_be_reopened_before_ws_send() {
             thread_id: tid,
             text: "Hello".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -6703,7 +6706,7 @@ async fn replayed_persisted_turn_events_are_not_duplicated() {
             thread_id: tid,
             text: "new input".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -6899,7 +6902,7 @@ async fn replayed_persisted_turns_keep_reused_item_ids_separate() {
             thread_id: tid,
             text: "new input".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -7017,7 +7020,7 @@ async fn failed_turn_is_persisted_with_error_message() {
             thread_id: tid,
             text: "please summarize the repo".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -7128,7 +7131,7 @@ async fn notice_event_is_delivered_to_client() {
             thread_id: tid,
             text: "hi".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -7814,7 +7817,7 @@ async fn send_input_rejects_persisted_provider_mismatch_on_non_empty_thread() {
             thread_id: tid,
             text: "Hello".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         })
         .unwrap()
         .into(),
@@ -7951,7 +7954,7 @@ async fn login_project_thread_message() {
         thread_id: thread_id.parse().unwrap(),
         text: "Hello".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     })
     .unwrap();
     ws.send(tokio_tungstenite::tungstenite::Message::Text(

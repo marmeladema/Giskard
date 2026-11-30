@@ -62,8 +62,7 @@ pub enum ClientMessage {
     SendInput {
         thread_id: ThreadId,
         /// The browser's token for this send; copied back, never checked (spec IN3).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<String>,
+        request_id: String,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<UserAttachment>,
@@ -74,8 +73,7 @@ pub enum ClientMessage {
     SteerInput {
         thread_id: ThreadId,
         /// The browser's token for this steer; copied back, never checked (spec IN3).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<String>,
+        request_id: String,
         turn_id: TurnId,
         text: String,
     },
@@ -1025,7 +1023,7 @@ mod tests {
     fn client_message_send_input_serde() {
         let msg = ClientMessage::SendInput {
             thread_id: ThreadId::new(),
-            request_id: Some("send-1".into()),
+            request_id: "send-1".into(),
             text: "Refactor the auth module".into(),
             attachments: Vec::new(),
         };
@@ -1038,7 +1036,7 @@ mod tests {
                 text, request_id, ..
             } => {
                 assert_eq!(text, "Refactor the auth module");
-                assert_eq!(request_id.as_deref(), Some("send-1"));
+                assert_eq!(request_id, "send-1");
             }
             _ => panic!("wrong variant"),
         }
@@ -1048,7 +1046,7 @@ mod tests {
     fn client_message_send_input_serde_with_attachments() {
         let msg = ClientMessage::SendInput {
             thread_id: ThreadId::new(),
-            request_id: None,
+            request_id: "send-2".into(),
             text: "Inspect this".into(),
             attachments: vec![UserAttachment {
                 name: "diagram.png".into(),
@@ -1060,7 +1058,10 @@ mod tests {
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"data_base64\":\"aW1hZ2U=\""));
-        assert!(!json.contains("request_id"));
+        // A frame without its token is not a send (spec IN2).
+        let mut missing: serde_json::Value = serde_json::from_str(&json).unwrap();
+        missing.as_object_mut().unwrap().remove("request_id");
+        assert!(serde_json::from_value::<ClientMessage>(missing).is_err());
         let back: ClientMessage = serde_json::from_str(&json).unwrap();
         match back {
             ClientMessage::SendInput {
@@ -1081,7 +1082,7 @@ mod tests {
         let turn_id = TurnId::new();
         let msg = ClientMessage::SteerInput {
             thread_id,
-            request_id: Some("steer-1".into()),
+            request_id: "steer-1".into(),
             turn_id,
             text: "Use the existing helper instead".into(),
         };
@@ -1099,7 +1100,7 @@ mod tests {
                 turn_id: actual_turn,
                 text,
             } => {
-                assert_eq!(request_id.as_deref(), Some("steer-1"));
+                assert_eq!(request_id, "steer-1");
                 assert_eq!(actual_thread, thread_id);
                 assert_eq!(actual_turn, turn_id);
                 assert_eq!(text, "Use the existing helper instead");

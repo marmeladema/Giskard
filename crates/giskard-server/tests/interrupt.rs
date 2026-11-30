@@ -278,7 +278,7 @@ async fn websocket_interrupt_reaches_live_harness_turn() {
         thread_id,
         text: "run for a while".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -326,7 +326,7 @@ async fn websocket_interrupt_timeout_surfaces_error() {
         thread_id,
         text: "sleep".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -357,7 +357,7 @@ async fn websocket_terminate_running_command_marks_terminating_until_terminal_ev
         thread_id,
         text: "run for a while".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -419,7 +419,7 @@ async fn websocket_subscribe_replays_running_command_snapshot() {
             thread_id,
             text: "run for a while".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         }))
         .await
         .unwrap();
@@ -499,7 +499,7 @@ async fn no_active_for_after_turn_command_clears_stale_snapshot(behavior: Termin
         thread_id,
         text: "run for a while".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -585,7 +585,7 @@ async fn terminate_failure_preserves_snapshot(behavior: TerminateBehavior, expec
         thread_id,
         text: "run for a while".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();

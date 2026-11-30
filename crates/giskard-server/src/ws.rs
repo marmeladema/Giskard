@@ -241,27 +241,23 @@ fn steer_ws_error(
 
 /// Tell the sending connection the id the server minted for its input (spec IN2): after the checks
 /// that need no harness, before the harness is called. Direct replies share the connection's
-/// ordered channel with its transcript events, so this precedes every event for that input. A
-/// frame without a `request_id` gets no reply: nothing could correlate it.
+/// ordered channel with its transcript events, so this precedes every event for that input.
 async fn assign_input_id(
     tx: &mpsc::Sender<ServerMessage>,
     client_id: usize,
     thread_id: ThreadId,
-    request_id: Option<&str>,
+    request_id: &str,
     input_id: InputId,
     action: &'static str,
 ) {
     debug!(
         %client_id,
         %thread_id,
-        request_id = display_opt(request_id),
+        request_id,
         %input_id,
         action,
         "minted an input id"
     );
-    let Some(request_id) = request_id else {
-        return;
-    };
     let reply = ServerMessage::InputAssigned {
         thread_id,
         request_id: request_id.to_owned(),
@@ -452,7 +448,7 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                         Some(request_id.clone())
                     }
                     ClientMessage::SendInput { request_id, .. }
-                    | ClientMessage::SteerInput { request_id, .. } => request_id.clone(),
+                    | ClientMessage::SteerInput { request_id, .. } => Some(request_id.clone()),
                     _ => None,
                 };
                 if let Err(mut e) = handle_client_msg(&state, client_id, &tx, &mut slots, msg).await
@@ -686,7 +682,7 @@ async fn handle_client_msg(
                 tx,
                 client_id,
                 thread_id,
-                request_id.as_deref(),
+                &request_id,
                 input_id,
                 "send_input",
             )
@@ -734,7 +730,7 @@ async fn handle_client_msg(
                 tx,
                 client_id,
                 thread_id,
-                request_id.as_deref(),
+                &request_id,
                 input_id,
                 "steer_input",
             )
@@ -758,7 +754,7 @@ async fn handle_client_msg(
                     );
                     if tx
                         .send(
-                            steer_ws_error(error, thread_id, request_id).into_server_message(),
+                            steer_ws_error(error, thread_id, Some(request_id)).into_server_message(),
                         )
                         .await
                         .is_err()

@@ -262,9 +262,9 @@ server-request responses both include `thread_id` so the runtime registry can va
 the request atomically instead of consulting a global request-to-thread routing map.
 See [Sub-agent threads](subagents.md) for the full contract.
 
-The WebSocket distinguishes starting work from steering it. `SendInput { thread_id, request_id?,
+The WebSocket distinguishes starting work from steering it. `SendInput { thread_id, request_id,
 text, attachments? }` starts a new turn and remains rejected with `thread_turn_active` if one
-already owns the thread. `SteerInput { thread_id, request_id?, turn_id, text }` appends text to
+already owns the thread. `SteerInput { thread_id, request_id, turn_id, text }` appends text to
 that exact acknowledged
 active user turn; it never creates a new turn or queues a follow-up. Steering rejects stale or
 unacknowledged IDs, manual compaction, persistence-blocked and read-only threads, and unsupported
@@ -272,17 +272,18 @@ harnesses. Success appears through the ordinary same-turn `UserMessage` item. A 
 error is sent only to the initiating client and does not clear the real active turn. Attachments
 are disabled while a turn is active because steering is text-only.
 
-The server mints an input id (a random v4 UUID, as a lowercase string) for every prompt and steer;
-a client never sends one. When a `SendInput` or `SteerInput` carries a `request_id`, the server
-answers the sending connection, and only it, with `InputAssigned { thread_id, request_id,
-input_id }` once the checks that need no harness have passed and before the harness is called.
-Replies and transcript events share the connection's ordered lane, so the reply precedes every
-event for that input. It names the input; acceptance is still the turn's `turn_started` and the
-echo. A failure, before or after the reply, is an `Error` carrying the frame's `request_id`. The
-token is copied back, never checked: a reused token gets a fresh id each time. The echoed
-`UserMessage` item carries `input_id`, and `turn_started` carries the prompt's `input_id` for every
-turn Giskard started, live and at the head of a `LiveTurnSnapshot`. Ids are also stored in the
-turn payload, but nothing reads them back except a reconnect's `HistoryDelta`.
+The server mints an input id (a random v4 UUID, as a lowercase string) for every prompt and steer; a
+client never sends one. Both frames require a `request_id`, the browser's token for that send (a
+frame without one is `invalid_ws_message`). The server answers the sending connection, and only it,
+with `InputAssigned { thread_id, request_id, input_id }` once the checks that need no harness have
+passed and before the harness is called. Replies and transcript events share the connection's
+ordered lane, so the reply precedes every event for that input. It names the input; acceptance is
+still the turn's `turn_started` and the echo. A failure, before or after the reply, is an `Error`
+carrying the frame's `request_id`. The token is copied back, never checked: a reused token gets a
+fresh id each time. The echoed `UserMessage` item carries `input_id`, and `turn_started` carries the
+prompt's `input_id` for every turn Giskard started, live and at the head of a `LiveTurnSnapshot`.
+Ids are also stored in the turn payload, but nothing reads them back except a reconnect's
+`HistoryDelta`.
 
 `GET /api/projects/{id}/threads/{thread_id}/history` returns completed turns oldest-first as
 `{ thread_id, turns, has_more }`. `before=<TurnId>` selects the page immediately before that turn;

@@ -112,7 +112,7 @@ async fn running_tool_call_surfaces_in_running_tasks_snapshot() {
         thread_id,
         text: "search wikipedia".into(),
         attachments: Vec::new(),
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();

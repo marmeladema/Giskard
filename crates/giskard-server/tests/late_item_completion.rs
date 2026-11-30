@@ -281,7 +281,7 @@ async fn send_input(fixture: &Fixture, socket: &mut TestWs) {
             thread_id: fixture.thread_id,
             text: "run the suite".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         }))
         .await
         .unwrap();

@@ -157,7 +157,7 @@ async fn answered_approval_is_not_pending_after_reconnect() {
         thread_id,
         text: "please".into(),
         attachments: vec![],
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -271,7 +271,7 @@ async fn pending_approval_is_replayed_to_a_client_that_connects_later() {
         thread_id,
         text: "please".into(),
         attachments: vec![],
-        request_id: None,
+        request_id: "send".into(),
     }))
     .await
     .unwrap();
@@ -364,7 +364,7 @@ async fn timed_out_approval_republishes_pending_to_peer_tabs() {
             thread_id,
             text: "please".into(),
             attachments: Vec::new(),
-            request_id: None,
+            request_id: "send".into(),
         }))
         .await
         .unwrap();
