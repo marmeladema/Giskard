@@ -23,13 +23,15 @@ on disk, a new record kind, three new header fields, and a recovery path that wr
 2. Committing the turn **finishes the file instead of writing it**: the status and diff records are
    appended, the file is fsynced and renamed to `turns/<turn_id>.jsonl`, and the index record is
    appended as today. Payload first, index last, unchanged.
-3. **A crashed turn is readable at once and committed at the next turn start.** A `live.jsonl` that
-   no running writer owns is a turn the process died inside.
-   - **Until the thread's next turn:** every history read shows it as an `Interrupted` turn holding
+3. **A crashed turn is readable at once and committed when its thread is opened.** A `live.jsonl`
+   that no running writer owns is a turn its writer stopped inside. (The first design committed it
+   at the thread's next turn start; spec 1.109 moved it, see D7.)
+   - **Until the thread is opened:** every history read shows it as an `Interrupted` turn holding
      the items it recorded. Nothing is written.
-   - **When the next turn starts:** the turn is committed, crediting the last usage it recorded to
+   - **When the thread is opened:** the turn is committed, crediting the last usage it recorded to
      the model the turn ran on. Its completion time comes from its items, never from the clock.
-   - **If that commit fails:** a turn Giskard starts is refused.
+   - **If that commit fails:** it is tried again at each turn start, and a turn Giskard starts is
+     refused while it keeps failing.
 4. Writing the live file is best effort, and a file that holds a turn is never deleted. A failed
    append leaves the file as it is, and the commit appends what is missing. A commit that cannot
    finish the file fails and leaves it for recovery. The whole-file write remains only for a turn
@@ -225,7 +227,7 @@ one property the milestone exists to deliver: finishing a turn is a rename.
 
   There is no temp file and no rename at birth. Readers never mistake a file being born for a
   crashed one, because the entry exists before the file does (D7, Races). A server that dies during
-  steps 2–3 leaves a file whose prologue is incomplete: readers ignore it, and the next turn's
+  steps 2–3 leaves a file whose prologue is incomplete: readers ignore it, and the thread's next
   recovery deletes it (D7). Nothing of that turn was saved yet, so nothing is lost beyond what is
   lost today.
 
@@ -331,11 +333,12 @@ one property the milestone exists to deliver: finishing a turn is a rename.
      record and the `diff` records, all with bodies inline exactly as the whole-file writer puts
      them. The `usage` record is what recovery credits if this commit fails past this point;
   2. `sync_all`s the handle and closes it;
-  3. creates `turns/` if needed and renames `live.jsonl` to `turns/<turn_id>.jsonl`;
+  3. creates `turns/` if needed and links `live.jsonl` to `turns/<turn_id>.jsonl`, so the file has
+     both names;
   4. appends the index record, through the existing branch;
-  5. only then removes the entry, under the registry's mutex.
+  5. only then removes the live name, and the entry under the registry's mutex.
 
-  Payload first, index last, with the cache update untouched. The entry outlives the rename and the
+  Payload first, index last, with the cache update untouched. The entry outlives the move and the
   index append, so a reader never sees an unowned file for a turn that is committing. The
   forwarder's commit path does not change: `persist_turn` → `append_turn_with_diffs` → store.
 
@@ -344,9 +347,9 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   - If the file cannot be finished or renamed, it stays in place with its entry (without its handle,
     so readers still treat it as owned) and the commit fails. The thread is blocked as for any failed
     commit; after a restart the file is a crashed turn, shown and recovered (D7).
-  - If the index record cannot be appended after the rename, the payload is moved back to
-    `live.jsonl`, for the same outcome. Unreferenced in `turns/` nothing would show it. Recovery's
-    own commit goes through the same code.
+  - If the index record cannot be appended, the committed name is removed again and the file
+    keeps its live name, for the same outcome. Unreferenced in `turns/` nothing would show it.
+    Recovery's own commit goes through the same code.
   - A turn recovered this way reads as `Interrupted` although it completed: a live file's `status`
     record is ignored (D7).
 
@@ -359,12 +362,12 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   failed birth, a turn whose forwarder never attached. A commit that finds another turn's entry
   registered leaves it and its file alone and writes whole.
 
-  The rename never replaces what is already at `turns/<turn_id>.jsonl`. It is a hard link to the
-  new name, which fails if the name is taken, followed by an unlink of the old one: all it asks of
-  the filesystem is hard links, where `renameat2` with `NOREPLACE` is refused by NFS, 9p and older
-  ZFS. A crash between the two steps leaves both names on one file, and the next attempt, the
-  commit's or recovery's, finishes the move: a target that already is the same file only needs the
-  old name removed. If that path holds this turn's readable payload, the live file is set aside as
+  The move never replaces what is already at `turns/<turn_id>.jsonl`. It is a hard link to the new
+  name, which fails if the name is taken, then the index record, then an unlink of the old name: all
+  it asks of the filesystem is hard links, where `renameat2` with `NOREPLACE` is refused by NFS, 9p
+  and older ZFS. A crash between the steps leaves both names on one file, and the next attempt, the
+  commit's or recovery's, finishes the move: a target that already is the same file is that link,
+  already made. If that path holds this turn's readable payload, the live file is set aside as
   `live.jsonl.superseded-<ts>` and the commit takes its existing "payload exists" branch, warning
   included: the durable payload is kept, as on a retry. If it holds anything else, the commit fails
   and the live file stays, as for any failed rename.
@@ -390,8 +393,8 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   of being bet on that write.
 
 - **D7. Recovery.** A `live.jsonl` whose thread has no entry in the registry (D4), and whose
-  prologue is complete, is a crashed turn. It is readable at once and committed when the thread's
-  next turn starts. A complete prologue is two complete lines: birth writes the `turn_header` and
+  prologue is complete, is a crashed turn. It is readable at once and committed when the thread is
+  next opened. A complete prologue is two complete lines: birth writes the `turn_header` and
   the `user_input` record in one write before anything else, so a file with fewer is a birth that
   never finished (D2). It is judged by shape, never by whether those two records parse: a file
   past its prologue is a turn, however damaged its first lines are. The shape is this format's:
@@ -476,14 +479,14 @@ one property the milestone exists to deliver: finishing a turn is a rename.
      read it does the same. Both are recovery failures, so turns on the thread are refused until
      a build that reads it runs, or the file is dealt with.
   4. Otherwise it builds `turn_from_live_file`, appends the newline guard and the `status` record,
-     fsyncs, renames into `turns/`, and appends the index record. The `status` record is skipped
+     fsyncs, links it into `turns/`, appends the index record, and only then removes the live
+     name (D5). The `status` record is skipped
      when the file's last one already is it: an attempt that failed on the rename or the index
      append left it there, and retries must not pile up copies. This goes through the
      `_unlocked(recency)` half of `append_turn_with_diffs_and_update_aggregates` with
      `ThreadRecency::RestoreActivity(completed_at)`, the repair rule of §5.4: a thread that died days
-     ago does not jump to the top of the list. If the index append fails after the rename, the file
-     is renamed back so the next attempt sees it. If that also fails, the payload is an unreferenced
-     file, as a failed commit leaves today.
+     ago does not jump to the top of the list. If the index append fails, the committed name is
+     removed again and the file keeps its live name, so the next attempt sees it.
   5. It logs at `warn` with `project_id`, `thread_id`, `turn_id`, `items`, `skipped_records` and
      `action = "recover_live_turn"`. It returns a `RecoveredTurn { model, usage, completed_at,
      mutation }`.
@@ -526,12 +529,16 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   - **Birth** registers its entry before it creates the file. A reader either sees the entry and
     skips, or opens no file. A file the reader did open cannot be replaced by a birth, because
     birth's `create_new` refuses an existing path.
-  - **Commit** renames the file before it removes the entry. A reader either sees the entry and
-    skips, or finds the file already gone.
+  - **Commit** removes the file's live name before it removes the entry. A reader either sees the
+    entry and skips, or finds the file already gone.
 
   The mutex is held only for a lookup and an `open`, never while a file is read or written. Results
-  are deduplicated by turn id against the index. A read inside recovery's rename-to-index window can
-  miss the turn once: the same window any commit has today between payload and index.
+  are deduplicated by turn id against the index.
+
+  **A recovered turn is never in neither place.** Recovery runs as a thread is opened, which is
+  when its history is first read, so the two race by design. Recovery therefore removes the live
+  name only after the index record is appended: a read sees the turn from the file, from both
+  (and deduplicates), or from the index, and never from neither.
 
 - **D8. Operator surface.** A new `PersistStore::live_turn_files()` lists every `live.jsonl` with its
   turn id and item count, using the same non-migrating reads `validate_all` uses. `validate` prints
@@ -539,8 +546,8 @@ one property the milestone exists to deliver: finishing a turn is a rename.
   after its own report. It does not count toward the exit status, so a running server's in-flight
   turn does not fail `validate`.
 
-  P1 adds no admin command for recovery: a crashed turn reads correctly and is committed at the
-  next turn start. If one is ever needed, it is separate follow-up work.
+  P1 adds no admin command for recovery: a crashed turn reads correctly and is committed when its
+  thread is opened. If one is ever needed, it is separate follow-up work.
 
 - **D9. Spec and conventions.** The spec moves to 1.107, with changelog labels LF1–LF8; LT1–LT8 are
   taken.
@@ -687,7 +694,7 @@ one property the milestone exists to deliver: finishing a turn is a rename.
       left in place and the recovery fails.
     - A turn its forwarder let go of reads as interrupted at once and is recovered; a claim still
       registered is released and its file recovered.
-    - A rename-to-index failure renames the file back.
+    - An index failure after the link removes the committed name and keeps the live one.
     - A failing recovery (a directory where `turns/<id>.jsonl` must go) returns an error and leaves
       the file readable.
   - **Odds and ends.** A flat-layout thread returns `Unsupported`. `live_turn_files` names an
@@ -747,8 +754,8 @@ carrying the thread and a message naming the path. It maps to the existing
       next send after the obstruction is cleared succeeds.
     - The same failure on an external turn exits with `PersistenceBlocked`.
   - **A forwarder that stops mid-turn.** One that exits with `RuntimeAuthorityReplaced`, or is
-    detached, lets go of its file: the turn reads as interrupted, the next forwarder's first send
-    commits it, and later events for it are late ones.
+    detached, lets go of its file: the turn reads as interrupted, the next forwarder commits it as
+    it starts, and later events for it are late ones.
 
 ### G. `crates/giskard-persist/src/bin/giskard_admin.rs` (+20)
 

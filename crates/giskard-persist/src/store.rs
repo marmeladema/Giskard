@@ -538,7 +538,7 @@ pub struct ValidationReport {
 enum PayloadSource {
     /// Write it now, or finish the turn's live file if it has one.
     Write,
-    /// Already renamed into `turns/` by the caller: live turn recovery.
+    /// Already given its committed name in `turns/` by the caller: live turn recovery.
     InPlace,
 }
 
@@ -1347,10 +1347,10 @@ impl PersistStore {
         let paths = self.thread_paths(project, thread).await;
         let path = paths.history();
 
-        // `Some` for a flat-layout thread, whose one line holds the whole turn. `renamed` is whether
-        // the payload was moved into `turns/` from the thread's live file, by this commit or by
-        // the recovery calling it.
-        let (flat_line, renamed) = match paths.layout() {
+        // `Some` for a flat-layout thread, whose one line holds the whole turn. `linked` is whether
+        // the payload is the thread's live file under its committed name, given by this commit or
+        // by the recovery calling it; the file then still has its live name too.
+        let (flat_line, linked) = match paths.layout() {
             // A thread whose format 1 history could not be migrated (an unparseable interior line)
             // keeps behaving exactly as it does today rather than losing the append.
             ThreadLayout::Flat => {
@@ -1367,26 +1367,26 @@ impl PersistStore {
                 // item an append missed, and renames it to `payload_path`. A file that cannot
                 // be finished fails the commit and stays where it is: it is never replaced by
                 // a whole write, which would mean deleting the one copy already durable.
-                let renamed = match source {
+                let linked = match source {
                     PayloadSource::InPlace => true,
                     PayloadSource::Write => match self
                         .finish_live_turn_unlocked(project, thread, &paths, turn, captured)
                         .await
                     {
-                        live_turn::LiveFinish::Renamed => true,
+                        live_turn::LiveFinish::Linked => true,
                         live_turn::LiveFinish::NotLive => false,
                         live_turn::LiveFinish::Blocked(error) => return Err(error),
                     },
                 };
-                if renamed {
+                if linked {
                     // The payload was just moved into place by this commit or by recovery; the
                     // branch below is for a payload that was already there.
                 } else if path_exists(&payload_path).await {
                     // A repeat of a turn whose payload is already durable. The index folds turn
                     // records first-wins, so replacing the payload here would leave the winning
                     // record describing bytes it never indexed. The other producer of a payload
-                    // that exists at this point, a live turn file renamed into place, arrives
-                    // through `renamed` instead and does not warn.
+                    // that exists at this point, a live turn file linked into place, arrives
+                    // through `linked` instead and does not warn.
                     //
                     // The one case where the two diverge is a *retry* after the index append
                     // failed: the second attempt skips the payload write and appends its own
@@ -1409,23 +1409,20 @@ impl PersistStore {
                     )
                     .await?;
                 }
-                (None, renamed)
+                (None, linked)
             }
         };
 
         let indexed = self
             .append_index_line_unlocked(project, thread, turn, &path, flat_line)
             .await;
-        if renamed {
+        if linked {
+            // The live file has both names. Which one goes depends on the index record: the
+            // live name once the turn is committed, the committed name if it could not be.
             match &indexed {
-                // The turn is committed: its live file is its payload, and the writer is done.
-                Ok(()) => self.release_live_turn(project, thread).await,
-                // The payload goes back to the live path, where the thread's next start, in this
-                // process or the next, finds it. Left in `turns/` no index record would name it
-                // and no read would show it. A committing writer's entry stays registered, so
-                // the file reads as owned while the turn is blocked in memory.
+                Ok(()) => self.drop_live_name(project, thread, &paths, turn.id).await,
                 Err(_) => {
-                    self.return_payload_to_live(project, thread, &paths, turn.id)
+                    self.drop_committed_name(project, thread, &paths, turn.id)
                         .await
                 }
             }
@@ -1734,7 +1731,7 @@ impl PersistStore {
     ) -> Result<Vec<TurnRecord>, PersistError> {
         let mut records = self.load_index_records_unlocked(project, thread).await?;
         // A turn the process died inside reads as an `Interrupted` turn after the indexed ones
-        // until its thread is opened, which commits it (spec LF5, RO1). Nothing is written to
+        // until its thread is opened, which commits it (spec LF5, LO1). Nothing is written to
         // show it.
         if let Some(turn) = self.crashed_live_turn(project, thread).await
             && !records.iter().any(|record| record.turn_id == turn.id)

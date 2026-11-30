@@ -105,7 +105,7 @@ impl ThreadMetadataService {
         Ok(outcome)
     }
 
-    /// Commit the thread's crashed live turn, if it has one, before a new turn starts (spec LF6).
+    /// Commit the thread's crashed live turn, if it has one (spec LF6, LO1).
     /// The committed metadata is published like any turn commit's; the caller credits the
     /// ledgers with the returned usage.
     pub(crate) async fn recover_live_turn(

@@ -71,9 +71,9 @@ pub(super) enum LiveFinish {
     /// This turn has no live file of its own to finish: write the payload whole, or keep the one
     /// already durable in `turns/`.
     NotLive,
-    /// The live file is now the committed payload. The entry stays registered until the index
-    /// record follows it.
-    Renamed,
+    /// The live file now also has its committed name in `turns/`. It keeps its live name, and
+    /// the entry stays registered, until the index record follows.
+    Linked,
     /// The live file could not be finished or moved into `turns/`. It stays where it is, with its
     /// entry, and the commit fails: the file is the turn's durable copy, never to be replaced.
     Blocked(PersistError),
@@ -119,8 +119,8 @@ impl PersistStore {
     ///
     /// Under the thread lock: registers the thread's entry first, so a reader never mistakes the
     /// file being born for a crashed one, then creates `live.jsonl` only if none exists and writes
-    /// and fsyncs the prologue. A file already at the path is never touched: recovery runs before
-    /// any birth, so it is a bug, logged at `error`. Every failure leaves an entry without a
+    /// and fsyncs the prologue. A file already at the path is never touched: a forwarder
+    /// recovers when it starts, before any birth, so it is a bug, logged at `error`. Every failure leaves an entry without a
     /// handle, which turns the later appends into no-ops and makes the commit write the payload
     /// whole.
     #[allow(clippy::too_many_arguments)]
@@ -161,8 +161,8 @@ impl PersistStore {
             },
         );
         if let Some(existing) = replaced {
-            // Recovery runs before every birth and removes the thread's entry, so one still here
-            // is a bug. Replacing it closes its handle and never deletes its file: `create_new`
+            // A forwarder recovers when it starts, before it can attach any turn, and that
+            // removes the thread's entry; so one still here is a bug. Replacing it closes its handle and never deletes its file: `create_new`
             // below then refuses that file, this turn commits whole, and the file is left for the
             // next recovery, which commits it or finds its turn already indexed.
             tracing::error!(
@@ -372,9 +372,10 @@ impl PersistStore {
     /// holds.
     ///
     /// Appends what the file still lacks (any item an append missed, then the status and diff
-    /// records), fsyncs, and renames the file into `turns/`. The entry stays registered until the
-    /// commit has appended the index record, so a reader never sees an unowned file for a turn
-    /// that is committing.
+    /// records), fsyncs, and gives the file its committed name in `turns/`. The live name and the
+    /// entry stay until the commit has appended the index record
+    /// ([`Self::drop_live_name`]), so a reader never sees an unowned file for a turn that is
+    /// committing.
     ///
     /// The file is never deleted and never replaced by a whole write. If it cannot be finished
     /// or moved, it stays where it is with its entry and the commit fails
@@ -462,13 +463,13 @@ impl PersistStore {
                 // The last handle: no append is in flight under the thread lock.
                 drop(file);
                 std::fs::create_dir_all(&turns_dir)?;
-                rename_noreplace(&live_path, &committed)
+                link_noreplace(&live_path, &committed)
             })
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
         };
         match finished {
-            Ok(()) => LiveFinish::Renamed,
+            Ok(()) => LiveFinish::Linked,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Only this turn's own readable payload at the target is a commit already made.
                 match read_payload_strict(&committed).await {
@@ -507,17 +508,42 @@ impl PersistStore {
         }
     }
 
-    /// Release the thread's writer entry once its turn is committed: the live file has become the
-    /// payload the index now names.
-    pub(super) async fn release_live_turn(&self, project: ProjectId, thread: ThreadId) {
+    /// The second half of the move into `turns/`, once the index names the turn: remove the live
+    /// name and release the writer entry. The file is the payload under its committed name.
+    ///
+    /// The live name goes last so that a turn is never in neither place. Recovery commits a file
+    /// with no writer, which every history read shows; unlinking it before the index record
+    /// existed would hide the turn from a read in between, and recovery runs as a thread is
+    /// opened, which is when its history is first read.
+    pub(super) async fn drop_live_name(
+        &self,
+        project: ProjectId,
+        thread: ThreadId,
+        paths: &ThreadPaths,
+        turn_id: TurnId,
+    ) {
+        let live = paths.live_turn();
+        if let Err(error) = remove_file_strict(&live).await {
+            // The turn is committed either way. The name left behind is a leftover of an indexed
+            // turn, which reads ignore and the next recovery deletes.
+            tracing::warn!(
+                %project,
+                %thread,
+                %turn_id,
+                path = %live.display(),
+                %error,
+                action = "drop_live_name",
+                "could not remove the live name of a committed turn; the next recovery will"
+            );
+        }
         self.live_turns.lock().await.remove(&(project, thread));
     }
 
-    /// Move a payload that was renamed into `turns/` back to the live path, because its index
-    /// record could not be appended. Unreferenced in `turns/` it would be invisible; at the live
-    /// path the thread's next recovery commits it. If the move fails, the payload is the
-    /// unreferenced file a failed commit has always left.
-    pub(super) async fn return_payload_to_live(
+    /// Undo the first half of the move, because the turn's index record could not be appended:
+    /// remove the committed name. Unreferenced in `turns/` it would be invisible; the file keeps
+    /// its live name, where the thread's next recovery commits it. A committing writer's entry
+    /// stays registered, so the file reads as owned while the turn is blocked in memory.
+    pub(super) async fn drop_committed_name(
         &self,
         project: ProjectId,
         thread: ThreadId,
@@ -525,14 +551,22 @@ impl PersistStore {
         turn_id: TurnId,
     ) {
         let (committed, live) = (paths.turn_payload(turn_id), paths.live_turn());
-        match tokio::fs::rename(&committed, &live).await {
+        // Only ever the second name of the live file: never a payload that is the one copy.
+        let removed = if same_file(&live, &committed) {
+            tokio::fs::remove_file(&committed)
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            Err("it is not the live file's second name".to_owned())
+        };
+        match removed {
             Ok(()) => tracing::warn!(
                 %project,
                 %thread,
                 %turn_id,
                 path = %live.display(),
-                action = "return_payload_to_live",
-                "the turn's index record could not be appended; its payload is back at the live \
+                action = "drop_committed_name",
+                "the turn's index record could not be appended; its payload stays at the live \
                  path for the next recovery to commit"
             ),
             Err(error) => tracing::error!(
@@ -541,8 +575,8 @@ impl PersistStore {
                 %turn_id,
                 path = %committed.display(),
                 %error,
-                action = "return_payload_to_live",
-                "could not move the payload back after its index append failed; it is left \
+                action = "drop_committed_name",
+                "could not withdraw the payload after its index append failed; it is left \
                  unreferenced"
             ),
         }
@@ -766,7 +800,9 @@ impl PersistStore {
                     let (live, turns_dir, target) =
                         (path.clone(), paths.turns_dir(), committed.clone());
                     tokio::task::spawn_blocking(move || {
-                        finish_crashed_file(&live, prompt_repair.as_deref(), &turns_dir, &target)
+                        finish_crashed_file(&live, prompt_repair.as_deref(), &turns_dir, &target)?;
+                        // The index names the turn already, so the live name can go at once.
+                        std::fs::remove_file(&live)
                     })
                     .await
                     .map_err(|e| PersistError::Io(e.to_string()))?
@@ -837,7 +873,7 @@ impl PersistStore {
             items = turn.items.len(),
             skipped_records = turn.skipped_records,
             action = "recover_live_turn",
-            "recovered a turn the process died inside as interrupted"
+            "recovered a turn its writer stopped inside as interrupted"
         );
         Ok(Some(RecoveredTurn {
             turn_id: turn.id,
@@ -1055,8 +1091,9 @@ fn create_live_file_with(
     Ok(file)
 }
 
-/// Finish a crashed file into a committed payload: append `tail`, fsync, and rename it into
-/// `turns/`. `tail` is what recovery still has to write, if anything: the placeholder prompt of a
+/// Finish a crashed file into a committed payload: append `tail`, fsync, and give it its
+/// committed name in `turns/`. It keeps its live name too, which the caller removes once the
+/// index names the turn. `tail` is what recovery still has to write, if anything: the placeholder prompt of a
 /// file that lost its own, and the recovered turn's `status` record unless the file already ends
 /// its status records with that one. A crash mid-append can have torn the last line, so the tail
 /// starts on a new line when it would otherwise merge with it; the torn line is left as evidence,
@@ -1091,23 +1128,24 @@ fn finish_crashed_file(
     file.sync_all()?;
     drop(file);
     std::fs::create_dir_all(turns_dir)?;
-    rename_noreplace(path, committed)
+    link_noreplace(path, committed)
 }
 
-/// Move `from` to `to`, failing with `AlreadyExists` instead of replacing a file at `to`: a plain
-/// rename would silently replace a committed payload, and a live file must never do that.
+/// Give the file at `from` the name `to` as well, failing with `AlreadyExists` instead of
+/// replacing a file at `to`: a plain rename would silently replace a committed payload, and a
+/// live file must never do that. Hard links are all it asks of the filesystem.
 ///
-/// Link the new name, which fails if it is taken, then remove the old one. Hard links are all it
-/// asks of the filesystem. It is two steps, so a crash between them leaves both names on one
-/// file; that half-done move is finished the next time it is attempted, since a target that
-/// already is the same file only needs the old name removed.
-fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+/// This is the first half of the move into `turns/`. The second, removing the live name, comes
+/// only after the index record, so a crash or a failure in between leaves both names on one
+/// file. That is finished the next time the move is attempted: a target that already is the
+/// same file is this link, already made.
+fn link_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::hard_link(from, to) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && same_file(from, to) => {}
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && same_file(from, to) => {
+            Ok(())
+        }
+        linked => linked,
     }
-    std::fs::remove_file(from)
 }
 
 /// Whether two paths name one file, as the two ends of a move a crash interrupted do.
@@ -2083,7 +2121,7 @@ mod tests {
 
     /// If the index record cannot be appended after the rename, the payload goes back to the live
     /// path. Left in `turns/` nothing would name it; at the live path a restart shows the turn
-    /// and the next turn start commits it.
+    /// and opening its thread commits it.
     #[tokio::test]
     #[traced_test]
     async fn a_commit_whose_index_append_fails_puts_the_payload_back() {
@@ -2115,7 +2153,7 @@ mod tests {
             .await;
         set_mode(&paths.history(), 0o644);
         assert!(result.is_err());
-        assert!(logs_contain("its payload is back at the live path"));
+        assert!(logs_contain("its payload stays at the live path"));
         assert!(paths.turns_dir().exists(), "the rename had happened");
         assert!(!paths.turn_payload(turn.id).exists());
         assert!(fixture.live_bytes().await.is_some());
@@ -2193,7 +2231,7 @@ mod tests {
 
     // ---- Read view ----
 
-    /// Until the next turn start, every history read shows a crashed turn as `Interrupted`, and
+    /// Until its thread is opened, every history read shows a crashed turn as `Interrupted`, and
     /// nothing is written: the file stays, the index does not name it, and the thread's tokens do
     /// not count it.
     #[tokio::test]
@@ -2913,8 +2951,8 @@ mod tests {
             "the failure came after the rename, not before it"
         );
         assert!(!paths.turn_payload(turn.id).exists());
-        assert!(logs_contain("its payload is back at the live path"));
-        assert!(!logs_contain("could not move the payload back"));
+        assert!(logs_contain("its payload stays at the live path"));
+        assert!(!logs_contain("could not withdraw the payload"));
         let shown = fixture
             .store
             .load_all_turns(fixture.project, fixture.thread)
