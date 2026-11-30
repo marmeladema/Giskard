@@ -3057,8 +3057,10 @@ mod tests {
         assert_eq!(replacement.bytes, br#"{"new":true}"#);
     }
 
+    /// A completion marked truncated without both original sizes still has its output: the sizes
+    /// are optional (spec BR1), and each missing one falls back to that of the output kept.
     #[test]
-    fn inconsistent_truncated_command_metadata_is_not_installed() {
+    fn a_truncated_command_without_both_original_sizes_keeps_its_output() {
         let runtime = ThreadRuntimeSupport::new();
         let thread = ThreadId::new();
         let (_project, authority, _lease) = reserve_test_turn(&runtime, thread);
@@ -3111,10 +3113,15 @@ mod tests {
 
         runtime.apply_event(&authority, &event, true);
 
-        assert!(matches!(
-            runtime.command_output(&authority, turn, item_id),
-            RuntimeCommandOutputLookup::Missing
-        ));
+        let RuntimeCommandOutputLookup::Found(output) =
+            runtime.command_output(&authority, turn, item_id)
+        else {
+            panic!("the replacement completion keeps its output");
+        };
+        assert_eq!(output.output, "retained");
+        assert!(output.output_truncated);
+        assert_eq!(output.original_bytes, 100, "the size that was given");
+        assert_eq!(output.original_lines, 1, "the size of what was kept");
     }
 
     #[test]

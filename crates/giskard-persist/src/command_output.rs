@@ -18,8 +18,8 @@ pub fn normalize_command_output(output: String, max_bytes: usize) -> NormalizedC
     let descriptor = descriptor(
         &output,
         output_truncated,
-        Some(original_bytes),
-        Some(original_lines),
+        original_bytes,
+        original_lines,
         preview,
         preview_truncated,
         false,
@@ -33,47 +33,51 @@ pub fn normalize_command_output(output: String, max_bytes: usize) -> NormalizedC
     }
 }
 
-/// Build a bounded descriptor from structurally valid durable fields.
+/// Build a bounded descriptor from durable fields.
+///
+/// The original sizes are optional even for truncated output: a record that says its output was
+/// truncated without saying from what is read as it is, and the sizes fall back to those of the
+/// output that was kept, the most that can still be said. Giskard always writes both.
 pub fn command_output_descriptor(
     output: &str,
     output_truncated: bool,
     output_original_bytes: Option<u64>,
     output_original_lines: Option<u64>,
     output_available: bool,
-) -> Result<CommandOutputDescriptor, &'static str> {
-    validate_command_output_metadata(
+) -> CommandOutputDescriptor {
+    let retained_bytes = output.len() as u64;
+    let (original_bytes, original_lines) = giskard_core::resolve_command_output_counts(
+        output,
         output_truncated,
         output_original_bytes,
         output_original_lines,
-    )?;
-    let retained_bytes = output.len() as u64;
-    let original_bytes = if output_truncated {
-        output_original_bytes.unwrap_or(retained_bytes)
-    } else {
-        retained_bytes
-    };
-    let original_lines = if output_truncated {
-        output_original_lines.unwrap_or_else(|| logical_line_count(output))
-    } else {
-        logical_line_count(output)
-    };
+    );
     let (preview, preview_truncated) =
         bounded_tail_preview_for_original(output, original_bytes, COMMAND_OUTPUT_PREVIEW_MAX_BYTES);
-    Ok(descriptor(
+    descriptor(
         output,
         output_truncated,
-        Some(original_bytes),
-        Some(original_lines),
+        original_bytes,
+        original_lines,
         preview,
         preview_truncated || original_bytes > retained_bytes,
         output_available,
-    ))
+    )
 }
 
-/// Validate the additive persistence contract without inferring facts lost by truncation.
-pub(crate) fn validate_command_output_payload(
-    payload: &giskard_core::ItemPayload,
-) -> Result<(), &'static str> {
+/// Whether output marked truncated comes without one of its original sizes, so that a reader
+/// falls back to the size of what was kept. Giskard never writes that, and whoever reads such a
+/// record says so in the log: the size it then reports is a floor, not the original.
+pub fn command_output_sizes_missing(
+    output_truncated: bool,
+    output_original_bytes: Option<u64>,
+    output_original_lines: Option<u64>,
+) -> bool {
+    output_truncated && (output_original_bytes.is_none() || output_original_lines.is_none())
+}
+
+/// [`command_output_sizes_missing`] for an item, `false` for anything but a command.
+pub(crate) fn missing_command_output_sizes(payload: &giskard_core::ItemPayload) -> bool {
     let giskard_core::ItemPayload::CommandExecution {
         output_truncated,
         output_original_bytes,
@@ -81,9 +85,9 @@ pub(crate) fn validate_command_output_payload(
         ..
     } = payload
     else {
-        return Ok(());
+        return false;
     };
-    validate_command_output_metadata(
+    command_output_sizes_missing(
         *output_truncated,
         *output_original_bytes,
         *output_original_lines,
@@ -106,26 +110,11 @@ pub(crate) fn ignored_command_output_metadata(payload: &giskard_core::ItemPayloa
     )
 }
 
-fn validate_command_output_metadata(
-    output_truncated: bool,
-    output_original_bytes: Option<u64>,
-    output_original_lines: Option<u64>,
-) -> Result<(), &'static str> {
-    match (
-        output_truncated,
-        output_original_bytes,
-        output_original_lines,
-    ) {
-        (false, _, _) | (true, Some(_), Some(_)) => Ok(()),
-        (true, _, _) => Err("truncated command output is missing original-size metadata"),
-    }
-}
-
 fn descriptor(
     output: &str,
     durable_truncated: bool,
-    original_bytes: Option<u64>,
-    original_lines: Option<u64>,
+    original_bytes: u64,
+    original_lines: u64,
     preview: String,
     preview_truncated: bool,
     output_available: bool,
@@ -133,8 +122,8 @@ fn descriptor(
     let mut descriptor = CommandOutputDescriptor::from_durable(
         output,
         durable_truncated,
-        original_bytes.unwrap_or(output.len() as u64),
-        original_lines.unwrap_or_else(|| logical_line_count(output)),
+        original_bytes,
+        original_lines,
         output_available,
     );
     descriptor.preview = preview;
@@ -158,26 +147,31 @@ mod tests {
             normalized.output_original_bytes,
             normalized.output_original_lines,
             false,
-        )
-        .unwrap();
+        );
         assert_eq!(normalized.descriptor, reloaded);
         assert!(normalized.output.len() <= 32_768);
         assert!(!normalized.descriptor.preview.contains("BEGIN-SENTINEL"));
         assert!(normalized.descriptor.preview.contains("END-SENTINEL"));
     }
 
+    /// Truncated output whose original size was not recorded is still described: each missing
+    /// count falls back to that of the output that was kept.
     #[test]
-    fn truncated_output_requires_both_original_counts() {
-        assert_eq!(
-            command_output_descriptor("kept\n", true, Some(10), None, true).unwrap_err(),
-            "truncated command output is missing original-size metadata"
-        );
+    fn truncated_output_without_its_original_counts_falls_back_to_what_was_kept() {
+        let descriptor = command_output_descriptor("kept\n", true, Some(10), None, true);
+        assert!(descriptor.durable_truncated);
+        assert_eq!(descriptor.original_bytes, 10);
+        assert_eq!(descriptor.original_lines, 1);
+
+        let descriptor = command_output_descriptor("kept\n", true, None, None, true);
+        assert!(descriptor.durable_truncated);
+        assert_eq!(descriptor.original_bytes, 5);
+        assert_eq!(descriptor.original_lines, 1);
     }
 
     #[test]
     fn untruncated_output_ignores_original_counts() {
-        let descriptor =
-            command_output_descriptor("kept\n", false, Some(500), Some(100), true).unwrap();
+        let descriptor = command_output_descriptor("kept\n", false, Some(500), Some(100), true);
         assert_eq!(descriptor.original_bytes, 5);
         assert_eq!(descriptor.original_lines, 1);
     }

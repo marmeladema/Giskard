@@ -266,6 +266,15 @@ pub struct TurnPayload {
     /// The file's last readable `usage` record, if any. Only a live turn file has one. A recovery
     /// input: see [`PayloadUsage`].
     pub usage: Option<PayloadUsage>,
+    /// How many lines of this file were not JSON at all, each counted in `skipped_records` too.
+    /// That is what a crash mid-append leaves: tolerated damage, kept in place as evidence.
+    pub torn_lines: u32,
+    /// What was wrong with records that were well-formed JSON, one description each, with its
+    /// line or its item: a record of a known kind whose shape could not be read (skipped, and
+    /// counted in `skipped_records`), and a diff whose body is not in the file (kept, and marked
+    /// unavailable). A crash cannot produce either, so `giskard-admin validate` reports these as
+    /// damage where it only notes a torn line.
+    pub damaged_records: Vec<String>,
     /// Whether [`UNREADABLE_PROMPT`] stands in for a prompt the file does not readably hold. Only
     /// [`parse_live_turn_payload`] can set it: [`parse_turn_payload`] fails such a file.
     pub prompt_missing: bool,
@@ -761,6 +770,13 @@ pub fn parse_history_index(path: &Path, data: &str) -> Result<Vec<TurnRecord>, P
 /// leaves a torn final line, and a whole turn's transcript is far too much to lose over the last
 /// line of it. It also means damage anywhere in the file costs only the records it touched.
 ///
+/// A record that parses is never dropped for what it says. A command item that marks its output
+/// truncated without the original sizes is read as it is: the sizes are optional, and whoever
+/// needs them falls back to those of the output that was kept. A diff descriptor whose body is
+/// not in the file keeps its item and is marked unavailable. That one, and the records of a
+/// known kind that could not be read, are listed in [`TurnPayload::damaged_records`], which is
+/// how `validate` tells damage from a torn line ([`TurnPayload::torn_lines`]).
+///
 /// Two failures stay fatal, because nothing can be shown without them: a `turn_header` claiming a
 /// format this build does not understand (`Invalid`, and the file is left alone for a later build),
 /// and a missing `user_input` record (`Corrupt`). Neither can be produced by an amendment — a
@@ -798,6 +814,8 @@ fn parse_payload(
     let mut header: Option<PayloadHeader> = None;
     let mut usage: Option<PayloadUsage> = None;
     let mut diff_contents = HashMap::new();
+    let mut torn_lines: u32 = 0;
+    let mut damaged_records: Vec<String> = Vec::new();
 
     /// Deserialize one record of a known kind, or skip it: a record whose shape this build cannot
     /// read costs that record, never the turn.
@@ -814,6 +832,7 @@ fn parse_payload(
                         "skipping unreadable record in turn payload"
                     );
                     skipped_records += 1;
+                    damaged_records.push(format!("line {}: unreadable {} record: {e}", $line, $kind));
                     continue;
                 }
             }
@@ -849,6 +868,7 @@ fn parse_payload(
                     "skipping unreadable record in turn payload"
                 );
                 skipped_records += 1;
+                torn_lines += 1;
                 continue;
             }
         };
@@ -1014,13 +1034,13 @@ fn parse_payload(
     };
 
     for (_, item) in &mut items {
-        crate::command_output::validate_command_output_payload(&item.payload).map_err(|error| {
-            PersistError::Invalid(format!(
-                "{}: item {} has invalid command-output metadata: {error}",
-                path.display(),
-                item.id
-            ))
-        })?;
+        if crate::command_output::missing_command_output_sizes(&item.payload) {
+            tracing::warn!(
+                path = %path.display(),
+                item_id = %item.id,
+                "truncated command output has no original size; using the size of what was kept"
+            );
+        }
         let (ignored_bytes, ignored_lines) =
             crate::command_output::ignored_command_output_metadata(&item.payload);
         if ignored_bytes {
@@ -1063,23 +1083,39 @@ fn parse_payload(
         }
     }
 
-    for descriptor in items
-        .iter()
-        .flat_map(|(_, item)| match &item.payload {
-            ItemPayload::FileChange { changes, .. } => changes
-                .iter()
-                .filter_map(|change| change.captured_diff.as_ref())
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        })
-        .chain(diffs.iter().filter_map(|(_, diff)| diff.captured.as_ref()))
-    {
+    // A descriptor that claims a body the file does not hold. The item or diff is kept and its
+    // descriptor says what is true, that the body is unavailable, so the change still shows and
+    // the browser says the diff cannot be opened. Nothing was skipped, so nothing is counted.
+    let mut without_body = |descriptor: &mut giskard_core::CapturedDiffDescriptor,
+                            owner: String| {
         if descriptor.available && !diff_contents.contains_key(&descriptor.id) {
-            return Err(PersistError::Invalid(format!(
-                "{}: diff descriptor {} has no content record",
-                path.display(),
+            tracing::warn!(
+                path = %path.display(),
+                diff_id = %descriptor.id,
+                owner,
+                "diff descriptor has no content record; marking the diff unavailable"
+            );
+            descriptor.available = false;
+            damaged_records.push(format!(
+                "{owner}: diff descriptor {} has no content record",
                 descriptor.id
-            )));
+            ));
+        }
+    };
+    for (_, item) in &mut items {
+        if let ItemPayload::FileChange { changes, .. } = &mut item.payload {
+            for descriptor in changes
+                .iter_mut()
+                .filter_map(|change| change.captured_diff.as_mut())
+            {
+                without_body(descriptor, format!("item {}", item.id));
+            }
+        }
+    }
+    for (_, diff) in &mut diffs {
+        let owner = format!("turn diff {}", diff.path.display());
+        if let Some(descriptor) = diff.captured.as_mut() {
+            without_body(descriptor, owner);
         }
     }
 
@@ -1092,6 +1128,8 @@ fn parse_payload(
         skipped_records,
         header,
         usage,
+        torn_lines,
+        damaged_records,
         prompt_missing,
     })
 }
@@ -1252,8 +1290,10 @@ mod lazy_diff_tests {
         assert_eq!(value["kind"], "turn");
     }
 
+    /// A command item that says its output was truncated without both original sizes is read as
+    /// it is: the sizes are optional. It used to fail the whole turn.
     #[test]
-    fn payload_load_rejects_incomplete_command_output_metadata() {
+    fn payload_load_accepts_a_command_item_without_its_original_sizes() {
         let now = chrono::Utc::now();
         let turn = Turn {
             id: TurnId::new(),
@@ -1296,10 +1336,11 @@ mod lazy_diff_tests {
         };
 
         let serialized = String::from_utf8(payload_file_bytes(&turn).unwrap()).unwrap();
-        let error = parse_turn_payload(Path::new("turn.jsonl"), &serialized).unwrap_err();
-        assert!(error.to_string().contains(
-            "invalid command-output metadata: truncated command output is missing original-size metadata"
-        ));
+        let payload = parse_turn_payload(Path::new("turn.jsonl"), &serialized).unwrap();
+        assert_eq!(payload.user_input, UserInput::text("show output"));
+        assert_eq!(payload.items, turn.items, "exactly as written");
+        assert_eq!(payload.skipped_records, 0);
+        assert!(payload.damaged_records.is_empty());
     }
 
     #[test]
@@ -2126,6 +2167,85 @@ mod live_turn_tests {
             turn_from_live_file(parse(&prompt), Path::new("live.jsonl")),
             Err(PersistError::Corrupt(_))
         ));
+    }
+
+    /// The two kinds of skipped record are told apart. A line that is not JSON is what a crash
+    /// mid-append leaves. A record that is whole but of a shape this build cannot read is damage
+    /// of another kind, named by its line. Both are skipped and counted; the turn loads around
+    /// them.
+    #[test]
+    fn a_torn_line_and_an_unreadable_record_are_counted_apart() {
+        let started = at("2026-10-20T10:00:00Z");
+        let (first, last) = (ItemId::new(), ItemId::new());
+        let data = format!(
+            "{}{}{}{}\n{}{}",
+            header_line(TurnId::new(), None).unwrap(),
+            payload_user_input_line(&UserInput::text("go")).unwrap(),
+            payload_item_line_indexed(0, &message(first, "before", started)).unwrap(),
+            r#"{"kind":"item","index":1,"item":{"a_later_shape":true}}"#,
+            payload_item_line_indexed(2, &message(last, "after", started)).unwrap(),
+            r#"{"kind":"item","item":{"id":"#,
+        );
+
+        let payload = parse(&data);
+        assert_eq!(
+            payload.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![first, last]
+        );
+        assert_eq!(payload.skipped_records, 2);
+        assert_eq!(payload.torn_lines, 1);
+        assert_eq!(payload.damaged_records.len(), 1);
+        assert!(
+            payload.damaged_records[0].starts_with("line 4: unreadable item record"),
+            "{}",
+            payload.damaged_records[0]
+        );
+    }
+
+    /// A file change whose diff body is not in the file still shows: its descriptor is marked
+    /// unavailable, which is the truth, and the loss is described for `validate`. Nothing was
+    /// skipped, so nothing is counted. The same for the turn's own diff.
+    #[test]
+    fn a_diff_without_its_body_is_kept_and_marked_unavailable() {
+        let started = at("2026-10-20T10:00:00Z");
+        let changed = ItemId::new();
+        // Written as the runtime holds them, descriptors without bodies: what a file would hold
+        // if a writer skipped the inlining every writer does.
+        let (file_change, _) = captured_file_change(changed, started);
+        let (turn_diff, _) = giskard_core::capture_structured_diff(FileDiff {
+            path: PathBuf::new(),
+            change: FileChangeKind::Modified,
+            old_text: None,
+            new_text: Some("@@ -1 +1 @@\n-old\n+new\n".into()),
+            hunks: vec![],
+            binary: false,
+            captured: None,
+        });
+        let data = format!(
+            "{}{}{}{}",
+            header_line(TurnId::new(), None).unwrap(),
+            payload_user_input_line(&UserInput::text("go")).unwrap(),
+            payload_item_line_indexed(0, &file_change).unwrap(),
+            diff_lines(std::slice::from_ref(&turn_diff)).unwrap(),
+        );
+
+        let payload = parse(&data);
+        assert_eq!(payload.items.len(), 1);
+        let ItemPayload::FileChange { changes, .. } = &payload.items[0].payload else {
+            panic!("{:?}", payload.items[0].payload);
+        };
+        let descriptor = changes[0].captured_diff.as_ref().unwrap();
+        assert!(!descriptor.available);
+        assert_eq!(payload.diffs.len(), 1);
+        assert!(!payload.diffs[0].captured.as_ref().unwrap().available);
+        assert!(payload.diff_contents.is_empty());
+        assert_eq!(payload.skipped_records, 0);
+        assert_eq!(payload.torn_lines, 0);
+        assert_eq!(payload.damaged_records.len(), 2);
+        assert!(
+            payload.damaged_records[0].starts_with(&format!("item {changed}: diff descriptor"))
+        );
+        assert!(payload.damaged_records[1].starts_with("turn diff "));
     }
 
     /// A live file with no readable prompt still parses, with a placeholder no user typed and the

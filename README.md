@@ -671,7 +671,7 @@ dies, so a crash leaves nothing to clean up and the file is never deleted.
 | `dump-thread <project_id> <thread_id>` | Pretty-print a thread's metadata JSON. |
 | `delete-thread <project_id> <thread_id>` | Delete a thread (metadata + history). |
 | `delete-project <project_id>` | Delete a project and its threads. |
-| `validate` | Parse every stored file and report corruption (history is checked line-by-line, and an unreadable turn payload is reported per turn). |
+| `validate` | Parse every stored file and report corruption (history is checked line-by-line, an unreadable turn payload is reported per turn, and damage inside a readable one by its line or item). Torn lines left by a crash, and live turn files, are listed without failing. |
 | `migrate-storage [--dry-run]` | Migrate every thread to the current storage layout. Happens automatically per thread on open; this only does it in bulk. Non-destructive — the originals are retained under `legacy/`. |
 | `prune-legacy [--dry-run]` | Delete the retained pre-migration originals. **This destroys transcript history** — run it only once the new layout is trusted. |
 | `sweep-orphan-payloads [--dry-run]` | Delete turn payload files that no history record references. Such files are invisible to every read path, so this only reclaims space. Skips (and exits non-zero for) any thread whose index is missing, references no turns, or would have more than a handful swept at once — a large sweep set is evidence of a truncated index beside recoverable payloads, not of orphaned commits. `--dry-run` reports those refusals too, and lists the files each one is about. |

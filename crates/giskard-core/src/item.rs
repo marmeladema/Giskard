@@ -330,7 +330,8 @@ impl CommandOutputDescriptor {
 /// Resolve authoritative command-output counts from a durable representation.
 ///
 /// Complete output is authoritative, so redundant persisted metadata is ignored. For truncated
-/// output, callers must validate that both supplied counts are present before using this helper.
+/// output the supplied counts are used, and one that is missing falls back to that of the output
+/// that was kept: a floor, the most that can still be said (spec BR1).
 pub fn resolve_command_output_counts(
     output: &str,
     output_truncated: bool,

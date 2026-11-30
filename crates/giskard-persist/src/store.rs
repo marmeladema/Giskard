@@ -406,16 +406,15 @@ pub(crate) fn parse_turn_history(path: &Path, data: &str) -> Result<Vec<Turn>, P
                     continue;
                 }
                 for item in &turn.items {
-                    crate::command_output::validate_command_output_payload(&item.payload).map_err(
-                        |error| {
-                            PersistError::Invalid(format!(
-                                "{}: line {} item {} has invalid command-output metadata: {error}",
-                                path.display(),
-                                i + 1,
-                                item.id
-                            ))
-                        },
-                    )?;
+                    if crate::command_output::missing_command_output_sizes(&item.payload) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            turn_id = %turn.id,
+                            item_id = %item.id,
+                            "truncated command output has no original size; using the size of \
+                             what was kept"
+                        );
+                    }
                     let (ignored_bytes, ignored_lines) =
                         crate::command_output::ignored_command_output_metadata(&item.payload);
                     if ignored_bytes {
@@ -520,6 +519,18 @@ async fn remove_dir_all_if_present(path: &Path) -> Result<(), PersistError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(PersistError::Io(e.to_string())),
     }
+}
+
+/// What [`PersistStore::validate_report`] found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ValidationReport {
+    /// Damage: a file that does not parse, a turn without its payload, a record this build could
+    /// not read or had to read around. `giskard-admin validate` fails on any of these.
+    pub errors: Vec<(PathBuf, String)>,
+    /// Worth knowing, never a failure: the torn lines a crash mid-append leaves in a payload.
+    /// They are tolerated by design and left in place as evidence, so a check that failed on
+    /// them could never pass again for that thread.
+    pub notes: Vec<(PathBuf, String)>,
 }
 
 /// Where a commit's payload comes from.
@@ -1897,12 +1908,7 @@ impl PersistStore {
             output_original_bytes,
             output_original_lines,
             true,
-        )
-        .map_err(|error| {
-            PersistError::Invalid(format!(
-                "command output {item_id} in turn {turn} has invalid metadata: {error}"
-            ))
-        })?;
+        );
         Ok(Some(StoredCommandOutput {
             output,
             output_truncated,
@@ -2499,9 +2505,12 @@ impl PersistStore {
 
     // ---- Validation ----
 
-    /// Validate all files, returning a list of errors for corrupt ones.
-    pub async fn validate_all(&self) -> Vec<(PathBuf, String)> {
+    /// Parse every stored file and report what is wrong, for `giskard-admin validate`: damage as
+    /// errors, and what is worth knowing but is not damage as notes (see [`ValidationReport`]).
+    /// Reads only, through the non-migrating paths: it reports what is on disk.
+    pub async fn validate_report(&self) -> ValidationReport {
         let mut errors = vec![];
+        let mut notes = vec![];
 
         // Project index.
         if let Err(e) = self.load_project_index().await {
@@ -2531,45 +2540,56 @@ impl PersistStore {
                     if let Err(e) = self.load_thread_unlocked(entry.id, tid).await {
                         errors.push((self.thread_json_path(entry.id, tid).await, e.to_string()));
                     }
-                    errors.extend(self.history_validation_errors(entry.id, tid).await);
+                    let history = self.history_validation_report(entry.id, tid).await;
+                    errors.extend(history.errors);
+                    notes.extend(history.notes);
                 }
             }
         }
 
-        errors
+        ValidationReport { errors, notes }
     }
 
     /// Every readability problem in one thread's history, named at the file that has it.
     ///
     /// Reported per turn rather than per thread, because that is how the layout fails: a damaged or
     /// missing payload takes down one turn while the index and every other turn stay readable, and
-    /// an operator needs to be told *which* turn.
-    async fn history_validation_errors(
+    /// an operator needs to be told *which* turn. A payload that parses can still hold lines that
+    /// were skipped and records that were read around, and which of the two decides whether the
+    /// file is damaged or only noted (see [`history::TurnPayload::damaged_records`]).
+    async fn history_validation_report(
         &self,
         project: ProjectId,
         thread: ThreadId,
-    ) -> Vec<(PathBuf, String)> {
+    ) -> ValidationReport {
+        let failed = |path: PathBuf, error: String| ValidationReport {
+            errors: vec![(path, error)],
+            notes: vec![],
+        };
         let paths = self.thread_paths(project, thread).await;
         let index_path = paths.history();
         let data = match tokio::fs::read_to_string(&index_path).await {
             Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return vec![],
-            Err(e) => return vec![(index_path, e.to_string())],
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return ValidationReport::default();
+            }
+            Err(e) => return failed(index_path, e.to_string()),
         };
 
         if paths.layout() == ThreadLayout::Flat {
             return match parse_turn_history(&index_path, &data) {
-                Ok(_) => vec![],
-                Err(e) => vec![(index_path, e.to_string())],
+                Ok(_) => ValidationReport::default(),
+                Err(e) => failed(index_path, e.to_string()),
             };
         }
 
         let records = match history::parse_history_index(&index_path, &data) {
             Ok(records) => records,
-            Err(e) => return vec![(index_path, e.to_string())],
+            Err(e) => return failed(index_path, e.to_string()),
         };
 
         let mut errors = vec![];
+        let mut notes = vec![];
         for record in records {
             let payload_path = paths.turn_payload(record.turn_id);
             // Reported, not quarantined. Renaming the bad file aside here would make a *second*
@@ -2591,6 +2611,24 @@ impl PersistStore {
             };
             match history::parse_turn_payload(&payload_path, &payload) {
                 Ok(payload) => {
+                    // The turn reads, around these: each is damage a crash cannot explain.
+                    for damaged in &payload.damaged_records {
+                        errors.push((payload_path.clone(), damaged.clone()));
+                    }
+                    if payload.torn_lines > 0 {
+                        notes.push((
+                            payload_path.clone(),
+                            format!(
+                                "{} torn {} skipped, left by a crash mid-append",
+                                payload.torn_lines,
+                                if payload.torn_lines == 1 {
+                                    "line"
+                                } else {
+                                    "lines"
+                                }
+                            ),
+                        ));
+                    }
                     if let Some(disagreement) =
                         live_turn::recovery_inputs_disagree(&record, &payload)
                     {
@@ -2600,7 +2638,7 @@ impl PersistStore {
                 Err(e) => errors.push((payload_path, e.to_string())),
             }
         }
-        errors
+        ValidationReport { errors, notes }
     }
 }
 
@@ -3485,7 +3523,7 @@ mod tests {
             .await
             .unwrap();
 
-        let errors = store.validate_all().await;
+        let errors = store.validate_report().await.errors;
         assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
     }
 
@@ -4405,8 +4443,8 @@ mod layout_tests {
             "left on disk for inspection: {quarantined:?}"
         );
 
-        // `validate_all` names the turn that failed, not the whole thread.
-        let errors = store.history_validation_errors(pid, tid).await;
+        // Validation names the turn that failed, not the whole thread.
+        let errors = store.history_validation_report(pid, tid).await.errors;
         assert_eq!(errors.len(), 1);
         assert!(errors[0].0.ends_with(format!("{}.jsonl", damaged.id)));
     }
@@ -4433,7 +4471,7 @@ mod layout_tests {
             loaded.iter().map(|turn| turn.id).collect::<Vec<_>>(),
             vec![first.id]
         );
-        let errors = store.history_validation_errors(pid, tid).await;
+        let errors = store.history_validation_report(pid, tid).await.errors;
         assert_eq!(errors.len(), 1);
         assert!(errors[0].1.contains("no payload file"));
     }
@@ -5022,7 +5060,7 @@ mod layout_tests {
             1,
             "left on disk for inspection: {quarantined:?}"
         );
-        let errors = store.history_validation_errors(pid, tid).await;
+        let errors = store.history_validation_report(pid, tid).await.errors;
         assert_eq!(errors.len(), 1);
         assert!(errors[0].0.ends_with(format!("{}.jsonl", incomplete.id)));
     }
@@ -5190,7 +5228,7 @@ mod layout_tests {
             .turn_payload(turn.id);
         tokio::fs::write(&payload, b"{not json").await.unwrap();
 
-        let errors = store.validate_all().await;
+        let errors = store.validate_report().await.errors;
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].0, payload);
         assert_eq!(
@@ -5204,7 +5242,7 @@ mod layout_tests {
         );
 
         // So a second run says the same thing rather than degrading to "no payload file".
-        let again = store.validate_all().await;
+        let again = store.validate_report().await.errors;
         assert_eq!(again.len(), 1);
         assert_eq!(again[0], errors[0]);
     }
@@ -5249,6 +5287,61 @@ mod layout_tests {
             MigrationOutcome::Migrated
         );
         assert_eq!(store.load_all_turns(pid, tid).await.unwrap().len(), 1);
+    }
+
+    /// A format 1 thread holding a command marked truncated without its original sizes is read
+    /// and migrated like any other: the sizes are optional (spec BR1). The check that refused
+    /// such an item used to fail the whole history, which also kept the thread from migrating.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_flat_thread_with_a_command_without_its_sizes_reads_and_migrates() {
+        let (_tmp, store) = make_store();
+        let pid = ProjectId::new();
+        let tid = ThreadId::new();
+        let mut command = settled_command_item(giskard_core::ItemId::new());
+        if let ItemPayload::CommandExecution {
+            output_truncated, ..
+        } = &mut command.payload
+        {
+            *output_truncated = true;
+        }
+        let turn = turn_with_items("go", vec![command.clone()]);
+        write_format1_thread(
+            &store,
+            pid,
+            &test_thread(pid, tid),
+            std::slice::from_ref(&turn),
+        )
+        .await;
+
+        // The reader this thread is on before it migrates.
+        let flat = store.threads_dir(pid).join(format!("{tid}.jsonl"));
+        let read = parse_turn_history(&flat, &std::fs::read_to_string(&flat).unwrap()).unwrap();
+        assert_eq!(read[0].items, vec![command.clone()]);
+        assert!(logs_contain(
+            "truncated command output has no original size"
+        ));
+
+        let turns = store.load_all_turns(pid, tid).await.unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].items, vec![command.clone()]);
+        assert_eq!(
+            store.thread_layout(pid, tid).await,
+            ThreadLayout::Directory,
+            "the thread migrated on that read"
+        );
+        let output = store
+            .load_command_output(pid, tid, turn.id, command.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.output, "all tests passed");
+        assert!(output.output_truncated);
+        assert_eq!(
+            output.original_bytes,
+            "all tests passed".len() as u64,
+            "the size of what was kept"
+        );
     }
 
     // ---- Late item completion (durable amendments) ----

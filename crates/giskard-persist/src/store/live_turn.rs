@@ -848,7 +848,7 @@ impl PersistStore {
     }
 
     /// Every live turn file on disk, for `giskard-admin validate` to list as information (D8).
-    /// Reads through the same non-migrating paths `validate_all` uses and writes nothing.
+    /// Reads through the same non-migrating paths `validate_report` uses and writes nothing.
     pub async fn live_turn_files(&self) -> Vec<LiveTurnFileReport> {
         let Ok(index) = self.load_project_index().await else {
             return Vec::new();
@@ -3164,8 +3164,9 @@ mod tests {
         assert!(
             fixture
                 .store
-                .history_validation_errors(fixture.project, fixture.thread)
+                .history_validation_report(fixture.project, fixture.thread)
                 .await
+                .errors
                 .is_empty()
         );
     }
@@ -3228,6 +3229,148 @@ mod tests {
         let mut unknown_record = record.clone();
         unknown_record.mode = TurnMode::Unknown;
         assert_eq!(recovery_inputs_disagree(&unknown_record, &planned), None);
+    }
+
+    fn command_without_sizes(created_at: DateTime<Utc>) -> Item {
+        Item {
+            id: ItemId::new(),
+            harness_item_id: "native-bad".into(),
+            payload: ItemPayload::CommandExecution {
+                description: None,
+                command: "true".into(),
+                cwd: "/tmp".into(),
+                output: "kept".into(),
+                // Truncated, without saying from what: the sizes are optional.
+                output_truncated: true,
+                output_original_bytes: None,
+                output_original_lines: None,
+                exit_code: Some(0),
+                status: Some("completed".into()),
+                process_id: None,
+                duration_ms: Some(1),
+            },
+            created_at,
+        }
+    }
+
+    /// `validate` tells a torn line from damage. A torn line is what a crash mid-append leaves,
+    /// tolerated and left in place: a note. A record that is whole but unreadable, and a diff
+    /// whose body is missing, are damage no crash explains: errors, named by line or item.
+    #[tokio::test]
+    async fn validation_reports_damage_as_errors_and_a_torn_line_as_a_note() {
+        let fixture = Fixture::new().await;
+        let turn = turn(vec![message("done", Utc::now())]);
+        fixture.commit(&turn, &[]).await;
+        let payload = fixture.paths().await.turn_payload(turn.id);
+        let report = fixture
+            .store
+            .history_validation_report(fixture.project, fixture.thread)
+            .await;
+        assert_eq!(report, crate::store::ValidationReport::default());
+
+        let mut bytes = tokio::fs::read_to_string(&payload).await.unwrap();
+        bytes.push_str(r#"{"kind":"item","item":{"id":"#);
+        tokio::fs::write(&payload, &bytes).await.unwrap();
+        let report = fixture
+            .store
+            .history_validation_report(fixture.project, fixture.thread)
+            .await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.notes.len(), 1);
+        assert_eq!(report.notes[0].0, payload);
+        assert!(report.notes[0].1.starts_with("1 torn line skipped"));
+
+        // A whole record of a shape this build cannot read, and a file change written with its
+        // descriptor but without the body every writer inlines.
+        let (change, _) = file_change(Utc::now());
+        bytes.push('\n');
+        bytes.push_str(r#"{"kind":"item","item":{"a_later_shape":true}}"#);
+        bytes.push('\n');
+        bytes.push_str(&history::payload_item_line(&change).unwrap());
+        tokio::fs::write(&payload, &bytes).await.unwrap();
+        let report = fixture
+            .store
+            .history_validation_report(fixture.project, fixture.thread)
+            .await;
+        assert_eq!(report.notes.len(), 1, "the torn line is still only a note");
+        assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+        assert!(report.errors.iter().all(|(path, _)| path == &payload));
+        assert!(report.errors[0].1.contains("unreadable item record"));
+        assert!(
+            report.errors[1]
+                .1
+                .starts_with(&format!("item {}: diff descriptor", change.id)),
+            "{}",
+            report.errors[1].1
+        );
+
+        // The turn itself still reads: without the unreadable record, and with the file change,
+        // its diff marked unavailable. Only what was skipped is counted for the browser.
+        let restarted = PersistStore::new(fixture._tmp.path().to_path_buf());
+        let all = restarted
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].items.len(), 2);
+        assert_eq!(all[0].skipped_records, 2);
+        let ItemPayload::FileChange { changes, .. } = &all[0].items[1].payload else {
+            panic!("{:?}", all[0].items[1].payload);
+        };
+        assert!(!changes[0].captured_diff.as_ref().unwrap().available);
+    }
+
+    /// A crashed live file holding a command marked truncated without its original sizes is an
+    /// ordinary turn: the item is shown and recovered as written. It used to fail the whole file,
+    /// which hid the turn and refused every turn after it.
+    #[tokio::test]
+    async fn a_crashed_file_with_a_command_without_its_sizes_is_shown_and_recovered() {
+        let fixture = Fixture::new().await;
+        let turn = crashed(&fixture).await;
+        let path = fixture.paths().await.live_turn();
+        let command = command_without_sizes(at("2026-10-19T09:03:00Z"));
+        let mut bytes = fixture.live_bytes().await.unwrap();
+        bytes.push_str(&history::payload_item_line_indexed(2, &command).unwrap());
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let mut expected = turn.items.clone();
+        expected.push(command.clone());
+
+        let shown = fixture
+            .store
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].items, expected);
+        assert_eq!(shown[0].skipped_records, 0);
+
+        let recovered = fixture.recover(None).await.unwrap().unwrap();
+        assert_eq!(recovered.turn_id, turn.id);
+        assert_eq!(recovered.items, 3);
+        let committed = fixture
+            .store
+            .load_all_turns(fixture.project, fixture.thread)
+            .await
+            .unwrap();
+        assert_eq!(committed[0].items, expected);
+        // Its output is served, sized by what was kept.
+        let output = fixture
+            .store
+            .load_command_output(fixture.project, fixture.thread, turn.id, command.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.output, "kept");
+        assert!(output.output_truncated);
+        assert_eq!(output.original_bytes, 4);
+        assert!(
+            fixture
+                .store
+                .history_validation_report(fixture.project, fixture.thread)
+                .await
+                .errors
+                .is_empty()
+        );
     }
 
     #[tokio::test]

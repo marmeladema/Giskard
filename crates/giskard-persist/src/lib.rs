@@ -12,7 +12,9 @@ mod migrate;
 pub mod preview;
 pub mod store;
 
-pub use command_output::{command_output_descriptor, normalize_command_output};
+pub use command_output::{
+    command_output_descriptor, command_output_sizes_missing, normalize_command_output,
+};
 pub use config::{
     Config, HarnessCatalog, HarnessConfigError, HarnessDeclaration, HarnessEnv, HistoryConfig,
     ModelConfig, ModelRate, ProviderConfig, RetentionConfig,

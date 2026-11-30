@@ -1251,6 +1251,13 @@ async fn index_page_is_served_and_public() {
         "UI opens file-change diffs in the diff overlay, rendered as source"
     );
     assert!(
+        body.contains("c.diff && c.diff.available === false")
+            && body.contains("gone.textContent = \"Diff unavailable\"")
+            && body.contains("gone.className = \"muted diff-unavailable\""),
+        "UI says a file change's diff is unavailable instead of offering a button that opens \
+         nothing"
+    );
+    assert!(
         body.contains("openCapturedDiff(")
             && body.contains("rowAdvertisesCapturedDiff(sourceRow, diffId)")
             && body.contains(

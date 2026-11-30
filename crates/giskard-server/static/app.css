@@ -494,6 +494,7 @@
   .file-change-entry { padding:1px 0; }
   .file-change-row { min-width:0; }
   .diff-open { font-size:12px; padding:2px 6px; }
+  .diff-unavailable { font-size:12px; }
   .file-change-status { font-size:11px; padding:1px 6px; vertical-align:1px; }
   .meta { margin-top:6px; color:var(--muted); font-size:12px; }
   .path-link {

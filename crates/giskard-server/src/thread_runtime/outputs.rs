@@ -46,7 +46,6 @@ pub struct PreparedItemOutput {
     pub(crate) command_descriptor: Option<giskard_core::CommandOutputDescriptor>,
     tool_runtime: Option<RuntimeToolOutput>,
     pub(crate) tool_descriptor: Option<giskard_proto::WireToolOutput>,
-    command_item: bool,
     pub(crate) live_event: Option<AgentEvent>,
 }
 
@@ -105,16 +104,6 @@ impl ItemOutputState {
     /// Applies output projected outside the lock by `prepare_item_output`.
     pub fn apply_prepared(&mut self, prepared: PreparedItemOutput) {
         let key = (prepared.turn_id, prepared.item_id);
-        if prepared.command_runtime.is_none()
-            && prepared.command_item
-            && prepared.command_descriptor.is_none()
-        {
-            tracing::error!(
-                turn_id = %prepared.turn_id,
-                item_id = %prepared.item_id,
-                "completed command output has inconsistent truncation metadata"
-            );
-        }
         self.set_command(key, prepared.command_runtime);
         self.set_tool(key, prepared.tool_runtime);
     }
@@ -149,21 +138,13 @@ impl ItemOutputState {
             self.set_command((turn_id, item.id), None);
             return;
         }
-        let Ok(descriptor) = giskard_persist::command_output_descriptor(
+        let descriptor = giskard_persist::command_output_descriptor(
             output,
             *output_truncated,
             *output_original_bytes,
             *output_original_lines,
             true,
-        ) else {
-            tracing::error!(
-                %turn_id,
-                item_id = %item.id,
-                "completed command output has inconsistent truncation metadata"
-            );
-            self.set_command((turn_id, item.id), None);
-            return;
-        };
+        );
         self.set_command(
             (turn_id, item.id),
             Some(RuntimeCommandOutput {
@@ -265,7 +246,6 @@ pub fn prepare_item_output(event: &AgentEvent) -> Option<PreparedItemOutput> {
             command_descriptor: None,
             tool_runtime,
             tool_descriptor,
-            command_item: false,
             live_event: Some(live_event),
         });
     }
@@ -280,6 +260,18 @@ pub fn prepare_item_output(event: &AgentEvent) -> Option<PreparedItemOutput> {
     else {
         return None;
     };
+    if giskard_persist::command_output_sizes_missing(
+        *output_truncated,
+        *output_original_bytes,
+        *output_original_lines,
+    ) {
+        tracing::warn!(
+            turn_id = %turn,
+            item_id = %item.id,
+            "completed command output is marked truncated without its original size; using the \
+             size of what was kept"
+        );
+    }
     let descriptor = giskard_persist::command_output_descriptor(
         output,
         *output_truncated,
@@ -287,24 +279,16 @@ pub fn prepare_item_output(event: &AgentEvent) -> Option<PreparedItemOutput> {
         *output_original_lines,
         true,
     );
-    let (runtime, descriptor) = match descriptor {
-        Ok(descriptor) => {
-            let runtime = (!status.as_deref().is_some_and(command_status_is_running)).then(|| {
-                RuntimeCommandOutput {
-                    output: output.clone(),
-                    output_truncated: *output_truncated,
-                    original_bytes: descriptor.original_bytes,
-                    original_lines: descriptor.original_lines,
-                    version: command_output_version(output),
-                }
-            });
-            (runtime, Some(descriptor))
-        }
-        Err(_) => (None, None),
-    };
+    let runtime =
+        (!status.as_deref().is_some_and(command_status_is_running)).then(|| RuntimeCommandOutput {
+            output: output.clone(),
+            output_truncated: *output_truncated,
+            original_bytes: descriptor.original_bytes,
+            original_lines: descriptor.original_lines,
+            version: command_output_version(output),
+        });
     let mut live_event = event.clone();
-    if let (Some(descriptor), AgentEvent::ItemCompleted { item, .. }) =
-        (&descriptor, &mut live_event)
+    if let AgentEvent::ItemCompleted { item, .. } = &mut live_event
         && let ItemPayload::CommandExecution { output, .. } = &mut item.payload
     {
         *output = descriptor.preview.clone();
@@ -313,10 +297,9 @@ pub fn prepare_item_output(event: &AgentEvent) -> Option<PreparedItemOutput> {
         turn_id: *turn,
         item_id: item.id,
         command_runtime: runtime,
-        command_descriptor: descriptor,
+        command_descriptor: Some(descriptor),
         tool_runtime: None,
         tool_descriptor: None,
-        command_item: true,
         live_event: Some(live_event),
     })
 }
