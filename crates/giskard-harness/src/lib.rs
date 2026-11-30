@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 use giskard_core::approval::ApprovalDecision;
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ApprovalId, ProjectId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::ids::{ApprovalId, InputId, ProjectId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::mcp::{McpOauthStart, McpServerStatus};
 use giskard_core::model::{ModelDescriptor, ModelRef};
 use giskard_core::server_request::ServerRequestResponse;
@@ -593,6 +593,11 @@ impl DiscoveryStream {
 /// - turn: `start_turn`, `steer_turn`, `respond_approval`, `respond_server_request`,
 ///   `terminate_command`.
 ///
+/// User input carries the id the server minted for it (spec IN4): a `UserMessage` item that records
+/// input Giskard submitted (`start_turn` with an input whose `input_id` is set, or `steer_turn`)
+/// carries that input's id, on whichever turn received it. Items for input Giskard did not submit
+/// carry none. An adapter never mints an input id itself.
+///
 /// Three contracts follow from "one instance, any number of processes":
 /// - `subscribe` is synchronous and must return a stream for every handle this instance
 ///   issued, before the native session has produced anything; a retained log the session's
@@ -752,13 +757,16 @@ pub trait AgentHarness: Send + Sync {
     ) -> Result<TurnId, HarnessError>;
 
     /// Send additional text input to the exact acknowledged turn that is still active.
+    ///
+    /// `input_id` names the steer; the `UserMessage` that echoes it carries it (see the trait doc).
     async fn steer_turn(
         &self,
         thread: &ThreadHandle,
         expected_turn: TurnId,
+        input_id: InputId,
         text: String,
     ) -> Result<(), HarnessError> {
-        let _ = text;
+        let _ = (input_id, text);
         Err(HarnessError::Unsupported(format!(
             "turn steering is not supported for thread {} turn {expected_turn}",
             thread.thread

@@ -29,7 +29,7 @@ use tracing::{error, info, warn};
 use giskard_core::approval::{ApprovalDecision, ApprovalKind, ApprovalMetadata, ApprovalRequest};
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ApprovalId, ItemId, ThreadId, TurnId};
+use giskard_core::ids::{ApprovalId, InputId, ItemId, ThreadId, TurnId};
 use giskard_core::item::{
     FileChangeEntry, FileChangeKind, Item, ItemDelta, ItemKind, ItemPayload, ItemStart,
     SubagentAction, SubagentLink, SubagentStatus,
@@ -1044,6 +1044,7 @@ impl AgentHarness for ScriptedHarness {
         &self,
         thread: &ThreadHandle,
         expected_turn: TurnId,
+        _input_id: InputId,
         text: String,
     ) -> Result<(), HarnessError> {
         let Some(sender) = self.sender_for(thread.thread).await else {

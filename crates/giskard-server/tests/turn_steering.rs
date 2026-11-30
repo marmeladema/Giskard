@@ -365,6 +365,7 @@ async fn steer_input_targets_active_turn_and_persists_same_turn_user_message() {
                 thread,
                 expected_turn,
                 text,
+                ..
             } => Some((*thread, *expected_turn, text.clone())),
             _ => None,
         })

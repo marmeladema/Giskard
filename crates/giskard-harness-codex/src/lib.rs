@@ -44,7 +44,7 @@ use tracing::{Instrument, debug, error, info, warn};
 use giskard_core::approval::ApprovalDecision;
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ApprovalId, ProjectId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::ids::{ApprovalId, InputId, ProjectId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::mcp::{
     McpAuthStatus, McpConnection, McpConnectionState, McpOauthStart, McpResource,
     McpResourceTemplate, McpServerInfo, McpServerStatus, McpTool,
@@ -1207,6 +1207,7 @@ impl AgentHarness for CodexHarness {
         &self,
         thread: &ThreadHandle,
         expected_turn: TurnId,
+        _input_id: InputId,
         text: String,
     ) -> Result<(), HarnessError> {
         let (tx, rx) = oneshot::channel();
@@ -3759,7 +3760,7 @@ mod tests {
 
         timeout(
             Duration::from_secs(1),
-            harness.steer_turn(&thread, turn, "additional direction".into()),
+            harness.steer_turn(&thread, turn, InputId::new(), "additional direction".into()),
         )
         .await
         .expect("steering must be serviced while the turn is active")
@@ -3778,7 +3779,7 @@ mod tests {
         );
 
         harness
-            .steer_turn(&thread, turn, "one more detail".into())
+            .steer_turn(&thread, turn, InputId::new(), "one more detail".into())
             .await
             .expect("accepted steering must not clear the active turn");
     }
@@ -3791,7 +3792,7 @@ mod tests {
             .await
             .unwrap();
         let no_active = harness
-            .steer_turn(&thread, TurnId::new(), "too soon".into())
+            .steer_turn(&thread, TurnId::new(), InputId::new(), "too soon".into())
             .await
             .expect_err("a thread without an active turn cannot be steered");
         assert!(
@@ -3805,7 +3806,7 @@ mod tests {
         let stale = TurnId::new();
         assert_ne!(turn, stale);
         let stale_error = harness
-            .steer_turn(&thread, stale, "wrong turn".into())
+            .steer_turn(&thread, stale, InputId::new(), "wrong turn".into())
             .await
             .expect_err("a stale local turn id must be rejected");
         assert!(
@@ -3838,7 +3839,7 @@ mod tests {
             .await;
 
         let error = harness
-            .steer_turn(&thread, turn, "direction".into())
+            .steer_turn(&thread, turn, InputId::new(), "direction".into())
             .await
             .expect_err("Codex must echo the exact native active turn id");
         assert!(
@@ -3847,7 +3848,7 @@ mod tests {
 
         controller.steer_response_turn_id(None).await;
         harness
-            .steer_turn(&thread, turn, "retry".into())
+            .steer_turn(&thread, turn, InputId::new(), "retry".into())
             .await
             .expect("a response mismatch must not clear active turn state");
     }
@@ -3869,7 +3870,7 @@ mod tests {
 
         let error = timeout(
             Duration::from_secs(1),
-            harness.steer_turn(&thread, turn, "will time out".into()),
+            harness.steer_turn(&thread, turn, InputId::new(), "will time out".into()),
         )
         .await
         .expect("worker-side timeout must answer the steering caller")
@@ -3880,7 +3881,7 @@ mod tests {
             .resume_method(codex_codes::protocol::methods::TURN_STEER)
             .await;
         harness
-            .steer_turn(&thread, turn, "retry".into())
+            .steer_turn(&thread, turn, InputId::new(), "retry".into())
             .await
             .expect("a steering timeout must not clear active turn state");
     }
@@ -3904,7 +3905,12 @@ mod tests {
         let steer_thread = thread.clone();
         let steer = tokio::spawn(async move {
             steer_harness
-                .steer_turn(&steer_thread, turn, "pending direction".into())
+                .steer_turn(
+                    &steer_thread,
+                    turn,
+                    InputId::new(),
+                    "pending direction".into(),
+                )
                 .await
         });
         timeout(Duration::from_secs(1), async {
@@ -3972,7 +3978,12 @@ mod tests {
         let steer_thread = thread.clone();
         let steer = tokio::spawn(async move {
             steer_harness
-                .steer_turn(&steer_thread, turn, "pending direction".into())
+                .steer_turn(
+                    &steer_thread,
+                    turn,
+                    InputId::new(),
+                    "pending direction".into(),
+                )
                 .await
         });
         timeout(Duration::from_secs(1), async {
