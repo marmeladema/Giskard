@@ -49,6 +49,10 @@ use outputs::{ItemOutputState, prepare_item_output};
 use requests::{ClaimRejection, CommitRejection, RequestLedger, RequestPayload};
 use tasks::RunningTaskState;
 
+/// See [`ThreadRuntimeSupport::prepare_item_output`].
+#[cfg(test)]
+pub(crate) const PANIC_IN_PREPARATION_COMMAND: &str = "giskard-test: panic in output preparation";
+
 pub(crate) struct ThreadRuntimeSupport {
     // Cross-thread derived projection; entity-local runtime state lives on ThreadAuthority.
     overview: Arc<Mutex<OverviewState>>,
@@ -394,6 +398,14 @@ impl ThreadRuntimeSupport {
         &self,
         event: AgentEvent,
     ) -> (AgentEvent, Option<PreparedItemOutput>) {
+        // A command no agent runs, so a test can see what the forwarder does when this panics.
+        #[cfg(test)]
+        if let AgentEvent::ItemCompleted { item, .. } = &event
+            && let ItemPayload::CommandExecution { command, .. } = &item.payload
+            && command == PANIC_IN_PREPARATION_COMMAND
+        {
+            panic!("output preparation panicked, as a test asked");
+        }
         let event = self.normalize_command_output(event);
         let prepared = prepare_item_output(&event);
         (event, prepared)

@@ -2946,7 +2946,6 @@ mod tests {
             ForwarderExitReason::StreamEndedRecovered,
             ForwarderExitReason::StreamEndedWithoutTurn,
             ForwarderExitReason::PersistenceBlocked,
-            ForwarderExitReason::EventPreparationFailed,
             ForwarderExitReason::RuntimeAuthorityReplaced,
         ] {
             assert!(!is_teardown_exit(false, reason));
