@@ -286,9 +286,10 @@ Ids are also stored in the turn payload, but nothing reads them back except a re
 `HistoryDelta`.
 
 Every live `Event` frame carries `sequence`, the process-local number the runtime gave the event
-when it applied it (absent for an amendment to a persisted turn). A subscribe bootstrap sends its
-`HistoryDelta`, then its `LiveTurnSnapshot` if a turn is running, then `BootstrapComplete {
-thread_id, through, steers }`, then its running tasks and request states. The history and snapshot
+when it applied it (absent for an event no live snapshot holds: an amendment or late completion for
+a persisted turn, or an event that names no turn; those are always applied). A subscribe bootstrap
+sends its `HistoryDelta`, then its `LiveTurnSnapshot` if a turn is running, then `BootstrapComplete
+{ thread_id, through, steers }`, then its running tasks and request states. The history and snapshot
 hold every event of the thread numbered through `through`: a client applies the live events it
 received during the bootstrap only above it, and drops later ones at or below it (spec RS1–RS3).
 

@@ -3691,6 +3691,11 @@ async function connectWs(opts) {
     // server numbers from zero again, and holding the old high-water mark would make us discard
     // its first snapshot — and with it the running-task set the late-item reconciliation reads.
     state.runningTasksRevision = -1;
+    // The same for event sequences (spec RS1, RS3): a new socket starts a new bootstrap, and a
+    // floor or frames held from the old socket may come from a server process that has since
+    // restarted. Its bootstrap sets the floor again.
+    state.bootstrapHold = null;
+    state.sequenceFloor = null;
     state.wsReconnectAttempt = 0;
     state.wsLastProblem = "";
     setWsStatus("open", "Connected to agent.");
@@ -4413,7 +4418,10 @@ function receiveLiveEvent(msg) {
 function endBootstrapHold(through, steers) {
   const held = state.bootstrapHold || [];
   state.bootstrapHold = null;
-  if (through != null) state.sequenceFloor = Number(through);
+  // Dropping a frame is safe only against a snapshot this tab drew. A failed bootstrap drew none,
+  // and after a server restart the floor of the previous process would drop every new event
+  // (RS1 numbers restart with the process), so it clears the floor instead.
+  state.sequenceFloor = through != null ? Number(through) : null;
   // A refusal the snapshot read already reflects is not replayed, but still says its steer failed.
   for (const msg of held) {
     if (msg.type === "steer_failed" && msg.input_id != null) state.failedSteerIds.add(String(msg.input_id));

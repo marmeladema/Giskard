@@ -1,6 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import {
   SCRIPTED_REPLY,
+  SCRIPTED_STREAMING_HOLD_TRIGGER,
   SCRIPTED_STEERING_REPLY,
   SCRIPTED_STEERING_TRIGGER,
   login,
@@ -494,4 +495,84 @@ test("a bootstrap applies only the live events numbered above its through", asyn
   await expect(transcript.locator(".msg", { hasText: "A late copy." })).toHaveCount(0);
   await expect(transcript.locator(".msg", { hasText: "Newer." })).toHaveCount(1);
   await expect(transcript.locator(".msg", { hasText: "Unnumbered." })).toHaveCount(1);
+});
+
+// A bootstrap that fails draws no snapshot, so nothing it held can be dropped against one: it
+// clears the floor. After a server restart the floor left by the previous process would otherwise
+// drop every event the new process numbers from 1 (spec RS1, RS3).
+test("a failed bootstrap clears the floor an earlier one left", async ({ page }) => {
+  const transcript = await openIdleThread(page, "Start the thread.");
+  const agentMessage = (id: string, words: string, sequence: number) => ({
+    type: "event",
+    sequence,
+    agent_event: {
+      kind: "item_completed",
+      turn: TURN,
+      item: { id, harness_item_id: id, payload: { kind: "agent_message", text: words }, created_at: NEVER },
+    },
+  });
+  // The previous process's bootstrap left a high floor.
+  await page.evaluate(() => beginBootstrapHold());
+  await deliver(page, { type: "bootstrap_complete", through: 5000 });
+  // The restarted process's bootstrap fails after subscribing; its events start low.
+  await page.evaluate(() => beginSubscribeBootstrap());
+  await deliver(page, agentMessage("01KX0000000000000000000041", "Held while it failed.", 3));
+  await deliver(page, {
+    type: "error",
+    code: "persist_error",
+    severity: "error",
+    message: "History could not be read.",
+    action: "subscribe_history",
+  });
+  await deliver(page, agentMessage("01KX0000000000000000000042", "After the failure.", 4));
+  await expect(transcript.locator(".msg", { hasText: "Held while it failed." })).toHaveCount(1);
+  await expect(transcript.locator(".msg", { hasText: "After the failure." })).toHaveCount(1);
+});
+
+// A real reconnect while a turn runs (spec RS1, RS3): the server's own thread_state, live snapshot
+// and bootstrap_complete. Whatever the old socket held or set is forgotten when the new one opens
+// (here a floor and a held frame as a dead server process would leave them), the open turn is
+// redrawn once, and the turn's later events, numbered by the server, are applied.
+test("a real reconnect replaces the old socket's hold and floor", async ({ page }) => {
+  await login(page);
+  await page.locator(".proj", { hasText: "Demo" }).locator(".project-add").click();
+  await page.locator("#input").fill("Create a thread with one completed turn.");
+  await page.locator("#sendBtn").click();
+  await expect(page.locator("#transcript .msg.agent", { hasText: SCRIPTED_REPLY })).toHaveCount(1);
+  await expect(page.locator("#sendBtn")).toBeVisible();
+  await page.locator("#input").fill(SCRIPTED_STREAMING_HOLD_TRIGGER);
+  await page.locator("#sendBtn").click();
+  await expect(page.locator("#stopBtn")).toBeVisible();
+  const note = page.locator("#transcript .msg.reasoning");
+  await expect(note).toHaveCount(1);
+
+  await page.evaluate(() => {
+    state.sequenceFloor = 1e12;
+    state.bootstrapHold = [{
+      type: "event",
+      sequence: 2e12,
+      agent_event: {
+        kind: "item_completed",
+        turn: String(state.currentRenderTurnId),
+        item: {
+          id: "01KX0000000000000000000051",
+          harness_item_id: "stale",
+          payload: { kind: "agent_message", text: "From a dead server process." },
+          created_at: "1970-01-01T00:00:00Z",
+        },
+      },
+    }];
+    (window as unknown as { connectWs: (options: unknown) => void })
+      .connectWs({ reconnect: true, reason: "test reconnect" });
+  });
+  // The bootstrap completed: nothing held, and a floor the server set.
+  await expect.poll(() => page.evaluate(() =>
+    state.bootstrapHold === null && state.sequenceFloor !== null && state.sequenceFloor < 1e12)).toBe(true);
+  await expect(page.locator("#transcript .msg", { hasText: "From a dead server process." })).toHaveCount(0);
+  await expect(note).toHaveCount(1);
+  await expect(page.locator("#stopBtn")).toBeVisible();
+
+  // The turn's completion comes after the bootstrap, numbered above its floor: it ends the turn.
+  await page.locator("#stopBtn").click();
+  await expect(page.locator("#stopBtn")).toBeHidden();
 });

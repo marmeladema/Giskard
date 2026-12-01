@@ -467,7 +467,9 @@
   `thread_state` until then the browser holds the live `event` frames it receives; then it applies,
   in order, those numbered above `through` or unnumbered, and drops the rest. Afterwards it drops
   any event numbered at or below `through`: one applied before the snapshot was read but published
-  after it. A bootstrap that fails with an error releases what it held.
+  after it. A bootstrap that fails with an error releases what it held and clears the floor: it drew
+  no snapshot to drop frames against. A new socket clears both before it subscribes, since the
+  server behind it may have restarted and numbers from 1 again.
 
 **Changelog (1.109 → 1.110), user input ids:**
 - **IN1:** An `InputId` names one piece of user input Giskard submitted: a turn's prompt or a
