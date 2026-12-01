@@ -187,10 +187,17 @@ let state = {
   // (spec IN5): `{ token, kind: "prompt" | "steer", element, turnId, inputId }`, `inputId` null
   // until the server's `input_assigned` names it. At most one prompt and one steer (TS3).
   pendingInputs:new Map(),
-  // Live events against a subscribe bootstrap (spec RS3): `bootstrapHold` keeps the `event` frames
-  // that arrive between the bootstrap's `thread_state` and its `bootstrap_complete`;
-  // `sequenceFloor` is that bootstrap's `through`, at or below which an event is already drawn.
+  // Live frames against a subscribe bootstrap (spec RS3): `bootstrapHold` keeps the `event`,
+  // `steer_pending` and `steer_failed` frames that arrive between the bootstrap's `thread_state`
+  // and its `bootstrap_complete`; `sequenceFloor` is that bootstrap's `through`, at or below which
+  // a frame is already drawn.
   bootstrapHold:null, sequenceFloor:null,
+  // Pending steers across tabs and reconnects (spec SP4). `sentSteerTokens`: the request tokens
+  // this page sent, so a steer listed by the server is known as its own. `echoedInputIds` /
+  // `failedSteerIds`: what this thread view has seen settle. During a subscribe bootstrap the
+  // tab's steer rows wait in `steersAside` until its `bootstrap_complete` settles them.
+  sentSteerTokens:new Set(), echoedInputIds:new Set(), failedSteerIds:new Set(),
+  steersAside:null,
   // The open thread's `ThreadState.active_turn` from its latest subscribe bootstrap.
   threadActiveTurn:null,
   streamElsByItemId:new Map(), renderedItemIds:new Set(), renderedHarnessItemIds:new Set(), renderedItemBodyByKey:new Map(), itemKindsByItemId:new Map(),
@@ -2794,6 +2801,7 @@ function clearThreadView(tid) {
   state.pendingInputs.clear();
   state.bootstrapHold = null;
   state.sequenceFloor = null;
+  clearSteerTracking();
   state.threadActiveTurn = null;
   state.turnSteering = false;
   state.compactPending = false;
@@ -3342,6 +3350,7 @@ function openDraftThread(pid) {
   state.pendingInputs.clear();
   state.bootstrapHold = null;
   state.sequenceFloor = null;
+  clearSteerTracking();
   state.threadActiveTurn = null;
   state.turnSteering = false;
   state.compactPending = false;
@@ -3432,6 +3441,7 @@ async function openThread(pid, tid, title, opts) {
   state.pendingInputs.clear();
   state.bootstrapHold = null;
   state.sequenceFloor = null;
+  clearSteerTracking();
   state.threadActiveTurn = null;
   state.turnSteering = !!res.turn_steering;
   renderParentThreadButton();
@@ -4004,8 +4014,10 @@ function pendingPromptInput() {
   for (const entry of state.pendingInputs.values()) if (entry.kind === "prompt") return entry;
   return null;
 }
+// This tab's own pending steer, for the one-per-tab rule (TS3); other tabs' steers it shows do
+// not count.
 function pendingSteerInput() {
-  for (const entry of state.pendingInputs.values()) if (entry.kind === "steer") return entry;
+  for (const entry of state.pendingInputs.values()) if (entry.kind === "steer" && entry.own) return entry;
   return null;
 }
 function pendingInputById(inputId) {
@@ -4015,8 +4027,8 @@ function pendingInputById(inputId) {
   }
   return null;
 }
-function registerPendingInput(token, kind, element, turnId) {
-  const entry = { token, kind, element, turnId:turnId ? String(turnId) : null, inputId:null };
+function registerPendingInput(token, kind, element, turnId, own = true) {
+  const entry = { token, kind, element, turnId:turnId ? String(turnId) : null, inputId:null, own };
   state.pendingInputs.set(token, entry);
   return entry;
 }
@@ -4031,6 +4043,7 @@ function assignPendingInput(msg) {
 function failPendingInput(entry) {
   if (!entry) return;
   state.pendingInputs.delete(entry.token);
+  if (entry.kind === "steer") undockSteerRow(entry);
   if (entry.element && entry.element.isConnected) {
     entry.element.classList.remove("pending");
     entry.element.classList.add("failed");
@@ -4041,6 +4054,7 @@ function failPendingInput(entry) {
 // the attachments the echo cannot.
 function confirmPendingInput(entry, item, turnId) {
   state.pendingInputs.delete(entry.token);
+  if (entry.kind === "steer") undockSteerRow(entry);
   entry.element.classList.remove("pending");
   const body = entry.element.querySelector(".body");
   if (!preservesUserInputDisplay(body)) renderItemBodyForItem(body, item, turnId);
@@ -4084,6 +4098,160 @@ function failPendingSteers(turnId) {
   }
 }
 
+// ---- Pending steers across tabs and reconnects (spec SP4) ----
+// A steer stays at the bottom of the thread until it is echoed, live and after a reload alike: its
+// row waits in a dock that is always the transcript's last child, and every other row goes above
+// it. Its echo, or its failure, takes it out of the dock as the transcript's newest row, which is
+// where the echo sits in the turn's history too.
+function steerDock(create) {
+  const t = $("transcript");
+  if (!t) return null;
+  let dock = t.querySelector(":scope > .steer-dock");
+  if (!dock && create) {
+    dock = document.createElement("div");
+    dock.className = "steer-dock";
+    t.appendChild(dock);
+  }
+  return dock;
+}
+// Where a row appended to `t` goes: before the dock in the transcript, at the end elsewhere.
+function transcriptEnd(t) {
+  return t && t === $("transcript") ? steerDock(false) : null;
+}
+function dockSteerRow(element) {
+  const dock = steerDock(true);
+  if (!dock || !element) return;
+  // Out of every turn while it waits, so no turn-row query or reconcile takes it for a turn's row.
+  element.dataset.turn = "steer";
+  dock.appendChild(element);
+}
+function undockSteerRow(entry) {
+  const element = entry && entry.element;
+  const dock = steerDock(false);
+  if (!element || !dock || element.parentElement !== dock) return;
+  element.dataset.turn = entry.turnId || "pending";
+  dock.parentElement.insertBefore(element, dock);
+  // The rows after it start a new group below it, not inside one that now stands above it.
+  breakTaskGroup();
+}
+// The transcript row after `el`, or before it, ignoring the steer dock: rows that ask whether
+// anything follows them, or what precedes the end, must not count the dock (SP4).
+function nextTranscriptSibling(el) {
+  const next = el ? el.nextElementSibling : null;
+  return next && next.classList.contains("steer-dock") ? null : next;
+}
+function lastTranscriptChild(target) {
+  const last = target ? target.lastElementChild : null;
+  return last && last.classList.contains("steer-dock") ? last.previousElementSibling : last;
+}
+function clearSteerTracking() {
+  state.echoedInputIds.clear();
+  state.failedSteerIds.clear();
+  state.steersAside = null;
+}
+// The server recorded a steer (`steer_pending`, or listed by a bootstrap): every tab shows it
+// pending until its echo or its `steer_failed`. The sending tab already has its row.
+function showPendingSteer(steer) {
+  const inputId = String(steer.input_id);
+  const token = String(steer.request_id || "");
+  const mine = token ? state.pendingInputs.get(token) : null;
+  if (mine) {
+    if (!mine.inputId) assignPendingInput({ request_id:token, input_id:inputId });
+    return;
+  }
+  if (pendingInputById(inputId)) return;
+  const body = bubble("user pending", "you");
+  body.textContent = steer.text || "";
+  const element = body.parentElement;
+  dockSteerRow(element);
+  const entry = registerPendingInput(token || inputId, "steer", element, steer.turn_id,
+    state.sentSteerTokens.has(token));
+  entry.inputId = inputId;
+  element.dataset.inputId = inputId;
+  updateComposerControls();
+}
+function handleSteerPending(steer) {
+  if (!steer || steer.input_id == null) return;
+  const inputId = String(steer.input_id);
+  if (state.echoedInputIds.has(inputId) || state.failedSteerIds.has(inputId)) return;
+  showPendingSteer(steer);
+}
+// The harness refused a recorded steer: fail its row in whichever tab shows it. The sending tab
+// also gets the `error` for its request, which says why.
+function handleSteerFailed(inputId) {
+  if (inputId == null) return;
+  const id = String(inputId);
+  state.failedSteerIds.add(id);
+  failPendingInput(pendingInputById(id));
+}
+// A subscribe bootstrap begins: take this tab's steer rows out of the transcript the bootstrap is
+// about to rebuild. Its `bootstrap_complete` decides what becomes of each.
+function setSteersAsideForBootstrap() {
+  const aside = state.steersAside || [];
+  for (const [token, entry] of Array.from(state.pendingInputs)) {
+    if (entry.kind !== "steer") continue;
+    state.pendingInputs.delete(token);
+    if (entry.element) entry.element.remove();
+    aside.push(entry);
+  }
+  state.steersAside = aside;
+  updateComposerControls();
+}
+// The bootstrap's steers, after its history and live snapshot are drawn and before the frames it
+// held are replayed: the steers the harness had neither echoed nor refused when the snapshot was
+// read. A steer is listed, or echoed in what this bootstrap drew, or settled without an echo.
+// `listed` null (the bootstrap failed) puts every set-aside steer back as it was.
+function settleSteersAfterBootstrap(listed) {
+  const aside = state.steersAside || [];
+  state.steersAside = null;
+  if (listed == null) {
+    for (const entry of aside) {
+      if (!entry.element) continue;
+      dockSteerRow(entry.element);
+      state.pendingInputs.set(entry.token, entry);
+    }
+    updateComposerControls();
+    return;
+  }
+  const byId = new Map();
+  for (const steer of listed) {
+    if (steer && steer.input_id != null) byId.set(String(steer.input_id), steer);
+  }
+  const byToken = new Map();
+  for (const steer of byId.values()) if (steer.request_id) byToken.set(String(steer.request_id), steer);
+  const transcript = $("transcript");
+  for (const entry of aside) {
+    // An entry still waiting for its `input_assigned` learns its id from its token.
+    const steer = (entry.inputId && byId.get(entry.inputId)) || byToken.get(entry.token) || null;
+    const inputId = entry.inputId || (steer ? String(steer.input_id) : null);
+    if (inputId && state.echoedInputIds.has(inputId)) continue;   // its echo is drawn
+    if (!entry.element || !transcript) continue;
+    if (steer && !state.failedSteerIds.has(inputId)) {
+      entry.inputId = inputId;
+      entry.element.dataset.inputId = inputId;
+      dockSteerRow(entry.element);
+      state.pendingInputs.set(entry.token, entry);
+      byId.delete(inputId);
+      continue;
+    }
+    // Neither listed nor echoed in what was drawn. It failed if a `steer_failed` named it; otherwise
+    // it may as well have been echoed in a part of the turn the bounded snapshot left out, or never
+    // have arrived, and it goes as a reload would.
+    if (inputId && state.failedSteerIds.has(inputId)) {
+      entry.element.classList.remove("pending");
+      entry.element.classList.add("failed");
+      entry.element.dataset.turn = entry.turnId || "pending";
+      transcript.insertBefore(entry.element, transcriptEnd(transcript));
+    }
+  }
+  for (const steer of byId.values()) {
+    const inputId = String(steer.input_id);
+    if (state.echoedInputIds.has(inputId) || state.failedSteerIds.has(inputId)) continue;
+    showPendingSteer(steer);
+  }
+  updateComposerControls();
+}
+
 function serverMessageThreadId(msg) {
   if (!msg) return null;
   if (msg.thread_id !== undefined && msg.thread_id !== null) return String(msg.thread_id);
@@ -4103,6 +4271,8 @@ function isThreadScopedServerMessage(msg) {
     case "event":
     case "input_assigned":
     case "bootstrap_complete":
+    case "steer_pending":
+    case "steer_failed":
       return true;
     case "request_state":
       return true;
@@ -4144,6 +4314,8 @@ function handleServer(msg, ws) {
   switch (msg.type) {
     case "thread_state": renderThreadState(msg, msg.active_turn); break;
     case "input_assigned": assignPendingInput(msg); break;
+    case "steer_pending":
+    case "steer_failed": receiveLiveEvent(msg); break;
     case "thread_metadata_result":
       applyThreadMetadata(msg);
       finishMetadataAction(msg.request_id);
@@ -4159,11 +4331,11 @@ function handleServer(msg, ws) {
       if (state.resyncStickBottom) { state.resyncStickBottom = false; keepTranscriptAtBottom(true); }
       break;
     case "event": receiveLiveEvent(msg); break;
-    case "bootstrap_complete": endBootstrapHold(msg.through); break;
+    case "bootstrap_complete": endBootstrapHold(msg.through, msg.steers || []); break;
     case "request_state": handleRequestState(msg); break;
     case "error":
       // A bootstrap that failed sends no `bootstrap_complete`: let what it held through.
-      if (state.bootstrapHold && String(msg.action || "").startsWith("subscribe")) endBootstrapHold(null);
+      if (state.bootstrapHold && String(msg.action || "").startsWith("subscribe")) endBootstrapHold(null, null);
       finishMetadataAction(msg.request_id);
       // A direct error names the send it answers by its token; fail exactly that input. One without
       // a token (`invalid_ws_message`) still fails by action, as before ids.
@@ -4217,6 +4389,12 @@ function handleServer(msg, ws) {
 // bootstrap's messages; drawn as they come, one could be wiped by the snapshot that follows, or end
 // a turn the snapshot then shows running. So they wait until `bootstrap_complete`, and only those
 // numbered above `through` are applied; a later one at or below it is already drawn.
+// A subscribe bootstrap begins (its `thread_state`): hold live frames, and set this tab's steers
+// aside for the transcript the bootstrap is about to rebuild (SP4).
+function beginSubscribeBootstrap() {
+  beginBootstrapHold();
+  setSteersAsideForBootstrap();
+}
 function beginBootstrapHold() {
   if (!state.bootstrapHold) state.bootstrapHold = [];
 }
@@ -4227,12 +4405,20 @@ function receiveLiveEvent(msg) {
   }
   const sequence = msg.sequence;
   if (sequence != null && state.sequenceFloor != null && Number(sequence) <= state.sequenceFloor) return;
-  handleEvent(msg.agent_event);
+  if (msg.type === "steer_pending") handleSteerPending(msg.steer);
+  else if (msg.type === "steer_failed") handleSteerFailed(msg.input_id);
+  else handleEvent(msg.agent_event);
 }
-function endBootstrapHold(through) {
+// `steers` null: the bootstrap failed, and its set-aside steers go back as they were.
+function endBootstrapHold(through, steers) {
   const held = state.bootstrapHold || [];
   state.bootstrapHold = null;
   if (through != null) state.sequenceFloor = Number(through);
+  // A refusal the snapshot read already reflects is not replayed, but still says its steer failed.
+  for (const msg of held) {
+    if (msg.type === "steer_failed" && msg.input_id != null) state.failedSteerIds.add(String(msg.input_id));
+  }
+  settleSteersAfterBootstrap(steers);
   for (const msg of held) receiveLiveEvent(msg);
 }
 
@@ -4813,7 +4999,7 @@ function renderThreadState(s, activeTurn) {
   if (appliesBootstrap) {
     state.awaitingInitialThreadState = false;
     state.awaitingThreadResync = false;
-    beginBootstrapHold();
+    beginSubscribeBootstrap();
   }
   applyThreadMetadata(s, recoverConflict);
   if (appliesBootstrap) {
@@ -5042,10 +5228,7 @@ function renderHistoryDelta(msg) {
     ? String(state.currentRenderTurnId)
     : null;
   const completedLiveTurn = !!(liveId && turns.some(turn => String(turn.id) === liveId));
-  // Steer rows the delta fails sit in the live block the reconcile below removes; they are kept
-  // aside and put back after the delta's turns, so the failure stays on screen.
-  const { failedSteerRows, settledPrompt } = reconcilePendingInputsWithDelta(turns);
-  failedSteerRows.forEach(row => row.remove());
+  const { settledPrompt } = reconcilePendingInputsWithDelta(turns);
   // A prompt still waiting for its `input_assigned` when the socket dropped has no id to look for
   // (§6 of the input-ids plan): it keeps the old rule, that any completed turn settled it.
   const unassignedPrompt = pendingPromptInput();
@@ -5079,13 +5262,12 @@ function renderHistoryDelta(msg) {
     state.renderTarget = prev;
     state.activeTaskGroup = prevTaskGroup;
     const t = $("transcript");
-    const anchor = !completedLiveTurn ? firstLiveTurnRow(liveId) : null;
+    const anchor = (!completedLiveTurn ? firstLiveTurnRow(liveId) : null) || transcriptEnd(t);
     while (container.firstChild) t.insertBefore(container.firstChild, anchor);
     collapseSupersededReasoningRows(t);
     state.newestPersistedTurnId = turns[turns.length - 1].id;   // advance the resume cursor
     updateGaugeFromTurns(turns);   // a live snapshot, if any, overrides this next
   }
-  for (const row of failedSteerRows) $("transcript").appendChild(row);
 
   // If the user was pinned to the bottom before the repaint, keep them there. When the turn is
   // still running the live snapshot re-applies this after it renders; for an idle thread (no live
@@ -5093,22 +5275,19 @@ function renderHistoryDelta(msg) {
   if (state.resyncStickBottom) keepTranscriptAtBottom(true);
 }
 
-// Settle the pending inputs a reconnect's history delta answers, by id (spec IN5); the one reader of
-// a persisted input id. A delta turn whose prompt is a pending send, or that holds a pending
-// steer's echo, settled it while the socket was down: the row goes, and the persisted turn about
-// to be drawn shows that input in its place. A pending send no delta turn names, on a thread the
-// bootstrap says is idle, never became a turn and is failed. While a turn runs it stays pending
-// for that turn's `turn_started` or live snapshot, which both carry its id. A pending steer whose
-// turn completed in the delta without taking it in is failed, as on `turn_completed`.
+// Settle the pending prompts a reconnect's history delta answers, by id (spec IN5); the one reader
+// of a persisted input id. A delta turn whose prompt is a pending send, or that holds its echo,
+// settled it while the socket was down: the row goes, and the persisted turn about to be drawn
+// shows that input in its place. A pending send no delta turn names, on a thread the bootstrap says
+// is idle, never became a turn and is failed. While a turn runs it stays pending for that turn's
+// `turn_started` or live snapshot, which both carry its id. Steers are not here: the bootstrap set
+// them aside, and its `bootstrap_complete` settles them (SP4).
 function reconcilePendingInputsWithDelta(turns) {
   dropDetachedPendingInputs();
-  const failedSteerRows = [];
   let settledPrompt = false;
   const promptIds = new Set();
   const echoedIds = new Set();
-  const turnIds = new Set();
   for (const turn of turns) {
-    turnIds.add(String(turn.id));
     if (turn.user_input && turn.user_input.input_id) promptIds.add(String(turn.user_input.input_id));
     for (const item of turn.items || []) {
       const p = item.payload || item;
@@ -5116,23 +5295,18 @@ function reconcilePendingInputsWithDelta(turns) {
     }
   }
   for (const entry of Array.from(state.pendingInputs.values())) {
-    if (!entry.inputId) continue;
-    const settled = entry.kind === "prompt"
-      ? promptIds.has(entry.inputId) || echoedIds.has(entry.inputId)
-      : echoedIds.has(entry.inputId);
-    if (settled) {
+    if (entry.kind !== "prompt" || !entry.inputId) continue;
+    if (promptIds.has(entry.inputId) || echoedIds.has(entry.inputId)) {
       state.pendingInputs.delete(entry.token);
       if (entry.element) entry.element.remove();
-      if (entry.kind === "prompt") settledPrompt = true;
-    } else if (entry.kind === "prompt" ? state.threadActiveTurn === false
-                                       : entry.turnId && turnIds.has(entry.turnId)) {
+      settledPrompt = true;
+    } else if (state.threadActiveTurn === false) {
       failPendingInput(entry);
-      if (entry.kind === "steer" && entry.element) failedSteerRows.push(entry.element);
-      if (entry.kind === "prompt") settledPrompt = true;
+      settledPrompt = true;
     }
   }
   updateComposerControls();
-  return { failedSteerRows, settledPrompt };
+  return { settledPrompt };
 }
 
 // Remove the in-flight turn's DOM on an incremental resync. Completed turns are immutable and stay
@@ -5152,7 +5326,11 @@ function reconcileInFlightTurn() {
   // (the DOM is the source of truth) so the live snapshot creates fresh rows for the removed turn
   // instead of deduping against stale maps or updating detached bodies.
   rebuildRenderTrackingFromDom();
-  state.pendingInputs.clear();
+  // Steers are not the live turn's rows: a bootstrap set its own aside, and one sent since waits
+  // in the dock (SP4).
+  for (const [token, entry] of Array.from(state.pendingInputs)) {
+    if (entry.kind !== "steer") state.pendingInputs.delete(token);
+  }
   state.currentRenderTurnId = null;
   setTurnActive(false);
   state.streamEl = null;
@@ -5395,7 +5573,7 @@ function renderTurnGapRow(partial) {
   );
   if (prompt) prompt.after(row);
   else if (first) first.before(row);
-  else t.append(row);
+  else t.insertBefore(row, transcriptEnd(t));
   const text = document.createElement("span");
   text.className = "turn-gap-text";
   text.textContent = turnGapText(partial.remaining);
@@ -5702,7 +5880,7 @@ function renderLiveTurnSnapshot(snap) {
     if (keptPrompt) keptPrompt.element.remove();
     reconcileInFlightTurn();
     if (keptPrompt) {
-      $("transcript").appendChild(keptPrompt.element);
+      $("transcript").insertBefore(keptPrompt.element, transcriptEnd($("transcript")));
       state.pendingInputs.set(keptPrompt.token, keptPrompt);
     }
   }
@@ -6653,7 +6831,7 @@ function appendBubble(cls, role) {
   if (!cls.includes("task-group")) attachRowCopy(el);
   if (followBottom) el.dataset.followBottom = "true";
   const t = renderTarget();
-  t.append(el);
+  t.insertBefore(el, transcriptEnd(t));
   // This row now stands below any open reasoning note, which is what folds the note away.
   collapseSupersededReasoningRows(t);
   if (!state.replayingLiveSnapshot) keepTranscriptAtBottom(followBottom);
@@ -7260,7 +7438,7 @@ function collapseSupersededReasoningRows(root) {
   const scope = root || $("transcript");
   if (!scope) return;
   for (const msg of scope.querySelectorAll(".msg.reasoning-collapsible.expanded")) {
-    if (!msg.nextElementSibling) continue;
+    if (!nextTranscriptSibling(msg)) continue;
     const key = reasoningRowKey(msg);
     if (key && state.reasoningChoicesByRowKey.get(key) === true) continue;
     setReasoningExpanded(msg, false, { manual:false });
@@ -7306,7 +7484,7 @@ function applyReasoningRow(msg, text) {
   const choice = key ? state.reasoningChoicesByRowKey.get(key) : undefined;
   const expanded = choice !== undefined
     ? choice
-    : (previous === null ? !msg.nextElementSibling : previous);
+    : (previous === null ? !nextTranscriptSibling(msg) : previous);
   setReasoningExpanded(msg, expanded, { manual:false });
 }
 function renderCommandOutputBlock(body, opts) {
@@ -9041,6 +9219,11 @@ function addItem(item, turnId, fromHistory) {
     return;
   }
   const key = scopedItemKey(turnId, item && item.id);
+  if (p.kind === "user_message" && p.input_id != null) {
+    // Seen echoed, in history, a snapshot or live: a pending steer list read earlier may still
+    // name it (spec SP4).
+    state.echoedInputIds.add(String(p.input_id));
+  }
   const echoedInput = p.kind === "user_message" ? pendingInputById(p.input_id) : null;
   const hasPreservedUserDisplay = p.kind === "user_message" &&
     ((echoedInput && echoedInput.element && preservesUserInputDisplay(echoedInput.element)) ||
@@ -9682,7 +9865,7 @@ function mergeFileChangeWithPrevious(p, item, turnId) {
   if (!fileChangeContributionKey(item, turnId)) return null;
   breakTaskGroup();
   const target = renderTarget();
-  const prev = target && target.lastElementChild;
+  const prev = lastTranscriptChild(target);
   if (
     !prev ||
     !prev.classList ||
@@ -11516,8 +11699,11 @@ function steerInput(text) {
   const body = bubble("user pending", "you");
   body.textContent = text;
   const element = body.parentElement;
+  dockSteerRow(element);
   const requestId = nextRequestId();
+  state.sentSteerTokens.add(requestId);
   if (!send({ type:"steer_input", thread_id:state.threadId, request_id:requestId, turn_id:turnId, text })) {
+    undockSteerRow({ element, turnId });
     element.classList.remove("pending");
     element.classList.add("failed");
     notice(`Steering input not sent: WebSocket is ${state.wsStatus}.`, "error");

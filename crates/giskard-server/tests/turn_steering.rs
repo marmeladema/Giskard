@@ -13,6 +13,7 @@ use giskard_testenv::fake::{
     self, Call, FakeCore, FakeHarness, Gate, Script, SteerCall, TurnCall, caps,
 };
 use giskard_testenv::{TestServer, auth, fixtures, ws};
+use tracing_test::traced_test;
 
 type TestWebSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -22,6 +23,9 @@ struct SteeringScript {
     steer: Gate,
     steer_error: tokio::sync::Mutex<Option<HarnessError>>,
     interrupted: AtomicBool,
+    /// Accept steers without echoing them, as Codex does with a steer still queued when its
+    /// turn ends.
+    silent_steers: AtomicBool,
     /// Emit a call's events (for a prompt, `turn_started` and its echo) before waiting on its
     /// gate, so they are on their way while the harness has not answered, as a real adapter's
     /// can be.
@@ -35,6 +39,7 @@ impl SteeringScript {
             steer: Gate::open(),
             steer_error: tokio::sync::Mutex::new(None),
             interrupted: AtomicBool::new(false),
+            silent_steers: AtomicBool::new(false),
             answers_late: false,
         }
     }
@@ -66,6 +71,10 @@ impl SteeringScript {
 
     fn release_steer(&self) {
         self.steer.release();
+    }
+
+    fn accept_steers_silently(&self) {
+        self.silent_steers.store(true, Ordering::SeqCst);
     }
 
     async fn fail_steer_with(&self, error: HarnessError) {
@@ -115,6 +124,9 @@ impl Script for SteeringScript {
         }
         if self.interrupted.load(Ordering::SeqCst) {
             return Err(HarnessError::Protocol("steering was interrupted".into()));
+        }
+        if self.silent_steers.load(Ordering::SeqCst) {
+            return Ok(());
         }
         call.log.append(AgentEvent::ItemCompleted {
             thread: call.thread,
@@ -1120,4 +1132,261 @@ async fn the_live_snapshot_names_the_prompt_input_id() {
         Some(WireAgentEvent::TurnStarted { input_id: Some(id), .. }) if *id == prompt_id
     ));
     harness.core.complete_turn(thread_id, turn_id);
+}
+
+// ---- Pending steers (spec SP1–SP4) ----
+
+struct SteeredThread {
+    server: TestServer,
+    cookie: String,
+    thread_id: ThreadId,
+    turn_id: TurnId,
+    sender: TestWebSocket,
+    observer: TestWebSocket,
+}
+
+/// A thread with an acknowledged turn, watched by the tab that will steer it and by another tab.
+async fn steered_thread(harness: &Arc<FakeHarness<SteeringScript>>) -> SteeredThread {
+    let server = start_server(harness.clone()).await;
+    let client = reqwest::Client::new();
+    let cookie = auth::login(&client, &server.base).await;
+    let (_, thread_id) =
+        create_project_and_thread(&server.state, &client, &server.base, &cookie).await;
+    let mut sender = ws::connect(server.addr, &cookie).await;
+    subscribe(&mut sender, thread_id).await;
+    let mut observer = ws::connect(server.addr, &cookie).await;
+    subscribe(&mut observer, thread_id).await;
+    send(
+        &mut sender,
+        ClientMessage::SendInput {
+            thread_id,
+            text: "a turn to steer".into(),
+            attachments: Vec::new(),
+            request_id: "send".into(),
+        },
+    )
+    .await;
+    let turn_id = wait_for_started_turn(harness, thread_id).await;
+    wait_for_acknowledged_turn(&mut sender, thread_id, turn_id).await;
+    wait_for_acknowledged_turn(&mut observer, thread_id, turn_id).await;
+    SteeredThread {
+        server,
+        cookie,
+        thread_id,
+        turn_id,
+        sender,
+        observer,
+    }
+}
+
+async fn steer(thread: &mut SteeredThread, text: &str, request_id: &str) {
+    send(
+        &mut thread.sender,
+        ClientMessage::SteerInput {
+            thread_id: thread.thread_id,
+            turn_id: thread.turn_id,
+            text: text.into(),
+            request_id: request_id.into(),
+        },
+    )
+    .await;
+}
+
+async fn wait_for_steer_pending(
+    socket: &mut TestWebSocket,
+    what: &str,
+) -> giskard_proto::PendingSteer {
+    let seen = read_until(socket, what, |message| {
+        matches!(message, ServerMessage::SteerPending { .. })
+    })
+    .await;
+    match seen.last() {
+        Some(ServerMessage::SteerPending { steer, .. }) => steer.clone(),
+        _ => unreachable!("read_until stops on the match"),
+    }
+}
+
+/// A fresh subscribe's pending steers, from its `bootstrap_complete`, checked to follow its
+/// history and its live snapshot when there is one (spec SP3, RS3).
+async fn bootstrap_pending_steers(thread: &SteeredThread) -> Vec<giskard_proto::PendingSteer> {
+    let mut socket = ws::connect(thread.server.addr, &thread.cookie).await;
+    subscribe(&mut socket, thread.thread_id).await;
+    let seen = read_until(
+        &mut socket,
+        "the bootstrap's bootstrap_complete",
+        |message| matches!(message, ServerMessage::BootstrapComplete { .. }),
+    )
+    .await;
+    let history = position(&seen, |message| {
+        matches!(message, ServerMessage::HistoryDelta { .. })
+    });
+    let listed = seen.len() - 1;
+    assert!(history < listed, "bootstrap_complete follows the history");
+    if let Some(snapshot) = seen
+        .iter()
+        .position(|message| matches!(message, ServerMessage::LiveTurnSnapshot(_)))
+    {
+        assert!(
+            snapshot < listed,
+            "bootstrap_complete follows the live snapshot"
+        );
+    }
+    match seen.last() {
+        Some(ServerMessage::BootstrapComplete {
+            thread_id, steers, ..
+        }) => {
+            assert_eq!(*thread_id, thread.thread_id);
+            steers.clone()
+        }
+        _ => unreachable!("read_until stops on the match"),
+    }
+}
+
+/// A recorded steer is shown pending in every tab, carrying the sender's token, and listed by a
+/// bootstrap until its echo (SP1–SP3).
+#[tokio::test]
+async fn a_pending_steer_reaches_every_tab_and_is_listed_until_its_echo() {
+    let harness = FakeHarness::new(SteeringScript::acknowledged());
+    harness.script.hold_steer();
+    let mut thread = steered_thread(&harness).await;
+    steer(&mut thread, "seen everywhere", "steer-token").await;
+
+    let sent = read_until(
+        &mut thread.sender,
+        "the sender's steer_pending",
+        |message| matches!(message, ServerMessage::SteerPending { .. }),
+    )
+    .await;
+    let assigned_at = position(
+        &sent,
+        |message| matches!(message, ServerMessage::InputAssigned { request_id, .. } if request_id == "steer-token"),
+    );
+    assert!(
+        assigned_at < sent.len() - 1,
+        "input_assigned precedes steer_pending"
+    );
+    let observed =
+        wait_for_steer_pending(&mut thread.observer, "the other tab's steer_pending").await;
+    assert_eq!(observed.text, "seen everywhere");
+    assert_eq!(observed.request_id, "steer-token");
+    assert_eq!(observed.turn_id, thread.turn_id);
+    assert!(assigned(&sent).contains(&("steer-token".to_owned(), observed.input_id)));
+
+    assert_eq!(
+        bootstrap_pending_steers(&thread).await,
+        vec![observed.clone()]
+    );
+
+    harness.script.release_steer();
+    read_until(&mut thread.observer, "the steer's echo", |message| {
+        echo_of(message, "seen everywhere") == Some(Some(observed.input_id))
+    })
+    .await;
+    assert!(
+        bootstrap_pending_steers(&thread).await.is_empty(),
+        "an echoed steer is no longer pending"
+    );
+    harness.core.complete_turn(thread.thread_id, thread.turn_id);
+    wait_for_turn_completed(&mut thread.observer, thread.thread_id).await;
+}
+
+/// A refused steer fails in every tab, and the sender also gets its error (SP2).
+#[tokio::test]
+async fn a_refused_steer_fails_in_every_tab_and_leaves_the_list() {
+    let harness = FakeHarness::new(SteeringScript::acknowledged());
+    harness
+        .script
+        .fail_steer_with(HarnessError::Protocol("scripted steer refusal".into()))
+        .await;
+    let mut thread = steered_thread(&harness).await;
+    steer(&mut thread, "refused", "refused-token").await;
+
+    let observed = wait_for_steer_pending(&mut thread.observer, "steer_pending").await;
+    read_until(
+        &mut thread.observer,
+        "the other tab's steer_failed",
+        |message| {
+            matches!(message, ServerMessage::SteerFailed { input_id, turn_id, .. }
+            if *input_id == observed.input_id && *turn_id == thread.turn_id)
+        },
+    )
+    .await;
+    let sent = read_until(&mut thread.sender, "the sender's steer_failed", |message| {
+        matches!(message, ServerMessage::SteerFailed { input_id, .. } if *input_id == observed.input_id)
+    })
+    .await;
+    assert!(sent.iter().any(|message| matches!(message,
+        ServerMessage::SteerPending { steer, .. } if steer.input_id == observed.input_id)));
+    let error = wait_for_error(&mut thread.sender, "steer_input", "turn_steer_failed").await;
+    assert_eq!(error.request_id.as_deref(), Some("refused-token"));
+    assert!(bootstrap_pending_steers(&thread).await.is_empty());
+    harness.core.complete_turn(thread.thread_id, thread.turn_id);
+    wait_for_turn_completed(&mut thread.observer, thread.thread_id).await;
+}
+
+/// An accepted steer is pending until its echo; a turn that ends without one dropped it (SP1).
+#[tokio::test]
+#[traced_test]
+async fn an_accepted_steer_never_echoed_leaves_the_list_when_its_turn_ends() {
+    let harness = FakeHarness::new(SteeringScript::acknowledged());
+    harness.script.accept_steers_silently();
+    let mut thread = steered_thread(&harness).await;
+    steer(&mut thread, "dropped by the turn", "silent-token").await;
+    let observed = wait_for_steer_pending(&mut thread.observer, "steer_pending").await;
+    harness
+        .core
+        .wait_for_calls(|call| matches!(call, Call::SteerTurn { .. }), 1)
+        .await;
+
+    let listed = bootstrap_pending_steers(&thread).await;
+    assert_eq!(
+        listed,
+        vec![observed.clone()],
+        "accepted and not yet echoed: still pending"
+    );
+
+    harness.core.complete_turn(thread.thread_id, thread.turn_id);
+    wait_for_turn_completed(&mut thread.observer, thread.thread_id).await;
+    assert!(bootstrap_pending_steers(&thread).await.is_empty());
+    let input_id = observed.input_id.to_string();
+    logs_assert(|lines: &[&str]| {
+        lines
+            .iter()
+            .any(|line| {
+                line.contains(&input_id)
+                    && line.contains("accepted steer ended with its turn without an echo")
+            })
+            .then_some(())
+            .ok_or_else(|| "the dropped steer was not logged".to_owned())
+    });
+}
+
+/// A steer the harness has not answered outlives the end of its turn: Claude Code runs one that
+/// missed its turn as the next (SP1).
+#[tokio::test]
+async fn an_unanswered_steer_stays_pending_after_its_turn_ends() {
+    let harness = FakeHarness::new(SteeringScript::acknowledged());
+    harness.script.hold_steer();
+    let mut thread = steered_thread(&harness).await;
+    steer(&mut thread, "not answered yet", "held-token").await;
+    let observed = wait_for_steer_pending(&mut thread.observer, "steer_pending").await;
+    harness
+        .core
+        .wait_for_calls(|call| matches!(call, Call::SteerTurn { .. }), 1)
+        .await;
+
+    harness.core.complete_turn(thread.thread_id, thread.turn_id);
+    wait_for_turn_completed(&mut thread.observer, thread.thread_id).await;
+    assert_eq!(bootstrap_pending_steers(&thread).await, vec![observed]);
+
+    // Accepted once its turn has ended, and with no echo in that turn: it was dropped.
+    harness.script.release_steer();
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    while !bootstrap_pending_steers(&thread).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a steer accepted after its turn ended stays pending"
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+    }
 }

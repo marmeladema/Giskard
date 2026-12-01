@@ -37,7 +37,7 @@ use giskard_persist::store::{
     AmendOutcome, ProjectConfig, ThreadFile, ThreadMutation, TurnCommitOutcome,
 };
 use giskard_persist::{HarnessCatalog, PersistStore};
-use giskard_proto::{RunningTask, ThreadRuntimeOverview, WireCommandOutput};
+use giskard_proto::{PendingSteer, RunningTask, ThreadRuntimeOverview, WireCommandOutput};
 
 use crate::hub::{Hub, Outbound};
 use crate::ledger::LedgerHandle;
@@ -1242,11 +1242,15 @@ impl HarnessRegistry {
     }
 
     /// Append text to an exact acknowledged user turn without reserving another turn lease.
+    /// Send a steer to the harness. Once its checks pass, the steer is recorded and shown pending
+    /// in every tab before the harness is called, and leaves when its fate is known (spec SP1–SP2);
+    /// a refusal is published to every tab as well as returned.
     pub(crate) async fn steer_turn(
         &self,
         thread_id: ThreadId,
         expected_turn: TurnId,
         input_id: InputId,
+        request_id: String,
         text: String,
     ) -> Result<(), SteerTurnError> {
         let resolved = self
@@ -1280,6 +1284,18 @@ impl HarnessRegistry {
         }
 
         let handle = resolved.binding.handle;
+        let steer = PendingSteer {
+            input_id,
+            turn_id: expected_turn,
+            text: text.clone(),
+            request_id,
+        };
+        let sequence = runtime.record_steer(steer.clone());
+        self.shared
+            .services
+            .hub
+            .publish(thread_id, Outbound::SteerPending { sequence, steer })
+            .await;
         let started = Instant::now();
         info!(
             %project_id,
@@ -1293,6 +1309,20 @@ impl HarnessRegistry {
         let result = harness
             .steer_turn(&handle, expected_turn, input_id, text)
             .await;
+        if let Some((refused, sequence)) = runtime.settle_steer_reply(input_id, result.is_ok()) {
+            self.shared
+                .services
+                .hub
+                .publish(
+                    thread_id,
+                    Outbound::SteerFailed {
+                        sequence,
+                        input_id: refused.input_id,
+                        turn_id: refused.turn_id,
+                    },
+                )
+                .await;
+        }
         match &result {
             Ok(()) => info!(
                 %project_id,
