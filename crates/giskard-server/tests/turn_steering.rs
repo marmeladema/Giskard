@@ -300,6 +300,7 @@ async fn wait_for_turn_completed(socket: &mut TestWebSocket, thread_id: ThreadId
             && let Ok(ServerMessage::Event {
                 thread_id: event_thread,
                 agent_event,
+                ..
             }) = serde_json::from_str(&text)
             && event_thread == thread_id
             && matches!(*agent_event, WireAgentEvent::TurnCompleted { .. })

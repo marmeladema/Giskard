@@ -17,7 +17,7 @@ use giskard_core::error::{HarnessError, PersistError};
 use giskard_core::ids::{InputId, ProjectId, ThreadId, TurnId};
 use giskard_core::model::ModelRef;
 use giskard_core::thread::ThreadKind;
-use giskard_core::turn::{TurnMode, TurnModel, TurnOverrides};
+use giskard_core::turn::{Turn, TurnMode, TurnModel, TurnOverrides};
 use giskard_core::user_input::UserInput;
 use giskard_persist::store::{ProjectConfig, ThreadFile, ThreadRecency};
 use giskard_proto::*;
@@ -36,6 +36,7 @@ use crate::routes::{
     thread_workspace, validate_user_attachments, warning_info,
 };
 use crate::thread_graph::effective_thread_workspace_root as effective_workspace_root;
+use crate::thread_runtime::LiveRead;
 
 const HARNESS_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -1509,73 +1510,114 @@ async fn run_subscribe_bootstrap(
     )
     .await;
     let tail_items = tail_items.max(1);
-    let history_started_at = Instant::now();
-    let resync_delta = match since {
-        Some(cursor) => state
-            .store
-            .load_turns_after(project_id, thread_id, cursor)
-            .await
-            .map_err(|e| WsError::from_persist(e, "subscribe_resync", Some(thread_id)))?,
-        None => None,
-    };
-
-    let history_message = if let Some(turns) = resync_delta {
-        Some(ServerMessage::HistoryDelta {
-            thread_id,
-            turns: turns.into_iter().map(Into::into).collect(),
-            reset: false,
-            has_more: None,
-        })
-    } else {
-        let (turns, has_more) = state
-            .store
-            .load_history(project_id, thread_id, None, initial_turns)
-            .await
-            .map_err(|e| WsError::from_persist(e, "subscribe_history", Some(thread_id)))?;
-        Some(ServerMessage::HistoryDelta {
-            thread_id,
-            turns: turns.into_iter().map(Into::into).collect(),
-            reset: true,
-            has_more: Some(has_more),
-        })
-    };
-    bail_if_cancelled!("load_history");
-
-    // The live turn (H5) isn't in the JSONL yet — reconstruct it from the live buffer — and its
-    // running tasks. Bootstrap history goes first so a reset rebuilds completed rows before the
-    // live snapshot appends its in-flight rows.
-    debug!(
-        %project_id,
-        %thread_id,
-        generation,
-        action = "subscribe_history",
-        incremental = since.is_some(),
-        elapsed_ms = history_started_at.elapsed().as_millis(),
-        "loaded subscription history"
-    );
-
-    let live_snapshot_started_at = Instant::now();
+    // The live turn (H5) isn't in the JSONL yet: it is reconstructed from the live buffer, read
+    // after the history and checked against it (spec RS2).
     let runtime = state.registry.thread_runtime(thread_id).await;
-    let live_snapshot = runtime
-        .as_ref()
-        .and_then(|runtime| runtime.live_snapshot_bounded(tail_items));
-    debug!(
-        %project_id,
-        %thread_id,
-        generation,
-        action = "build_live_snapshot",
-        accumulated_events = live_snapshot
-            .as_ref()
-            .map_or(0, |snapshot| snapshot.accumulated.len()),
-        omitted_items = live_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.omitted.as_ref())
-            .map_or(0, |omitted| omitted.count),
-        tail_items,
-        elapsed_ms = live_snapshot_started_at.elapsed().as_millis(),
-        "built subscription live snapshot"
-    );
-    bail_if_cancelled!("build_live_snapshot");
+    let reads = read_history_then_live(
+        || {
+            runtime
+                .as_ref()
+                .map_or(0, |runtime| runtime.committed_turns())
+        },
+        || async move {
+            let started_at = Instant::now();
+            let resync_delta = match since {
+                Some(cursor) => state
+                    .store
+                    .load_turns_after(project_id, thread_id, cursor)
+                    .await
+                    .map_err(|e| WsError::from_persist(e, "subscribe_resync", Some(thread_id)))?,
+                None => None,
+            };
+            let history = match resync_delta {
+                Some(turns) => BootstrapHistory {
+                    turns,
+                    reset: false,
+                    has_more: None,
+                },
+                None => {
+                    let (turns, has_more) = state
+                        .store
+                        .load_history(project_id, thread_id, None, initial_turns)
+                        .await
+                        .map_err(|e| {
+                            WsError::from_persist(e, "subscribe_history", Some(thread_id))
+                        })?;
+                    BootstrapHistory {
+                        turns,
+                        reset: true,
+                        has_more: Some(has_more),
+                    }
+                }
+            };
+            debug!(
+                %project_id,
+                %thread_id,
+                generation,
+                action = "subscribe_history",
+                incremental = since.is_some(),
+                elapsed_ms = started_at.elapsed().as_millis(),
+                "loaded subscription history"
+            );
+            Ok(history)
+        },
+        || match runtime.as_ref() {
+            Some(runtime) => runtime.live_read(tail_items),
+            None => LiveRead {
+                snapshot: None,
+                through: 0,
+                committed_turns: 0,
+            },
+        },
+    )
+    .await?;
+    bail_if_cancelled!("load_history");
+    let BootstrapReads {
+        history,
+        mut live,
+        attempts,
+        consistent,
+    } = reads;
+    let superseded_live = drop_superseded_snapshot(&history.turns, &mut live.snapshot);
+    if consistent {
+        debug!(
+            %project_id,
+            %thread_id,
+            generation,
+            attempts,
+            through = live.through,
+            superseded_turn_id = display_opt(superseded_live),
+            action = "build_live_snapshot",
+            accumulated_events = live
+                .snapshot
+                .as_ref()
+                .map_or(0, |snapshot| snapshot.accumulated.len()),
+            omitted_items = live
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.omitted.as_ref())
+                .map_or(0, |omitted| omitted.count),
+            tail_items,
+            "built subscription live snapshot"
+        );
+    } else {
+        warn!(
+            %project_id,
+            %thread_id,
+            generation,
+            attempts,
+            through = live.through,
+            superseded_turn_id = display_opt(superseded_live),
+            action = "build_live_snapshot",
+            "a turn committed during every subscription history read; sending the last read"
+        );
+    }
+    let history_message = ServerMessage::HistoryDelta {
+        thread_id,
+        turns: history.turns.into_iter().map(Into::into).collect(),
+        reset: history.reset,
+        has_more: history.has_more,
+    };
     let (revision, tasks) = runtime
         .as_ref()
         .map_or((0, Vec::new()), |runtime| runtime.tasks_snapshot());
@@ -1584,14 +1626,20 @@ async fn run_subscribe_bootstrap(
         revision,
         tasks,
     };
-    if let Some(history_message) = history_message {
-        bail_if_cancelled!("send_history");
-        let _ = tx.send(history_message).await;
-    }
-    if let Some(snap) = live_snapshot {
+    bail_if_cancelled!("send_history");
+    let _ = tx.send(history_message).await;
+    if let Some(snap) = live.snapshot {
         bail_if_cancelled!("send_live_snapshot");
         let _ = tx.send(ServerMessage::LiveTurnSnapshot(snap)).await;
     }
+    // Last of the ordered bootstrap: the client applies the live events it held only above this.
+    bail_if_cancelled!("send_bootstrap_complete");
+    let _ = tx
+        .send(ServerMessage::BootstrapComplete {
+            thread_id,
+            through: live.through,
+        })
+        .await;
     bail_if_cancelled!("send_running_tasks");
     let _ = tx.send(running_tasks).await;
     bail_if_cancelled!("before_request_states");
@@ -1603,6 +1651,79 @@ async fn run_subscribe_bootstrap(
         let _ = tx.send(ServerMessage::RequestState(request)).await;
     }
     Ok(())
+}
+
+/// How many times a subscribe bootstrap reads the history and the live turn before it gives up
+/// on reading them with no commit in between (spec RS2).
+const BOOTSTRAP_READ_ATTEMPTS: usize = 3;
+
+/// Drop the live snapshot when the history read holds its turn, returning that turn (spec RS2).
+///
+/// The runtime counts a commit after the history append and the metadata update, so a bootstrap
+/// whose reads fall in between sees the same count twice and the turn in both reads; the last of
+/// three inconsistent reads can hold it in both too. The history holds all of it, the snapshot only
+/// what it had then: the turn goes as history only, and its `turn_completed`, numbered above
+/// `through`, is applied after it.
+fn drop_superseded_snapshot(
+    history: &[Turn],
+    snapshot: &mut Option<LiveTurnSnapshot>,
+) -> Option<TurnId> {
+    let turn_id = snapshot.as_ref()?.turn_id;
+    if !history.iter().any(|turn| turn.id == turn_id) {
+        return None;
+    }
+    *snapshot = None;
+    Some(turn_id)
+}
+
+/// What a subscribe bootstrap read of the thread's history.
+struct BootstrapHistory {
+    turns: Vec<Turn>,
+    reset: bool,
+    has_more: Option<bool>,
+}
+
+/// The history and the live turn a subscribe bootstrap sends, and whether they were read with no
+/// turn committed in between.
+struct BootstrapReads<H> {
+    history: H,
+    live: LiveRead,
+    attempts: usize,
+    consistent: bool,
+}
+
+/// Read the history, then the live turn, until no turn committed in between (spec RS2).
+///
+/// A turn commits by appending its history record and only then leaving the live state, counted
+/// by the runtime as it leaves. If the count is the same before the history read and at the live
+/// read, every committed turn is in the history and the live turn is not, so the two hold each
+/// turn exactly once. A different count means a turn committed during the history read, possibly
+/// after the index was read: read again. The live turn is read last, under one lock with the
+/// sequence its events reach, so the snapshot is as fresh as the bootstrap can send it.
+async fn read_history_then_live<H, E, F>(
+    mut committed_turns: impl FnMut() -> u64,
+    mut read_history: impl FnMut() -> F,
+    mut read_live: impl FnMut() -> LiveRead,
+) -> Result<BootstrapReads<H>, E>
+where
+    F: Future<Output = Result<H, E>>,
+{
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let before = committed_turns();
+        let history = read_history().await?;
+        let live = read_live();
+        let consistent = live.committed_turns == before;
+        if consistent || attempts >= BOOTSTRAP_READ_ATTEMPTS {
+            return Ok(BootstrapReads {
+                history,
+                live,
+                attempts,
+                consistent,
+            });
+        }
+    }
 }
 
 struct ThreadAccess {
@@ -2319,5 +2440,119 @@ mod tests {
         assert_eq!(provider_failure.info.code, "turn_steer_failed");
         // The steer's token rides on its error, so the browser fails exactly that steer (IN5).
         assert_eq!(provider_failure.info.request_id.as_deref(), Some("steer-1"));
+    }
+
+    fn live_read(committed_turns: u64) -> LiveRead {
+        LiveRead {
+            snapshot: None,
+            through: committed_turns * 10,
+            committed_turns,
+        }
+    }
+
+    /// A turn that commits during the history read is read again (spec RS2): the second history
+    /// read holds it, and the counts then agree.
+    #[tokio::test]
+    async fn a_commit_during_the_history_read_reads_again() {
+        let committed = std::cell::Cell::new(0_u64);
+        let history_reads = std::cell::Cell::new(0_u32);
+        let reads = read_history_then_live(
+            || committed.get(),
+            || {
+                history_reads.set(history_reads.get() + 1);
+                let read = history_reads.get();
+                // The first read misses a turn that commits right after it.
+                if read == 1 {
+                    committed.set(1);
+                }
+                async move { Ok::<_, ()>(read) }
+            },
+            || live_read(committed.get()),
+        )
+        .await
+        .expect("the reads succeed");
+        assert_eq!(reads.history, 2, "the history was read again");
+        assert_eq!(reads.attempts, 2);
+        assert!(reads.consistent);
+        assert_eq!(reads.live.committed_turns, 1);
+    }
+
+    /// Without a commit, one read of each is enough.
+    #[tokio::test]
+    async fn a_quiet_thread_is_read_once() {
+        let reads =
+            read_history_then_live(|| 4, || async { Ok::<_, ()>("history") }, || live_read(4))
+                .await
+                .expect("the reads succeed");
+        assert_eq!(reads.attempts, 1);
+        assert!(reads.consistent);
+        assert_eq!(reads.live.through, 40);
+    }
+
+    /// A turn committing during every read stops the loop at its bound, reported inconsistent so
+    /// the bootstrap logs it and falls back to dropping a snapshot the history holds.
+    #[tokio::test]
+    async fn the_reads_stop_at_their_bound_when_turns_keep_committing() {
+        let committed = std::cell::Cell::new(0_u64);
+        let reads = read_history_then_live(
+            || committed.get(),
+            || {
+                committed.set(committed.get() + 1);
+                async { Ok::<_, ()>(()) }
+            },
+            || live_read(committed.get()),
+        )
+        .await
+        .expect("the reads succeed");
+        assert_eq!(reads.attempts, BOOTSTRAP_READ_ATTEMPTS);
+        assert!(!reads.consistent);
+    }
+
+    /// A failed history read fails the bootstrap.
+    #[tokio::test]
+    async fn a_failed_history_read_fails_the_reads() {
+        let result = read_history_then_live(
+            || 0,
+            || async { Err::<(), _>("history unreadable") },
+            || live_read(0),
+        )
+        .await;
+        assert!(matches!(result, Err("history unreadable")));
+    }
+
+    fn snapshot_of(turn_id: TurnId) -> LiveTurnSnapshot {
+        LiveTurnSnapshot {
+            thread_id: ThreadId::new(),
+            turn_id,
+            user_input: None,
+            accumulated: Vec::new(),
+            answered_approvals: Vec::new(),
+            answered_server_requests: Vec::new(),
+            omitted: None,
+        }
+    }
+
+    /// A turn in both reads goes as history only (spec RS2); a running turn the history does not
+    /// hold keeps its snapshot.
+    #[test]
+    fn a_snapshot_the_history_holds_is_dropped() {
+        let committed = giskard_testenv::fixtures::completed_turn(
+            "committed between the reads",
+            giskard_testenv::fixtures::fake_native_model(),
+        );
+        let mut snapshot = Some(snapshot_of(committed.id));
+        assert_eq!(
+            drop_superseded_snapshot(std::slice::from_ref(&committed), &mut snapshot),
+            Some(committed.id)
+        );
+        assert!(snapshot.is_none());
+
+        let running = TurnId::new();
+        let mut snapshot = Some(snapshot_of(running));
+        assert_eq!(drop_superseded_snapshot(&[committed], &mut snapshot), None);
+        assert_eq!(snapshot.map(|snapshot| snapshot.turn_id), Some(running));
+
+        let mut none = None;
+        assert_eq!(drop_superseded_snapshot(&[], &mut none), None);
     }
 }

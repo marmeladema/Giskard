@@ -285,6 +285,14 @@ prompt's `input_id` for every turn Giskard started, live and at the head of a `L
 Ids are also stored in the turn payload, but nothing reads them back except a reconnect's
 `HistoryDelta`.
 
+Every live `Event` frame carries `sequence`, the process-local number the runtime gave the event
+when it applied it (absent for an amendment to a persisted turn). A subscribe bootstrap sends its
+`HistoryDelta`, then its `LiveTurnSnapshot` if a turn is running, then
+`BootstrapComplete { thread_id, through }`, then its running tasks and request states. The history
+and snapshot hold every event of the thread numbered through `through`: a client applies the live
+events it received during the bootstrap only above it, and drops later ones at or below it
+(spec RS1–RS3).
+
 `GET /api/projects/{id}/threads/{thread_id}/history` returns completed turns oldest-first as
 `{ thread_id, turns, has_more }`. `before=<TurnId>` selects the page immediately before that turn;
 without it the endpoint returns the newest page. `limit` is optional and is clamped to 1–100 turns;

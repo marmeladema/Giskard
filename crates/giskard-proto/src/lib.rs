@@ -355,6 +355,11 @@ pub struct ErrorInfo {
 pub enum ServerMessage {
     Event {
         thread_id: ThreadId,
+        /// The process-local sequence the event received when the runtime applied it (spec RT1,
+        /// RS1). Absent for an event no live snapshot holds: an amendment to a persisted turn, a
+        /// late completion, or an event that names no turn. A client always applies those.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
         agent_event: Box<WireAgentEvent>,
     },
     /// Authoritative replacement state for one approval or server request.
@@ -377,6 +382,13 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         request_id: String,
         input_id: InputId,
+    },
+    /// The last ordered message of a subscribe bootstrap (spec RS3). Its history and live snapshot
+    /// hold every event of the thread numbered through `through`; the client applies live events
+    /// it held during the bootstrap only above it, and drops later ones at or below it.
+    BootstrapComplete {
+        thread_id: ThreadId,
+        through: u64,
     },
     /// A committed thread-catalog projection changed. The browser refetches the authoritative
     /// project list; repeated invalidations coalesce client-side.

@@ -4,6 +4,7 @@
 //! narrow projections and transitions rather than coordinating the underlying state independently.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use giskard_core::approval::ApprovalDecision;
@@ -53,6 +54,22 @@ use tasks::RunningTaskState;
 #[cfg(test)]
 pub(crate) const PANIC_IN_PREPARATION_COMMAND: &str = "giskard-test: panic in output preparation";
 
+/// The process-local sequence every client-visible event receives when it is applied (spec RT1).
+/// One counter for the whole process, not one per thread: a thread's runtime entry can be replaced
+/// while browsers stay subscribed, and a per-entry count starting again at zero would number new
+/// events below what a browser already holds (spec RS1). A thread's events take their numbers
+/// under its runtime-entry lock, so a read under that lock knows which of them it has seen.
+static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// What a subscribe bootstrap reads from a thread's runtime under one lock (spec RS2): the live
+/// turn, the sequence through which its events are in that snapshot, and how many turns the
+/// entry has committed, which says whether one committed while the history was being read.
+pub(crate) struct LiveRead {
+    pub(crate) snapshot: Option<LiveTurnSnapshot>,
+    pub(crate) through: u64,
+    pub(crate) committed_turns: u64,
+}
+
 pub(crate) struct ThreadRuntimeSupport {
     // Cross-thread derived projection; entity-local runtime state lives on ThreadAuthority.
     overview: Arc<Mutex<OverviewState>>,
@@ -66,7 +83,7 @@ pub(crate) struct ThreadRuntimeSupport {
 ///   `outputs` (per item, one command and one tool output at most), `live` (one entry per
 ///   item, see `live.rs`), and the resolved records inside `requests`;
 /// - the thread's owner and clocks, cleared only with the entry: `gate` (the active owner
-///   and the lifecycle revision it numbers), `event_sequence`, and the task revision
+///   and the lifecycle revision it numbers), `committed_turns`, and the task revision
 ///   inside `tasks`;
 /// - caches for persisted turns, cleared only with the entry:
 ///   `persisted_command_output_versions`;
@@ -78,7 +95,8 @@ pub(crate) struct ThreadRuntimeSupport {
 pub(crate) struct ThreadRuntimeEntry {
     gate: TurnGate,
     requests: RequestLedger,
-    event_sequence: u64,
+    /// Turns this entry committed to history, counted after each history append (spec RS2).
+    committed_turns: u64,
     live: LiveTurnState,
     tasks: RunningTaskState,
     diffs: CapturedDiffState,
@@ -261,6 +279,16 @@ impl ResolvedThreadRuntime {
     /// older that is still changing or waiting on the user (spec §13.6, LP1).
     pub fn live_snapshot_bounded(&self, tail_items: usize) -> Option<LiveTurnSnapshot> {
         self.support.live_snapshot(&self.authority, tail_items)
+    }
+
+    /// A subscribe bootstrap's read of the live turn (spec RS2).
+    pub(crate) fn live_read(&self, tail_items: usize) -> LiveRead {
+        self.support.live_read(&self.authority, tail_items)
+    }
+
+    /// Turns committed by the current runtime entry (spec RS2).
+    pub(crate) fn committed_turns(&self) -> u64 {
+        self.support.committed_turns(&self.authority)
     }
 
     /// Reports whether the current runtime entry contains running tasks.
@@ -599,6 +627,38 @@ impl ThreadRuntimeSupport {
         entry.live.is_active(thread_id)
     }
 
+    /// The live turn, the sequence its events reach, and the committed-turn count, under one lock
+    /// (spec RS2). Without an entry there is no live turn; the counter is read first, so any event
+    /// numbered through it was applied in an entry that existed then and still does.
+    pub(crate) fn live_read(
+        &self,
+        authority: &Arc<ThreadAuthority>,
+        tail_items: usize,
+    ) -> LiveRead {
+        let thread_id = authority.thread_id();
+        let floor = EVENT_SEQUENCE.load(Ordering::SeqCst);
+        let Some(entry) = self.existing_entry(authority) else {
+            return LiveRead {
+                snapshot: None,
+                through: floor,
+                committed_turns: 0,
+            };
+        };
+        let entry = lock_unpoison(&entry, "thread runtime entry");
+        LiveRead {
+            snapshot: entry.live.snapshot(thread_id, tail_items),
+            through: EVENT_SEQUENCE.load(Ordering::SeqCst),
+            committed_turns: entry.committed_turns,
+        }
+    }
+
+    /// Turns the thread's runtime entry has committed (spec RS2); zero without an entry.
+    pub(crate) fn committed_turns(&self, authority: &Arc<ThreadAuthority>) -> u64 {
+        self.existing_entry(authority).map_or(0, |entry| {
+            lock_unpoison(&entry, "thread runtime entry").committed_turns
+        })
+    }
+
     pub(crate) fn live_snapshot(
         &self,
         authority: &Arc<ThreadAuthority>,
@@ -907,9 +967,11 @@ impl ThreadRuntimeSupport {
         prepared_output: Option<PreparedItemOutput>,
         entry: &mut ThreadRuntimeEntry,
     ) -> AppliedRuntimeEvent {
+        // Taken under the entry lock the caller holds (spec RS1).
         let sequence = (!is_internal_event(event)).then(|| {
-            entry.event_sequence = entry.event_sequence.saturating_add(1);
-            entry.event_sequence
+            EVENT_SEQUENCE
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1)
         });
         let (request_id, request_changed) = match event {
             AgentEvent::ApprovalRequested { turn, request, .. } => {
@@ -987,6 +1049,8 @@ impl ThreadRuntimeSupport {
         let mut applied = self.apply_event_locked(thread_id, event, true, None, &mut entry);
         match persisted_turn {
             None => {
+                // The forwarder settles a turn only after its history append (spec RS2).
+                entry.committed_turns = entry.committed_turns.saturating_add(1);
                 entry.live.clear_turn(thread_id);
                 let completed_turn = match event {
                     AgentEvent::TurnCompleted { turn, .. } => Some(*turn),
@@ -2624,7 +2688,7 @@ mod tests {
             "adopting the harness turn id changes the overview projection"
         );
         let request = approval("settled");
-        runtime.apply_event(
+        let requested = runtime.apply_event(
             &authority,
             &AgentEvent::ApprovalRequested {
                 thread: thread_id,
@@ -2633,6 +2697,7 @@ mod tests {
             },
             false,
         );
+        assert_eq!(runtime.committed_turns(&authority), 0);
         runtime
             .claim_request(&authority, RuntimeRequestId::Approval(request.id))
             .unwrap()
@@ -2650,7 +2715,16 @@ mod tests {
             },
         };
         let applied = lease.commit_after_persistence(&completion);
-        assert_eq!(applied.sequence, Some(2));
+        // One process-wide sequence (spec RS1): later than the turn's earlier event, whatever other
+        // threads took in between.
+        let completed = applied.sequence.expect("a completion is client-visible");
+        assert!(completed > requested.sequence.expect("an approval is client-visible"));
+        // Counted as committed, and covered by what a bootstrap reads now (spec RS2).
+        assert_eq!(runtime.committed_turns(&authority), 1);
+        let read = runtime.live_read(&authority, 10);
+        assert!(read.snapshot.is_none());
+        assert!(read.through >= completed);
+        assert_eq!(read.committed_turns, 1);
         assert!(lease.is_released());
         assert!(!runtime.has_active_turn(&authority));
         assert!(runtime.request_states(&authority).is_empty());

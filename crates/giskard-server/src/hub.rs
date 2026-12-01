@@ -32,6 +32,9 @@ pub enum Outbound {
         input_id: Option<InputId>,
         /// Attached to `ItemCompleted` only: the durable command output of a late completion.
         command_output: Option<WireCommandOutput>,
+        /// The sequence the runtime gave the event when it applied it (spec RS1); `None` for an
+        /// event that never went through the runtime.
+        sequence: Option<u64>,
     },
     /// The running-tasks projection as a revisioned snapshot. On the ordered lane today; the
     /// spec table lists it as revisioned replacement, a lane change this step does not make.
@@ -273,6 +276,7 @@ impl Hub {
                 user_input,
                 input_id,
                 command_output,
+                sequence,
             } => {
                 if is_internal_event(&event) {
                     debug!(
@@ -324,6 +328,7 @@ impl Hub {
                     thread_id,
                     ServerMessage::Event {
                         thread_id,
+                        sequence,
                         agent_event: Box::new(agent_event),
                     },
                 )
@@ -387,6 +392,7 @@ fn server_message_kind(msg: &ServerMessage) -> &'static str {
         ServerMessage::ThreadState(_) => "thread_state",
         ServerMessage::ThreadMetadataResult { .. } => "thread_metadata_result",
         ServerMessage::InputAssigned { .. } => "input_assigned",
+        ServerMessage::BootstrapComplete { .. } => "bootstrap_complete",
         ServerMessage::ThreadCatalogChanged => "thread_catalog_changed",
         ServerMessage::ThreadDeletionProgress(_) => "thread_deletion_progress",
         ServerMessage::HistoryDelta { .. } => "history_delta",
@@ -427,6 +433,7 @@ mod tests {
                 user_input: None,
                 command_output: None,
                 input_id: None,
+                sequence: None,
             },
         )
         .await;
@@ -455,6 +462,7 @@ mod tests {
                 user_input: None,
                 command_output: None,
                 input_id: None,
+                sequence: None,
             },
         )
         .await;
@@ -470,6 +478,7 @@ mod tests {
                 user_input: None,
                 command_output: None,
                 input_id: None,
+                sequence: None,
             },
         )
         .await;
@@ -495,6 +504,7 @@ mod tests {
                 user_input: Some(UserInput::text("prompt")),
                 command_output: None,
                 input_id: None,
+                sequence: None,
             },
         )
         .await;
@@ -527,6 +537,7 @@ mod tests {
                 user_input: Some(UserInput::text("prompt")),
                 command_output: None,
                 input_id: None,
+                sequence: None,
             },
         )
         .await;
@@ -598,6 +609,7 @@ mod tests {
                 user_input: None,
                 command_output: Some(descriptor.clone()),
                 input_id: None,
+                sequence: None,
             },
         )
         .await;
@@ -614,6 +626,7 @@ mod tests {
                 user_input: None,
                 command_output: None,
                 input_id: None,
+                sequence: None,
             },
         )
         .await;
