@@ -4561,9 +4561,9 @@ impl ClaudeMapper {
         DelegatedPrompt::First
     }
 
-    /// The user message of a turn: a primary turn's prompt, or a sub-agent's delegated prompt.
-    /// Emit a `UserMessage` item. `input_id` is the id of the input Giskard submitted that it
-    /// echoes (a prompt or a steer); `None` for a sub-agent's delegated prompt (spec IN4).
+    /// Emit the `UserMessage` item of a primary turn's prompt, a steer, or a sub-agent's delegated
+    /// prompt. `input_id` is the id of the input Giskard submitted that it echoes (a prompt or a
+    /// steer); `None` for a sub-agent's delegated prompt (spec IN4).
     fn user_message(
         &mut self,
         route: &Route,
@@ -9569,6 +9569,7 @@ mod tests {
             .collect();
         let interrupt = interrupted(name);
         let mut outputs = Vec::new();
+        let mut prompt_ids = HashMap::new();
         for line in out_lines(name) {
             let frame: Value = serde_json::from_str(&line).unwrap();
             let opens = frame["type"] == "command_lifecycle"
@@ -9582,10 +9583,12 @@ mod tests {
                     outputs.extend(mapper.begin_turn(TurnId::new(), TurnKind::Compaction));
                     mapper.note_command(uuid, CommandKind::Compact, None);
                 } else {
-                    outputs.extend(mapper.begin_turn(TurnId::new(), TurnKind::User));
+                    let turn = TurnId::new();
+                    outputs.extend(mapper.begin_turn(turn, TurnKind::User));
                     mapper.note_prompt(text);
                     // The supervisor writes the server's input id as the line's uuid.
                     let input_id = recorded_input_id(&uuid);
+                    prompt_ids.insert(turn, input_id);
                     mapper.note_command(uuid, CommandKind::Prompt, Some(input_id));
                 }
                 if interrupt {
@@ -9595,7 +9598,7 @@ mod tests {
             outputs.extend(mapper.map_line(&line));
         }
         assert!(commands.is_empty(), "every stamped line was queued");
-        assert_user_messages_carry_their_input_ids(&outputs);
+        assert_user_messages_carry_their_input_ids(&outputs, &prompt_ids);
         outputs
     }
 
@@ -9607,10 +9610,14 @@ mod tests {
     }
 
     /// Every `UserMessage` the adapter emits for a prompt or a steer carries that input's id
-    /// (spec IN4): a steer's is the uuid in its item id; a prompt's, the uuid it was sent under.
-    fn assert_user_messages_carry_their_input_ids(outputs: &[MapperOutput]) {
+    /// (spec IN4): a steer's is the uuid in its item id; a prompt's, the uuid its turn was opened
+    /// with (`prompt_ids`, by turn).
+    fn assert_user_messages_carry_their_input_ids(
+        outputs: &[MapperOutput],
+        prompt_ids: &HashMap<TurnId, InputId>,
+    ) {
         for event in events(outputs) {
-            let AgentEvent::ItemCompleted { item, .. } = event else {
+            let AgentEvent::ItemCompleted { turn, item, .. } = event else {
                 continue;
             };
             let ItemPayload::UserMessage { input_id, .. } = &item.payload else {
@@ -9620,9 +9627,11 @@ mod tests {
             if let Some((_, uuid)) = id.split_once(":steer:") {
                 assert_eq!(*input_id, Some(recorded_input_id(uuid)), "{id}");
             } else if id.ends_with(":sent") {
-                assert!(
-                    input_id.is_some(),
-                    "the prompt echo {id} carries its input id"
+                let sent = prompt_ids.get(turn).copied();
+                assert!(sent.is_some(), "the prompt echo {id} is for a prompt turn");
+                assert_eq!(
+                    *input_id, sent,
+                    "the prompt echo {id} carries its own input id"
                 );
             } else {
                 assert_eq!(*input_id, None, "{id} echoes no input Giskard submitted");
@@ -9964,6 +9973,7 @@ mod tests {
         let mut mapper = new_mapper();
         let mut outputs = Vec::new();
         let mut prompt_turn = None;
+        let mut prompt_ids = HashMap::new();
         let mut withdrawing: Vec<String> = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let number = index + 1;
@@ -9982,6 +9992,7 @@ mod tests {
                     outputs.extend(mapper.begin_turn(turn, TurnKind::User));
                     mapper.note_prompt(texts[&uuid].clone());
                     let input_id = recorded_input_id(&uuid);
+                    prompt_ids.insert(turn, input_id);
                     mapper.note_command(uuid, CommandKind::Prompt, Some(input_id));
                     prompt_turn = Some(turn);
                 } else if steers.contains(&uuid) {
@@ -10001,7 +10012,7 @@ mod tests {
                 outputs.extend(mapper.note_steer_withdrawal_answer(&uuid, cancelled));
             }
         }
-        assert_user_messages_carry_their_input_ids(&outputs);
+        assert_user_messages_carry_their_input_ids(&outputs, &prompt_ids);
         SteerRun {
             mapper,
             outputs,

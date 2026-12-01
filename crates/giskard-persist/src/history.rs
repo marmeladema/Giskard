@@ -1784,6 +1784,35 @@ mod live_turn_tests {
         );
     }
 
+    /// A payload written before input ids existed (spec 1.110) has none on its prompt or on its
+    /// user message: it reads as written, with both ids `None` (IN1).
+    #[test]
+    fn a_payload_from_before_input_ids_reads_with_none() {
+        let data = concat!(
+            r#"{"kind":"turn_header","format":1,"turn_id":"01KAAAAAAAAAAAAAAAAAAAAAAA"}"#,
+            "\n",
+            r#"{"kind":"user_input","user_input":{"type":"text","text":"run it"}}"#,
+            "\n",
+            r#"{"kind":"status","status":{"kind":"completed","message":"ok"}}"#,
+            "\n",
+            r#"{"kind":"item","index":0,"item":{"id":"01KBBBBBBBBBBBBBBBBBBBBBBB","harness_item_id":"user-1","payload":{"kind":"user_message","text":"run it"},"created_at":"2026-10-19T09:14:02Z"}}"#,
+            "\n",
+        );
+        let payload = parse_turn_payload(Path::new("turn.jsonl"), data).unwrap();
+        assert_eq!(payload.user_input.as_text(), Some("run it"));
+        assert_eq!(payload.user_input.input_id(), None);
+        let [item] = payload.items.as_slice() else {
+            panic!("expected the one item, got {:?}", payload.items);
+        };
+        assert_eq!(
+            item.payload,
+            ItemPayload::UserMessage {
+                text: "run it".into(),
+                input_id: None,
+            }
+        );
+    }
+
     /// The property the milestone rests on: a live turn file built one record at a time and
     /// finished with its status and diffs reads back as the same payload the whole-file writer
     /// produces for the turn, so no reader needs to know which path wrote a file. Only the

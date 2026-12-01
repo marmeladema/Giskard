@@ -2769,8 +2769,9 @@ fn map_thread_item_start(
 
 /// The input id a `UserMessage` echoes as `clientId`: the `clientUserMessageId` Giskard sent with
 /// `turn/start` or `turn/steer` (spec IN4). Absent for input Giskard did not submit (a synthetic
-/// prompt, another client's turn). One that does not parse as an id Giskard mints was set by
-/// another client, so it is not ours and is left out.
+/// prompt, another client's turn without one). One that is not a canonical v4 UUID cannot be an id
+/// Giskard minted and is left out. Another client's v4 id (the Codex TUI sends those) does parse;
+/// that is harmless, since no browser entry names it.
 fn echoed_input_id(client_id: Option<&str>, harness_item_id: &str) -> Option<InputId> {
     let client_id = client_id?;
     match client_id.parse::<InputId>() {
@@ -2780,7 +2781,7 @@ fn echoed_input_id(client_id: Option<&str>, harness_item_id: &str) -> Option<Inp
                 harness_item_id,
                 client_id,
                 %error,
-                "user message echoes a clientId that is not a Giskard input id; leaving it out"
+                "user message echoes a clientId that is not a v4 UUID; leaving it out"
             );
             None
         }
@@ -4420,8 +4421,8 @@ mod tests {
     }
 
     /// The `clientId` Codex echoes on a `UserMessage` is the input id Giskard sent as
-    /// `clientUserMessageId` (spec IN4); absent, it is `None`, and one in another client's scheme
-    /// is not ours.
+    /// `clientUserMessageId` (spec IN4); absent, it is `None`, and one that is not a v4 UUID (a
+    /// non-UUID scheme of another client's) is left out.
     #[test]
     #[traced_test]
     fn a_user_message_carries_the_client_id_codex_echoes() {
@@ -4450,9 +4451,9 @@ mod tests {
         let ours = InputId::new();
         assert_eq!(echoed(Some(&ours.to_string())), Some(ours));
         assert_eq!(echoed(None), None);
-        assert!(!logs_contain("not a Giskard input id"));
+        assert!(!logs_contain("not a v4 UUID"));
         assert_eq!(echoed(Some("tui-7")), None);
-        assert!(logs_contain("not a Giskard input id"));
+        assert!(logs_contain("not a v4 UUID"));
     }
 
     #[test]

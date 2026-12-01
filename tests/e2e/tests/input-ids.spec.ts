@@ -75,10 +75,21 @@ test("an older turn with the same text does not confirm a pending send", async (
   const transcript = await openIdleThread(page, "Start the thread.");
   const text = "Say it again.";
 
-  // Hold the send on this side of the socket so its row stays pending.
+  // Hold the send on this side of the socket so its row stays pending; the frame is kept, to be
+  // let through once the older turn is on screen.
   await page.evaluate(() => {
     const realSend = send;
-    send = (frame: any) => (frame && frame.type === "send_input" ? true : realSend(frame));
+    (globalThis as any).__releaseHeldSend = () => {
+      send = realSend;
+      return realSend((globalThis as any).__heldSend);
+    };
+    send = (frame: any) => {
+      if (frame && frame.type === "send_input") {
+        (globalThis as any).__heldSend = frame;
+        return true;
+      }
+      return realSend(frame);
+    };
   });
   await page.locator("#input").fill(text);
   await page.locator("#sendBtn").click();
@@ -104,6 +115,12 @@ test("an older turn with the same text does not confirm a pending send", async (
 
   await expect(transcript.locator(".msg.user", { hasText: text })).toHaveCount(2);
   await expect(transcript.locator(".msg.user.pending", { hasText: text })).toHaveCount(1);
+
+  // Now let the send through: its own echo confirms the pending row, and no third row appears.
+  expect(await page.evaluate(() => (globalThis as any).__releaseHeldSend())).toBe(true);
+  await expect(transcript.locator(".msg.agent", { hasText: SCRIPTED_REPLY })).toHaveCount(2);
+  await expect(transcript.locator(".msg.user", { hasText: text })).toHaveCount(2);
+  await expect(transcript.locator(".msg.user.pending, .msg.user.failed")).toHaveCount(0);
 });
 
 // A prompt sent over the WebSocket and a steer with the very same text: each echo confirms its own

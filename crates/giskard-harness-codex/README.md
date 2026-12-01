@@ -225,9 +225,10 @@ that later deltas and completion still resolve to the same `ItemId`.
 A `userMessage` item's `clientId` is the `clientUserMessageId` Giskard sent with the `turn/start`
 or `turn/steer` that submitted it, and becomes the Giskard `UserMessage` payload's `input_id`
 (spec IN4). Codex echoes it on `item/started` and `item/completed`; only the completion carries a
-payload, so only it is read. A missing `clientId` (a synthetic prompt, another client's turn) maps
-to no id, and one that does not parse as a Giskard input id (another client's id scheme) is left
-out with a `debug` line naming the item.
+payload, so only it is read. A missing `clientId` (a synthetic prompt, another client's turn
+without one) maps to no id, and one that is not a canonical v4 UUID (a non-UUID scheme of another
+client's) is left out with a `debug` line naming the item. Another client's v4 id, such as the
+Codex TUI sends, parses like Giskard's; that is harmless, since no browser entry names it.
 
 A `functionCallOutput` item is mapped to a Giskard `ToolCall`. Codex emits it for a tool result the
 client supplied on `turn/start`, so the item carries the tool name, its optional namespace, and the
@@ -787,7 +788,7 @@ share the same browser-facing generic server-request and MCP approval behavior.
 - [`src/lib.rs`](src/lib.rs) owns the public harness handle, timeouts, and process termination calls.
 - Mapper tests assert same-lifecycle stability, cross-turn and cross-thread
   separation, and independent running commands when Codex reuses an item ID, and that a
-  `userMessage`'s `clientId` becomes its input id (present, absent, another client's).
+  `userMessage`'s `clientId` becomes its input id (present, absent, not a v4 UUID).
 - Worker tests assert that `turn/start` (including the upload-rewritten path) and `turn/steer`
   carry the input id as `clientUserMessageId`, and that the handshake refuses a Codex older than
   the minimum or one without a readable version.
