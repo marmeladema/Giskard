@@ -350,6 +350,18 @@ pub struct ErrorInfo {
     pub process_id: Option<String>,
 }
 
+/// A steer the harness has not yet echoed or refused (spec SP1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSteer {
+    pub input_id: InputId,
+    /// The turn it steers.
+    pub turn_id: TurnId,
+    pub text: String,
+    /// The token of the `steer_input` that sent it, so the sending tab knows its own steer after a
+    /// reconnect even if its `input_assigned` was lost; other tabs ignore it.
+    pub request_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
@@ -385,10 +397,31 @@ pub enum ServerMessage {
     },
     /// The last ordered message of a subscribe bootstrap (spec RS3). Its history and live snapshot
     /// hold every event of the thread numbered through `through`; the client applies live events
-    /// it held during the bootstrap only above it, and drops later ones at or below it.
+    /// it held during the bootstrap only above it, and drops later ones at or below it. `steers`
+    /// are the steers the harness has neither echoed nor refused, read under the same lock as the
+    /// snapshot (SP3), so a steer is either listed here or echoed in that snapshot or the history.
     BootstrapComplete {
         thread_id: ThreadId,
         through: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        steers: Vec<PendingSteer>,
+    },
+    /// A steer was recorded and is about to reach the harness (SP2). Sent to every subscriber of
+    /// the thread, so each tab shows it pending until its echo or its `SteerFailed`. Numbered like
+    /// an `Event` (RS1).
+    SteerPending {
+        thread_id: ThreadId,
+        sequence: u64,
+        steer: PendingSteer,
+    },
+    /// The harness refused a recorded steer (SP2): it will not be echoed. Sent to every subscriber
+    /// of the thread; the sending connection also gets its `Error` (IN2). Numbered like an
+    /// `Event` (RS1).
+    SteerFailed {
+        thread_id: ThreadId,
+        sequence: u64,
+        input_id: InputId,
+        turn_id: TurnId,
     },
     /// A committed thread-catalog projection changed. The browser refetches the authoritative
     /// project list; repeated invalidations coalesce client-side.
@@ -1138,6 +1171,89 @@ mod tests {
                 "thread_id": thread_id.to_string(),
                 "request_id": "send-1",
                 "input_id": input_id.to_string(),
+            })
+        );
+    }
+
+    /// The browser reads these field names (spec SP2–SP3, RS3).
+    #[test]
+    fn pending_steer_messages_carry_the_steer_and_its_token() {
+        let thread_id = ThreadId::new();
+        let input_id = InputId::new();
+        let turn_id = TurnId::new();
+        let steer = PendingSteer {
+            input_id,
+            turn_id,
+            text: "also check the tests".into(),
+            request_id: "steer-1".into(),
+        };
+        let steer_json = serde_json::json!({
+            "input_id": input_id.to_string(),
+            "turn_id": turn_id.to_string(),
+            "text": "also check the tests",
+            "request_id": "steer-1",
+        });
+        assert_eq!(
+            serde_json::to_value(ServerMessage::SteerPending {
+                thread_id,
+                sequence: 7,
+                steer: steer.clone(),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "type": "steer_pending",
+                "thread_id": thread_id.to_string(),
+                "sequence": 7,
+                "steer": steer_json,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(ServerMessage::BootstrapComplete {
+                thread_id,
+                through: 9,
+                steers: vec![steer],
+            })
+            .unwrap(),
+            serde_json::json!({
+                "type": "bootstrap_complete",
+                "thread_id": thread_id.to_string(),
+                "through": 9,
+                "steers": [steer_json],
+            })
+        );
+        // No pending steer: the field is left out, and reads back empty.
+        let quiet = serde_json::json!({
+            "type": "bootstrap_complete",
+            "thread_id": thread_id.to_string(),
+            "through": 9,
+        });
+        assert_eq!(
+            serde_json::to_value(ServerMessage::BootstrapComplete {
+                thread_id,
+                through: 9,
+                steers: Vec::new(),
+            })
+            .unwrap(),
+            quiet
+        );
+        assert!(matches!(
+            serde_json::from_value::<ServerMessage>(quiet).unwrap(),
+            ServerMessage::BootstrapComplete { steers, .. } if steers.is_empty()
+        ));
+        assert_eq!(
+            serde_json::to_value(ServerMessage::SteerFailed {
+                thread_id,
+                sequence: 8,
+                input_id,
+                turn_id,
+            })
+            .unwrap(),
+            serde_json::json!({
+                "type": "steer_failed",
+                "thread_id": thread_id.to_string(),
+                "sequence": 8,
+                "input_id": input_id.to_string(),
+                "turn_id": turn_id.to_string(),
             })
         );
     }

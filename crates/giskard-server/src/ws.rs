@@ -741,7 +741,7 @@ async fn handle_client_msg(
             tokio::spawn(async move {
                 if let Err(error) = state
                     .registry
-                    .steer_turn(thread_id, turn_id, input_id, text)
+                    .steer_turn(thread_id, turn_id, input_id, request_id.clone(), text)
                     .await
                 {
                     warn!(
@@ -1567,6 +1567,7 @@ async fn run_subscribe_bootstrap(
                 snapshot: None,
                 through: 0,
                 committed_turns: 0,
+                steers: Vec::new(),
             },
         },
     )
@@ -1632,12 +1633,14 @@ async fn run_subscribe_bootstrap(
         bail_if_cancelled!("send_live_snapshot");
         let _ = tx.send(ServerMessage::LiveTurnSnapshot(snap)).await;
     }
-    // Last of the ordered bootstrap: the client applies the live events it held only above this.
+    // Last of the ordered bootstrap: the client settles the steers it set aside against its list,
+    // then applies the live events it held only above `through` (RS3, SP4).
     bail_if_cancelled!("send_bootstrap_complete");
     let _ = tx
         .send(ServerMessage::BootstrapComplete {
             thread_id,
             through: live.through,
+            steers: live.steers,
         })
         .await;
     bail_if_cancelled!("send_running_tasks");
@@ -2447,6 +2450,7 @@ mod tests {
             snapshot: None,
             through: committed_turns * 10,
             committed_turns,
+            steers: Vec::new(),
         }
     }
 

@@ -2241,7 +2241,9 @@ fn browser_reconciles_pending_steering_without_clearing_the_active_turn() {
         "function firstLiveTurnRow",
     );
     assert!(reset.contains("state.pendingInputs.clear();"));
-    assert!(reconcile.contains("state.pendingInputs.clear();"));
+    // The live turn's reconcile keeps steers: they are not its rows (SP4).
+    assert!(!reconcile.contains("state.pendingInputs.clear();"));
+    assert!(reconcile.contains("if (entry.kind !== \"steer\") state.pendingInputs.delete(token);"));
 }
 
 #[test]
@@ -2556,11 +2558,11 @@ fn browser_keeps_appended_transcript_rows_anchored_to_bottom() {
     assert_order(
         append,
         "const followBottom = state.replayingLiveSnapshot ? state.replayStickBottom : transcriptShouldStickToBottom();",
-        "t.append(el);",
+        "t.insertBefore(el, transcriptEnd(t));",
     );
     assert_order(
         append,
-        "t.append(el);",
+        "t.insertBefore(el, transcriptEnd(t));",
         "keepTranscriptAtBottom(followBottom);",
     );
     assert!(
@@ -2827,13 +2829,13 @@ fn browser_holds_live_events_until_the_bootstrap_completes() {
         "function handleThreadRuntimeOverview(",
     );
     assert!(dispatch.contains("case \"event\": receiveLiveEvent(msg); break;"));
-    assert!(
-        dispatch.contains("case \"bootstrap_complete\": endBootstrapHold(msg.through); break;")
-    );
+    assert!(dispatch.contains(
+        "case \"bootstrap_complete\": endBootstrapHold(msg.through, msg.steers || []); break;"
+    ));
     assert!(!dispatch.contains("case \"event\": handleEvent(msg.agent_event); break;"));
     // A failed bootstrap sends no completion: what it held goes through.
     assert!(dispatch.contains(
-        "if (state.bootstrapHold && String(msg.action || \"\").startsWith(\"subscribe\")) endBootstrapHold(null);"
+        "if (state.bootstrapHold && String(msg.action || \"\").startsWith(\"subscribe\")) endBootstrapHold(null, null);"
     ));
     let scoped = between(
         body,
@@ -2846,7 +2848,7 @@ fn browser_holds_live_events_until_the_bootstrap_completes() {
         "if (appliesBootstrap) {",
         "applyThreadMetadata(s, recoverConflict);",
     );
-    assert!(thread_state.contains("beginBootstrapHold();"));
+    assert!(thread_state.contains("beginSubscribeBootstrap();"));
     let receive = between(
         body,
         "function receiveLiveEvent(msg) {",
@@ -2855,12 +2857,12 @@ fn browser_holds_live_events_until_the_bootstrap_completes() {
     assert_order(
         receive,
         "state.bootstrapHold.push(msg);",
-        "handleEvent(msg.agent_event);",
+        "else handleEvent(msg.agent_event);",
     );
     assert!(receive.contains("Number(sequence) <= state.sequenceFloor) return;"));
     let end = between(
         body,
-        "function endBootstrapHold(through) {",
+        "function endBootstrapHold(through, steers) {",
         "function handleThreadRuntimeOverview(",
     );
     assert_order(
@@ -2873,6 +2875,169 @@ fn browser_holds_live_events_until_the_bootstrap_completes() {
         "state.sequenceFloor = Number(through);",
         "for (const msg of held) receiveLiveEvent(msg);",
     );
+}
+
+/// Pending steers are the server's to tell (spec SP1–SP4): every tab shows one until its echo or
+/// its `steer_failed`, at the bottom of the thread, and a bootstrap settles the tab's own against
+/// the list in its `bootstrap_complete`.
+#[test]
+fn browser_settles_pending_steers_from_the_server() {
+    let body = app_js();
+    let dispatch = between(
+        body,
+        "function handleServer(msg, ws) {",
+        "function handleThreadRuntimeOverview(",
+    );
+    assert!(dispatch.contains(
+        "case \"steer_pending\":\n    case \"steer_failed\": receiveLiveEvent(msg); break;"
+    ));
+    assert!(
+        !body.contains("pending_steers"),
+        "the list rides on bootstrap_complete"
+    );
+    let scoped = between(
+        body,
+        "function isThreadScopedServerMessage(msg) {",
+        "function isCurrentThreadServerMessage(",
+    );
+    for kind in ["steer_pending", "steer_failed"] {
+        assert!(
+            scoped.contains(&format!("case \"{kind}\":")),
+            "{kind} is thread-scoped"
+        );
+    }
+    let begin = between(
+        body,
+        "function beginSubscribeBootstrap() {",
+        "function beginBootstrapHold() {",
+    );
+    assert!(begin.contains("beginBootstrapHold();"));
+    assert!(begin.contains("setSteersAsideForBootstrap();"));
+    // Held like events, and filtered by the same floor.
+    let receive = between(
+        body,
+        "function receiveLiveEvent(msg) {",
+        "function endBootstrapHold(",
+    );
+    assert_order(
+        receive,
+        "state.bootstrapHold.push(msg);",
+        "if (msg.type === \"steer_pending\") handleSteerPending(msg.steer);",
+    );
+    // Settled before the held frames replay; a held refusal marks its steer failed either way.
+    let end = between(
+        body,
+        "function endBootstrapHold(through, steers) {",
+        "function handleThreadRuntimeOverview(",
+    );
+    assert_order(
+        end,
+        "state.failedSteerIds.add(String(msg.input_id));",
+        "settleSteersAfterBootstrap(steers);",
+    );
+    assert_order(
+        end,
+        "settleSteersAfterBootstrap(steers);",
+        "for (const msg of held) receiveLiveEvent(msg);",
+    );
+
+    let settle = between(
+        body,
+        "function settleSteersAfterBootstrap(listed) {",
+        "function serverMessageThreadId(",
+    );
+    assert_order(settle, "if (listed == null) {", "const byId = new Map();");
+    assert_order(
+        settle,
+        "if (inputId && state.echoedInputIds.has(inputId)) continue;",
+        "if (steer && !state.failedSteerIds.has(inputId)) {",
+    );
+    assert!(
+        settle.contains("byToken.get(entry.token)"),
+        "an entry without its id learns it from its token"
+    );
+    // Unlisted and not echoed: failed only on a seen refusal; otherwise dropped.
+    assert!(settle.contains("if (inputId && state.failedSteerIds.has(inputId)) {"));
+    assert_order(
+        settle,
+        "for (const entry of aside) {",
+        "for (const steer of byId.values()) {",
+    );
+
+    let own = between(
+        body,
+        "function pendingSteerInput() {",
+        "function pendingInputById(",
+    );
+    assert!(own.contains("entry.kind === \"steer\" && entry.own"));
+    let steer_input = between(
+        body,
+        "function steerInput(text) {",
+        "$(\"sendBtn\").onclick = sendInput;",
+    );
+    assert_order(
+        steer_input,
+        "state.sentSteerTokens.add(requestId);",
+        "if (!send({ type:\"steer_input\",",
+    );
+    assert!(steer_input.contains("dockSteerRow(element);"));
+    let show = between(
+        body,
+        "function showPendingSteer(steer) {",
+        "function handleSteerPending(",
+    );
+    assert!(show.contains("state.sentSteerTokens.has(token)"));
+    assert!(show.contains("dockSteerRow(element);"));
+    let add_item = between(
+        body,
+        "function addItem(item, turnId, fromHistory) {",
+        "const echoedInput =",
+    );
+    assert!(add_item.contains("state.echoedInputIds.add(String(p.input_id));"));
+    assert!(!body.contains("failedSteerRows"));
+
+    // The dock: rows go above it; leaving it breaks the task group; rows asking what follows or
+    // precedes the end skip it.
+    let append = between(
+        body,
+        "function appendBubble(cls, role) {",
+        "function attachRowCopy(el) {",
+    );
+    assert!(append.contains("t.insertBefore(el, transcriptEnd(t));"));
+    assert!(body.contains("else t.insertBefore(row, transcriptEnd(t));"));
+    assert!(body.contains(
+        "$(\"transcript\").insertBefore(keptPrompt.element, transcriptEnd($(\"transcript\")));"
+    ));
+    let undock = between(
+        body,
+        "function undockSteerRow(entry) {",
+        "function nextTranscriptSibling(el) {",
+    );
+    assert_order(
+        undock,
+        "dock.parentElement.insertBefore(element, dock);",
+        "breakTaskGroup();",
+    );
+    let confirm = between(
+        body,
+        "function confirmPendingInput(entry, item, turnId) {",
+        "function dropDetachedPendingInputs()",
+    );
+    assert!(confirm.contains("if (entry.kind === \"steer\") undockSteerRow(entry);"));
+    let fail = between(
+        body,
+        "function failPendingInput(entry) {",
+        "function confirmPendingInput(",
+    );
+    assert!(fail.contains("if (entry.kind === \"steer\") undockSteerRow(entry);"));
+    let collapse = between(
+        body,
+        "function collapseSupersededReasoningRows(root) {",
+        "setReasoningExpanded(msg, false",
+    );
+    assert!(collapse.contains("if (!nextTranscriptSibling(msg)) continue;"));
+    assert!(body.contains(": (previous === null ? !nextTranscriptSibling(msg) : previous);"));
+    assert!(body.contains("const prev = lastTranscriptChild(target);"));
 }
 
 #[test]
@@ -2923,9 +3088,13 @@ fn browser_incremental_resync_reconciles_in_flight_turn() {
         "function reconcileInFlightTurn()",
     );
     assert!(settle.contains("if (turn.user_input && turn.user_input.input_id)"));
-    assert!(settle.contains("entry.kind === \"prompt\" ? state.threadActiveTurn === false"));
+    // Only prompts: the bootstrap set steers aside, and its `bootstrap_complete` settles them (SP4).
+    assert!(settle.contains("if (entry.kind !== \"prompt\" || !entry.inputId) continue;"));
+    assert!(settle.contains("} else if (state.threadActiveTurn === false) {"));
     assert!(body.contains("state.threadActiveTurn = activeTurn;"));
-    assert!(delta.contains("const anchor = !completedLiveTurn ? firstLiveTurnRow(liveId) : null;"));
+    assert!(delta.contains(
+        "const anchor = (!completedLiveTurn ? firstLiveTurnRow(liveId) : null) || transcriptEnd(t);"
+    ));
     assert!(delta.contains("state.newestPersistedTurnId = turns[turns.length - 1].id;"));
     assert!(delta.contains("t.insertBefore(container.firstChild, anchor)"));
     let snapshot = between(
@@ -2968,7 +3137,7 @@ fn browser_incremental_resync_reconciles_in_flight_turn() {
         "if (liveId) removeTurnRows(liveId);",
         "rebuildRenderTrackingFromDom();",
     );
-    assert!(reconcile.contains("state.pendingInputs.clear();"));
+    assert!(reconcile.contains("if (entry.kind !== \"steer\") state.pendingInputs.delete(token);"));
     assert!(reconcile.contains("setTurnActive(false);"));
     let first_live = between(
         body,

@@ -9,7 +9,16 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.111
+**Version:** 1.112
+
+> **Amendment — pending steers are the server's to tell (1.112).** A steer lived only in the tab
+> that sent it until the agent echoed it. A reload lost its row, other tabs never saw it, and a
+> reconnect guessed its fate from whether its turn had ended. The server now records each steer it
+> sends to the harness until the echo or a refusal settles it, shows it pending in every tab at
+> once, publishes a refusal to every tab, and lists the steers still pending in each subscribe
+> bootstrap, read with the live snapshot. A reloaded or reconnected tab draws exactly those, and
+> every tab keeps a pending steer at the bottom of the thread until its echo. See the changelog
+> (SP1–SP4).
 
 > **Amendment — a bootstrap and the live stream agree (1.111).** A subscribe bootstrap read the
 > history, then the live turn, and the live events that reached the socket meanwhile were drawn as
@@ -402,6 +411,39 @@
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
 
+**Changelog (1.111 → 1.112), pending steers are the server's to tell:**
+- **SP1:** Once a `SteerInput` passes its checks, the server records the steer (input id, steered
+  turn, text, and the request token) in the thread's runtime state, in memory, before the harness is
+  called. It leaves when its `UserMessage` echo is applied to the runtime, under the lock that adds
+  the echo to the live buffer; when the harness refuses it; or, if the harness accepted it, when its
+  turn ends without its echo, at the turn's completion or its release without one, or at the answer
+  itself if that comes after the turn ended. A steer the harness took in is echoed before its turn
+  ends, so one still pending then was dropped (Codex discards a queued steer when its turn is
+  interrupted). A steer whose answer is still awaited outlives its turn, as a Claude Code steer that
+  runs as the next turn does.
+- **SP2:** Recording a steer publishes `steer_pending { thread_id, sequence, steer }` to every
+  subscriber of the thread, after the sender's `input_assigned` and before any event for it. A
+  refusal publishes `steer_failed { thread_id, sequence, input_id, turn_id }` to every subscriber;
+  the sending connection also gets its `Error` with the request token (IN2), which says why. Both
+  take their sequence under the runtime-entry lock, as an applied event does (RS1).
+- **SP3:** A subscribe bootstrap reads the pending steers in the same runtime lock as its live
+  snapshot and `through` (RS2), and sends them in `bootstrap_complete { thread_id, through, steers
+  }`. A steer is either listed there or was echoed in what the bootstrap sent, or settled without an
+  echo before the read.
+- **SP4:** Every tab shows a pending steer as a pending row, confirmed by its echo and failed by
+  `steer_failed`. The row stays at the bottom of the thread until then, below every row that arrives
+  while it waits, live and after a reload alike; its echo or failure leaves it there as the newest
+  row, where the echo also sits in the turn's history. Only a steer whose request token this page
+  sent counts for the one-per-tab rule (TS3). When a bootstrap begins (its `thread_state`) the tab
+  sets its steer rows aside, and `steer_pending` and `steer_failed` are held with the other live
+  frames (RS3). At `bootstrap_complete`, before the held frames are replayed, each set-aside steer
+  that was echoed goes (its echo is drawn), one listed stays pending, one a held or earlier
+  `steer_failed` named is shown failed, and any other is dropped, as a reload would: it may have
+  been echoed in a part of the turn the bounded snapshot left out. Listed steers the tab does not
+  show are drawn pending. A bootstrap that fails puts the set-aside steers back. A steer is no
+  longer failed because a reconnect's history holds its turn; `turn_completed` still fails the
+  pending steers of the turn it ends.
+
 **Changelog (1.110 → 1.111), a bootstrap and the live stream agree:**
 - **RS1:** The process-local sequence of RT1 is one counter for the whole process, taken under the
   thread's runtime-entry lock as each client-visible event is applied, and it is on the wire: `Event
@@ -453,7 +495,8 @@
   an `Error` carrying the frame's `request_id`. For `threads/start` the response is the reply.
 - **IN3:** Ids are unique by construction (122 random bits), so no client can make an agent see a
   repeated one and the server remembers none. Request tokens are copied back, never checked: a
-  reused token gets a fresh id each time.
+  reused token gets a fresh id each time. (Since 1.112 the server holds a steer's id and token
+  until the steer settles, SP1, to list it; it still checks neither.)
 - **IN4:** A `UserMessage` item that records input Giskard submitted (`start_turn` with an
   `input_id`, or `steer_turn`) carries that input's id, on whichever turn received it; items for
   input Giskard did not submit carry none, and adapters never mint one. Codex receives it as
@@ -468,7 +511,8 @@
   an entry whose prompt or echo it holds, and fails a send it does not name when the bootstrap
   says no turn is active; an entry still waiting for its `input_assigned` keeps the old rule that
   any completed turn settled it. `turn_started` restamps pending rows only for a turn without an id
-  or one this tab's prompt started. One steer per tab (TS3) stays a UI rule.
+  or one this tab's prompt started. One steer per tab (TS3) stays a UI rule. (Since 1.112 a
+  reconnect settles steers by the server's list, SP4, not by the delta.)
 
 **Changelog (1.108 → 1.109), a crashed turn is committed when its thread is opened:**
 - **LO1:** A thread's event forwarder commits the thread's crashed live turn (LF6) when it starts,

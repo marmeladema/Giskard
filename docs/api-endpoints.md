@@ -287,11 +287,19 @@ Ids are also stored in the turn payload, but nothing reads them back except a re
 
 Every live `Event` frame carries `sequence`, the process-local number the runtime gave the event
 when it applied it (absent for an amendment to a persisted turn). A subscribe bootstrap sends its
-`HistoryDelta`, then its `LiveTurnSnapshot` if a turn is running, then
-`BootstrapComplete { thread_id, through }`, then its running tasks and request states. The history
-and snapshot hold every event of the thread numbered through `through`: a client applies the live
-events it received during the bootstrap only above it, and drops later ones at or below it
-(spec RS1–RS3).
+`HistoryDelta`, then its `LiveTurnSnapshot` if a turn is running, then `BootstrapComplete {
+thread_id, through, steers }`, then its running tasks and request states. The history and snapshot
+hold every event of the thread numbered through `through`: a client applies the live events it
+received during the bootstrap only above it, and drops later ones at or below it (spec RS1–RS3).
+
+Steers the harness has neither echoed nor refused are the server's to tell (spec SP1–SP4). Once a
+`SteerInput` passes its checks, the server records it and sends
+`SteerPending { thread_id, sequence, steer }` to every subscriber of the thread, after the sender's
+`InputAssigned`; `steer` is `{ input_id, turn_id, text, request_id }`, the `request_id` being the
+sending frame's token. A refusal sends `SteerFailed { thread_id, sequence, input_id, turn_id }` to
+every subscriber, besides the sender's `Error`. A steer stops being pending at its echo, at a
+refusal, or, once the harness accepted it, when its turn ends without its echo. A bootstrap's
+`BootstrapComplete` lists the steers still pending in `steers`, read with its live snapshot.
 
 `GET /api/projects/{id}/threads/{thread_id}/history` returns completed turns oldest-first as
 `{ thread_id, turns, has_more }`. `before=<TurnId>` selects the page immediately before that turn;

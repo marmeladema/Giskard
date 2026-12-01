@@ -2045,7 +2045,9 @@ async fn wait_for_thread_activity(
                     ServerMessage::Event { thread_id, .. }
                     | ServerMessage::HistoryDelta { thread_id, .. }
                     | ServerMessage::RunningTasks { thread_id, .. }
-                    | ServerMessage::BootstrapComplete { thread_id, .. } => {
+                    | ServerMessage::BootstrapComplete { thread_id, .. }
+                    | ServerMessage::SteerPending { thread_id, .. }
+                    | ServerMessage::SteerFailed { thread_id, .. } => {
                         assert_eq!(
                             thread_id, active_thread,
                             "thread-scoped message should belong to subscribed thread"
@@ -2970,7 +2972,9 @@ async fn inactive_thread_progress_sends_activity_without_full_event_subscription
                     }
                     ServerMessage::HistoryDelta { thread_id, .. }
                     | ServerMessage::RunningTasks { thread_id, .. }
-                    | ServerMessage::BootstrapComplete { thread_id, .. } => {
+                    | ServerMessage::BootstrapComplete { thread_id, .. }
+                    | ServerMessage::SteerPending { thread_id, .. }
+                    | ServerMessage::SteerFailed { thread_id, .. } => {
                         assert_eq!(
                             thread_id, active_thread,
                             "snapshots should belong to the subscribed thread"

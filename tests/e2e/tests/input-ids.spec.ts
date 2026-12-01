@@ -12,6 +12,8 @@ declare let send: (frame: any) => boolean;
 declare function renderHistoryPage(msg: any): void;
 declare function handleServer(msg: any, ws: any): void;
 declare function beginBootstrapHold(): void;
+declare function beginSubscribeBootstrap(): void;
+declare function pendingSteerInput(): any;
 
 const TURN = "01KX0000000000000000000009";
 const NEVER = "1970-01-01T00:00:00Z";
@@ -244,20 +246,29 @@ test("a reconnect delta naming the send leaves one confirmed row", async ({ page
   await expect(page.locator("#stopBtn")).toBeHidden();
 });
 
-// Reconnect: a steer whose turn completed in the delta without taking it in is failed, and the
-// failed row stays on screen even though the live block it sat in is replaced.
-test("a reconnect keeps a failed steer on screen", async ({ page }) => {
+/** Run the steering trigger's turn, then steer it with `text`, kept from leaving the tab. */
+async function pendingSteer(page: Page, text: string) {
   const transcript = await openIdleThread(page, "Start the thread.");
   await page.locator("#input").fill(SCRIPTED_STEERING_TRIGGER);
   await page.locator("#sendBtn").click();
   await expect(page.locator("#stopBtn")).toBeVisible();
   await holdSends(page);
-  const text = "Steer that missed its turn.";
   await page.locator("#input").fill(text);
   await page.locator("#sendBtn").click();
   await expect(transcript.locator(".msg.user.pending", { hasText: text })).toHaveCount(1);
-  await assign(page, "steer");
   const turn = await page.evaluate(() => String(state.currentRenderTurnId));
+  const token = await page.evaluate(() =>
+    (Array.from(state.pendingInputs.values()).find((e: any) => e.kind === "steer") as any).token);
+  return { transcript, turn, token };
+}
+
+/**
+ * A reconnect's bootstrap: it begins, live frames `during` arrive while it runs (held), its turn
+ * completed without an echo, and its `bootstrap_complete` lists `steers` (spec RS3, SP4).
+ */
+async function reconnectWith(page: Page, turn: string, steers: any[], during: any[] = []) {
+  await page.evaluate(() => beginSubscribeBootstrap());
+  for (const frame of during) await deliver(page, frame);
   await deliver(page, {
     type: "history_delta",
     turns: [{
@@ -269,7 +280,141 @@ test("a reconnect keeps a failed steer on screen", async ({ page }) => {
       completed_at: NEVER,
     }],
   });
+  await deliver(page, { type: "bootstrap_complete", through: 100, steers });
+}
+
+// Reconnect (spec SP4): a steer the server no longer lists, refused while the tab was away, shows
+// failed, and the row stays on screen though the live block it sat in is gone. The refusal is
+// numbered at or below the bootstrap's through, so it is not replayed, but it still names the steer.
+test("a reconnect shows a steer refused while away as failed", async ({ page }) => {
+  const text = "Steer that was refused.";
+  const { transcript, turn } = await pendingSteer(page, text);
+  const inputId = await assign(page, "steer");
+  await reconnectWith(page, turn, [], [{ type: "steer_failed", sequence: 50, input_id: inputId, turn_id: turn }]);
   await expect(transcript.locator(".msg.user.failed", { hasText: text })).toHaveCount(1);
+  await expect(transcript.locator(".msg.user.pending", { hasText: text })).toHaveCount(0);
+});
+
+// Not listed, not echoed in what the bootstrap drew, and no refusal seen: its echo may sit in a part
+// of the turn the bounded snapshot left out, so the row goes, as a reload would, rather than show a
+// failure that may be false. The same for one that never learned its id.
+test("a reconnect drops an unlisted steer it saw no refusal for", async ({ page }) => {
+  const known = "Steer echoed long ago, perhaps.";
+  const { transcript, turn } = await pendingSteer(page, known);
+  await assign(page, "steer");
+  await reconnectWith(page, turn, []);
+  await expect(transcript.locator(".msg.user", { hasText: known })).toHaveCount(0);
+});
+
+test("a reconnect drops an unlisted steer that never learned its id", async ({ page }) => {
+  const text = "Steer whose input_assigned was lost.";
+  const { transcript, turn } = await pendingSteer(page, text);
+  await reconnectWith(page, turn, []);
+  await expect(transcript.locator(".msg.user", { hasText: text })).toHaveCount(0);
+});
+
+// A steer the server still lists stays pending across a reconnect, even one whose `input_assigned`
+// was lost: its token names it in the list, and its echo then confirms it by id.
+test("a reconnect keeps a listed steer pending, found by its token", async ({ page }) => {
+  const text = "Steer still waiting for its tool boundary.";
+  const { transcript, turn, token } = await pendingSteer(page, text);
+  const inputId = crypto.randomUUID();
+  await reconnectWith(page, turn, [{ input_id: inputId, turn_id: turn, text, request_id: token }]);
+  await expect(transcript.locator(".steer-dock .msg.user.pending", { hasText: text })).toHaveCount(1);
+  // Still this tab's own steer: the composer waits for it (TS3).
+  expect(await page.evaluate(() => !!pendingSteerInput())).toBe(true);
+  await deliver(page, {
+    type: "event",
+    sequence: 101,
+    agent_event: { kind: "item_completed", turn, item: userMessage(text, inputId) },
+  });
+  await expect(transcript.locator(".msg.user", { hasText: text })).toHaveCount(1);
+  await expect(transcript.locator(".msg.user.pending, .msg.user.failed")).toHaveCount(0);
+});
+
+// An echo that arrives while the bootstrap runs, numbered after its read, is replayed once the
+// list has put the steer back, so it confirms that row rather than drawing a second one.
+test("a steer echoed during the bootstrap is confirmed once", async ({ page }) => {
+  const text = "Echoed while reconnecting.";
+  const { transcript, turn, token } = await pendingSteer(page, text);
+  const inputId = await assign(page, "steer");
+  await reconnectWith(page, turn, [{ input_id: inputId, turn_id: turn, text, request_id: token }], [{
+    type: "event",
+    sequence: 150,
+    agent_event: { kind: "item_completed", turn, item: userMessage(text, inputId) },
+  }]);
+  await expect(transcript.locator(".msg.user", { hasText: text })).toHaveCount(1);
+  await expect(transcript.locator(".msg.user.pending, .msg.user.failed")).toHaveCount(0);
+});
+
+// A pending steer stays at the bottom of the thread until its echo (SP4): rows that arrive while it
+// waits go above it, and its echo leaves it where it stood, the newest row, with later rows below.
+test("a pending steer stays last until its echo", async ({ page }) => {
+  const text = "Wait at the bottom.";
+  const { transcript, turn } = await pendingSteer(page, text);
+  const inputId = await assign(page, "steer");
+  const agentMessage = (id: string, words: string) => ({
+    type: "event",
+    agent_event: {
+      kind: "item_completed",
+      turn,
+      item: { id, harness_item_id: id, payload: { kind: "agent_message", text: words }, created_at: NEVER },
+    },
+  });
+  const rowTexts = () => page.evaluate(() =>
+    Array.from(document.querySelectorAll("#transcript .msg"))
+      .map((row) => (row.querySelector(".body")?.textContent || "").trim())
+      .filter((words) => words));
+
+  await deliver(page, agentMessage("01KX0000000000000000000021", "Written while the steer waits."));
+  await expect(transcript.locator(".steer-dock .msg.user.pending", { hasText: text })).toHaveCount(1);
+  let rows = await rowTexts();
+  expect(rows[rows.length - 1]).toBe(text);
+  expect(rows.indexOf("Written while the steer waits.")).toBeLessThan(rows.indexOf(text));
+
+  await deliver(page, {
+    type: "event",
+    agent_event: { kind: "item_completed", turn, item: userMessage(text, inputId) },
+  });
+  await expect(transcript.locator(".msg.user.pending", { hasText: text })).toHaveCount(0);
+  await expect(transcript.locator(".steer-dock .msg")).toHaveCount(0);
+  await deliver(page, agentMessage("01KX0000000000000000000022", "Answering the steer."));
+  rows = await rowTexts();
+  expect(rows.filter((words) => words === text)).toHaveLength(1);
+  expect(rows.indexOf("Written while the steer waits.")).toBeLessThan(rows.indexOf(text));
+  expect(rows.indexOf(text)).toBeLessThan(rows.indexOf("Answering the steer."));
+});
+
+// Another tab's steer (SP2): shown pending from its `steer_pending`, without holding this tab's
+// composer, and confirmed by its echo or failed by `steer_failed`.
+test("another tab's steer is shown pending until its echo or its failure", async ({ page }) => {
+  const transcript = await openIdleThread(page, "Start the thread.");
+  await page.locator("#input").fill(SCRIPTED_STEERING_TRIGGER);
+  await page.locator("#sendBtn").click();
+  await expect(page.locator("#stopBtn")).toBeVisible();
+  const turn = await page.evaluate(() => String(state.currentRenderTurnId));
+  const echoed = { input_id: crypto.randomUUID(), turn_id: turn, text: "From the phone.", request_id: crypto.randomUUID() };
+  const refused = { input_id: crypto.randomUUID(), turn_id: turn, text: "Refused elsewhere.", request_id: crypto.randomUUID() };
+  await deliver(page, { type: "steer_pending", steer: echoed });
+  await deliver(page, { type: "steer_pending", steer: refused });
+  await expect(transcript.locator(".msg.user.pending", { hasText: echoed.text })).toHaveCount(1);
+  await expect(transcript.locator(".msg.user.pending", { hasText: refused.text })).toHaveCount(1);
+  expect(await page.evaluate(() => !!pendingSteerInput())).toBe(false);
+
+  await deliver(page, {
+    type: "event",
+    agent_event: { kind: "item_completed", turn, item: userMessage(echoed.text, echoed.input_id) },
+  });
+  await expect(transcript.locator(".msg.user", { hasText: echoed.text })).toHaveCount(1);
+  await expect(transcript.locator(".msg.user.pending", { hasText: echoed.text })).toHaveCount(0);
+
+  await deliver(page, { type: "steer_failed", input_id: refused.input_id, turn_id: turn });
+  await expect(transcript.locator(".msg.user.failed", { hasText: refused.text })).toHaveCount(1);
+
+  // A late list naming the echoed steer does not draw it again.
+  await page.evaluate(() => beginSubscribeBootstrap());
+  await deliver(page, { type: "bootstrap_complete", through: 0, steers: [echoed] });
+  await expect(transcript.locator(".msg.user", { hasText: echoed.text })).toHaveCount(1);
 });
 
 // Reconnect while the turn runs, before its echo: the live snapshot's turn_started names the

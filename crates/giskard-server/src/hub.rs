@@ -6,11 +6,11 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, warn};
 
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{InputId, ProjectId, ThreadId};
+use giskard_core::ids::{InputId, ProjectId, ThreadId, TurnId};
 use giskard_core::user_input::UserInput;
 use giskard_proto::{
-    ErrorInfo, RunningTask, ServerMessage, ThreadDeletionProgress, ThreadRuntimeOverview,
-    ThreadState, WireAgentEvent, WireCommandOutput, WireItem,
+    ErrorInfo, PendingSteer, RunningTask, ServerMessage, ThreadDeletionProgress,
+    ThreadRuntimeOverview, ThreadState, WireAgentEvent, WireCommandOutput, WireItem,
 };
 
 use crate::delivery::{ClientDelivery, DeliverySendError, ReplacementReceiver};
@@ -48,6 +48,15 @@ pub enum Outbound {
     Metadata(ThreadState),
     /// A thread-scoped error for the ordered lane.
     Error(ErrorInfo),
+    /// A steer recorded for the harness, shown pending in every tab (spec SP2), with the sequence
+    /// it took when recorded (RS1).
+    SteerPending { sequence: u64, steer: PendingSteer },
+    /// A recorded steer the harness refused (spec SP2), with the sequence the refusal took.
+    SteerFailed {
+        sequence: u64,
+        input_id: InputId,
+        turn_id: TurnId,
+    },
 }
 
 pub type ClientId = usize;
@@ -357,6 +366,33 @@ impl Hub {
                 self.send_ordered(thread_id, ServerMessage::Error { error })
                     .await;
             }
+            Outbound::SteerPending { sequence, steer } => {
+                self.send_ordered(
+                    thread_id,
+                    ServerMessage::SteerPending {
+                        thread_id,
+                        sequence,
+                        steer,
+                    },
+                )
+                .await;
+            }
+            Outbound::SteerFailed {
+                sequence,
+                input_id,
+                turn_id,
+            } => {
+                self.send_ordered(
+                    thread_id,
+                    ServerMessage::SteerFailed {
+                        thread_id,
+                        sequence,
+                        input_id,
+                        turn_id,
+                    },
+                )
+                .await;
+            }
         }
     }
 
@@ -393,6 +429,8 @@ fn server_message_kind(msg: &ServerMessage) -> &'static str {
         ServerMessage::ThreadMetadataResult { .. } => "thread_metadata_result",
         ServerMessage::InputAssigned { .. } => "input_assigned",
         ServerMessage::BootstrapComplete { .. } => "bootstrap_complete",
+        ServerMessage::SteerPending { .. } => "steer_pending",
+        ServerMessage::SteerFailed { .. } => "steer_failed",
         ServerMessage::ThreadCatalogChanged => "thread_catalog_changed",
         ServerMessage::ThreadDeletionProgress(_) => "thread_deletion_progress",
         ServerMessage::HistoryDelta { .. } => "history_delta",
