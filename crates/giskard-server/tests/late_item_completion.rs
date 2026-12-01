@@ -360,12 +360,16 @@ fn item_is_settled(item: &Item) -> bool {
 }
 
 async fn expect_late_item_completion(socket: &mut TestWs) {
-    ws::recv_until(socket, |message| match message {
-        ServerMessage::Event { agent_event, .. } => match *agent_event {
+    let sequence = ws::recv_until(socket, |message| match message {
+        ServerMessage::Event {
+            agent_event,
+            sequence,
+            ..
+        } => match *agent_event {
             giskard_proto::WireAgentEvent::ItemCompleted { ref item, .. }
                 if item.harness_item_id == HARNESS_ITEM_ID =>
             {
-                Some(())
+                Some(sequence)
             }
             _ => None,
         },
@@ -373,6 +377,9 @@ async fn expect_late_item_completion(socket: &mut TestWs) {
     })
     .await
     .expect("the late completion still reaches a connected client");
+    // No live snapshot holds a late completion, so it is unnumbered: a reconnecting client must
+    // apply it rather than drop it against its snapshot's `through` (spec RS1).
+    assert_eq!(sequence, None, "a late completion carries no sequence");
 }
 
 fn etag(response: &reqwest::Response) -> String {

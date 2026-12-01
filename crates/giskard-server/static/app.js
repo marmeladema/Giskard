@@ -187,6 +187,10 @@ let state = {
   // (spec IN5): `{ token, kind: "prompt" | "steer", element, turnId, inputId }`, `inputId` null
   // until the server's `input_assigned` names it. At most one prompt and one steer (TS3).
   pendingInputs:new Map(),
+  // Live events against a subscribe bootstrap (spec RS3): `bootstrapHold` keeps the `event` frames
+  // that arrive between the bootstrap's `thread_state` and its `bootstrap_complete`;
+  // `sequenceFloor` is that bootstrap's `through`, at or below which an event is already drawn.
+  bootstrapHold:null, sequenceFloor:null,
   // The open thread's `ThreadState.active_turn` from its latest subscribe bootstrap.
   threadActiveTurn:null,
   streamElsByItemId:new Map(), renderedItemIds:new Set(), renderedHarnessItemIds:new Set(), renderedItemBodyByKey:new Map(), itemKindsByItemId:new Map(),
@@ -2788,6 +2792,8 @@ function clearThreadView(tid) {
   state.draftThread = null;
   state.firstTurnStartingThreadId = null;
   state.pendingInputs.clear();
+  state.bootstrapHold = null;
+  state.sequenceFloor = null;
   state.threadActiveTurn = null;
   state.turnSteering = false;
   state.compactPending = false;
@@ -3334,6 +3340,8 @@ function openDraftThread(pid) {
   setDraftGitStrategy(saved.gitStrategy || GIT_STRATEGY_SHARED);
   state.firstTurnStartingThreadId = null;
   state.pendingInputs.clear();
+  state.bootstrapHold = null;
+  state.sequenceFloor = null;
   state.threadActiveTurn = null;
   state.turnSteering = false;
   state.compactPending = false;
@@ -3422,6 +3430,8 @@ async function openThread(pid, tid, title, opts) {
   clearThreadActivity(tid);
   setActiveViewIdentity(pid, tid);
   state.pendingInputs.clear();
+  state.bootstrapHold = null;
+  state.sequenceFloor = null;
   state.threadActiveTurn = null;
   state.turnSteering = !!res.turn_steering;
   renderParentThreadButton();
@@ -4092,6 +4102,7 @@ function isThreadScopedServerMessage(msg) {
     case "running_tasks":
     case "event":
     case "input_assigned":
+    case "bootstrap_complete":
       return true;
     case "request_state":
       return true;
@@ -4147,9 +4158,12 @@ function handleServer(msg, ws) {
       // the in-flight turn was repainted, restore that now that everything has re-rendered.
       if (state.resyncStickBottom) { state.resyncStickBottom = false; keepTranscriptAtBottom(true); }
       break;
-    case "event": handleEvent(msg.agent_event); break;
+    case "event": receiveLiveEvent(msg); break;
+    case "bootstrap_complete": endBootstrapHold(msg.through); break;
     case "request_state": handleRequestState(msg); break;
     case "error":
+      // A bootstrap that failed sends no `bootstrap_complete`: let what it held through.
+      if (state.bootstrapHold && String(msg.action || "").startsWith("subscribe")) endBootstrapHold(null);
       finishMetadataAction(msg.request_id);
       // A direct error names the send it answers by its token; fail exactly that input. One without
       // a token (`invalid_ws_message`) still fails by action, as before ids.
@@ -4195,6 +4209,31 @@ function handleServer(msg, ws) {
     recordReconnectDiagnostic(ws, "ws_resync_complete", {});
     metrics.resyncComplete = true;
   }
+}
+
+// ---- Live events against a bootstrap's snapshot (spec RS3) ----
+// A bootstrap's history and live snapshot hold every event numbered through its `through`. Live
+// events arrive on the same socket from the moment it subscribes, before, between and after the
+// bootstrap's messages; drawn as they come, one could be wiped by the snapshot that follows, or end
+// a turn the snapshot then shows running. So they wait until `bootstrap_complete`, and only those
+// numbered above `through` are applied; a later one at or below it is already drawn.
+function beginBootstrapHold() {
+  if (!state.bootstrapHold) state.bootstrapHold = [];
+}
+function receiveLiveEvent(msg) {
+  if (state.bootstrapHold) {
+    state.bootstrapHold.push(msg);
+    return;
+  }
+  const sequence = msg.sequence;
+  if (sequence != null && state.sequenceFloor != null && Number(sequence) <= state.sequenceFloor) return;
+  handleEvent(msg.agent_event);
+}
+function endBootstrapHold(through) {
+  const held = state.bootstrapHold || [];
+  state.bootstrapHold = null;
+  if (through != null) state.sequenceFloor = Number(through);
+  for (const msg of held) receiveLiveEvent(msg);
 }
 
 function handleThreadRuntimeOverview(overview) {
@@ -4774,6 +4813,7 @@ function renderThreadState(s, activeTurn) {
   if (appliesBootstrap) {
     state.awaitingInitialThreadState = false;
     state.awaitingThreadResync = false;
+    beginBootstrapHold();
   }
   applyThreadMetadata(s, recoverConflict);
   if (appliesBootstrap) {

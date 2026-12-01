@@ -11,6 +11,7 @@ declare let state: any;
 declare let send: (frame: any) => boolean;
 declare function renderHistoryPage(msg: any): void;
 declare function handleServer(msg: any, ws: any): void;
+declare function beginBootstrapHold(): void;
 
 const TURN = "01KX0000000000000000000009";
 const NEVER = "1970-01-01T00:00:00Z";
@@ -318,4 +319,34 @@ test("an attachment-only send is confirmed by its echo", async ({ page }) => {
   await expect(page.locator("#stopBtn")).toBeHidden();
   await expect(transcript.locator(".msg.user")).toHaveCount(2);
   await expect(transcript.locator(".msg.user.pending, .msg.user.failed")).toHaveCount(0);
+});
+
+// Live events against a bootstrap (spec RS3): held until `bootstrap_complete`, then applied only
+// above its `through`; a late copy at or below it is dropped, and an unnumbered event always goes.
+test("a bootstrap applies only the live events numbered above its through", async ({ page }) => {
+  const transcript = await openIdleThread(page, "Start the thread.");
+  const agentMessage = (id: string, words: string, sequence?: number) => ({
+    type: "event",
+    ...(sequence === undefined ? {} : { sequence }),
+    agent_event: {
+      kind: "item_completed",
+      turn: TURN,
+      item: { id, harness_item_id: id, payload: { kind: "agent_message", text: words }, created_at: NEVER },
+    },
+  });
+  await page.evaluate(() => beginBootstrapHold());
+  await deliver(page, agentMessage("01KX0000000000000000000031", "In the snapshot already.", 5));
+  await deliver(page, agentMessage("01KX0000000000000000000032", "After the snapshot.", 9));
+  await expect(transcript.locator(".msg", { hasText: "After the snapshot." })).toHaveCount(0);
+
+  await deliver(page, { type: "bootstrap_complete", through: 7 });
+  await expect(transcript.locator(".msg", { hasText: "After the snapshot." })).toHaveCount(1);
+  await expect(transcript.locator(".msg", { hasText: "In the snapshot already." })).toHaveCount(0);
+
+  await deliver(page, agentMessage("01KX0000000000000000000033", "A late copy.", 6));
+  await deliver(page, agentMessage("01KX0000000000000000000034", "Newer.", 10));
+  await deliver(page, agentMessage("01KX0000000000000000000035", "Unnumbered."));
+  await expect(transcript.locator(".msg", { hasText: "A late copy." })).toHaveCount(0);
+  await expect(transcript.locator(".msg", { hasText: "Newer." })).toHaveCount(1);
+  await expect(transcript.locator(".msg", { hasText: "Unnumbered." })).toHaveCount(1);
 });

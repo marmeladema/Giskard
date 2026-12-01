@@ -9,7 +9,17 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.110
+**Version:** 1.111
+
+> **Amendment — a bootstrap and the live stream agree (1.111).** A subscribe bootstrap read the
+> history, then the live turn, and the live events that reached the socket meanwhile were drawn as
+> they came. A turn that committed between the two reads was in neither; an event published while
+> the bootstrap read could be drawn and then wiped by the snapshot that followed; a turn's
+> completion could arrive before the snapshot that still showed it running. Every live event now
+> carries the process-local sequence the runtime gave it; a bootstrap reads the history again when a
+> turn committed while it read, reads the live turn last, and closes with `bootstrap_complete {
+> through }`; the browser holds live events until then and applies only those numbered above
+> `through`. See the changelog (RS1–RS3).
 
 > **Amendment — user input ids (1.110).** The browser matched the row it draws for a prompt or a
 > steer to the item that echoes it by text, so identical text could confirm the wrong row: an older
@@ -391,6 +401,31 @@
 > the intended frontend for the foreseeable future; treat every Dioxus/WASM/`giskard-ui` reference
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
+
+**Changelog (1.110 → 1.111), a bootstrap and the live stream agree:**
+- **RS1:** The process-local sequence of RT1 is one counter for the whole process, taken under the
+  thread's runtime-entry lock as each client-visible event is applied, and it is on the wire: `Event
+  { thread_id, sequence?, agent_event }`. It restarts only with the process. Only an event the live
+  buffer holds is published with its number; one applied outside it (a late completion for a
+  persisted turn, an event that names no turn) or never applied (an amendment) is published
+  unnumbered, since no snapshot holds it and a bootstrap must not drop it against one.
+- **RS2:** A subscribe bootstrap reads the runtime's count of committed turns (incremented once a
+  turn is settled, after its history append), then the history, then, under one runtime lock, the
+  live snapshot, the sequence its events reach (`through`) and the count again. If the counts
+  differ, a turn committed during the history read and the reads are repeated, up to three times;
+  the last is logged at warning and sent as read. With equal counts no committed turn is missing
+  from the history. A turn in both reads (one settled just after the history read saw it, or
+  committed during the last of three) goes as history only: the snapshot is dropped, and its
+  `turn_completed`, numbered above `through`, follows. The count belongs to the runtime entry, so an
+  entry replaced mid-read could match by chance; a turn missed that way, or by a third inconsistent
+  read, is in neither read, an accepted limit for something that needs a commit on the thread during
+  every one of three history reads.
+- **RS3:** The bootstrap's last ordered message, after the history and the live snapshot and before
+  the running tasks, is `bootstrap_complete { thread_id, through }`. From the bootstrap's
+  `thread_state` until then the browser holds the live `event` frames it receives; then it applies,
+  in order, those numbered above `through` or unnumbered, and drops the rest. Afterwards it drops
+  any event numbered at or below `through`: one applied before the snapshot was read but published
+  after it. A bootstrap that fails with an error releases what it held.
 
 **Changelog (1.109 → 1.110), user input ids:**
 - **IN1:** An `InputId` names one piece of user input Giskard submitted: a turn's prompt or a
@@ -1973,7 +2008,8 @@ authoritative replacement runtime overview.
   `load_turns_after`). Because persisted turns are immutable, the browser keeps its completed-turn
   DOM and repaints only the in-flight turn. An unresolvable cursor (stale/unknown turn) falls back to
   a bounded reset `HistoryDelta` sent history-first so the client rebuilds cleanly before the live
-  snapshot. Normal older-history pagination uses HTTP.
+  snapshot. Normal older-history pagination uses HTTP. (Since 1.111 the two are read so that no
+  turn is in neither, and the bootstrap closes with `bootstrap_complete`, RS2–RS3.)
 - **H7:** `giskard-admin`: `compact_thread`/`dump_thread` operate on the `.jsonl`, plus
   `recompute_aggregates`; `validate` parses the JSONL line-by-line and reports the first bad line
   rather than quarantining whole histories (§5.5).

@@ -1443,7 +1443,7 @@ impl ThreadEventForwarder {
                 usage: self.turn.live_usage.unwrap_or_default(),
                 status: status.clone(),
             };
-            let Some(_) = self
+            let Some((_, sequence)) = self
                 .complete_forwarded_turn(
                     incomplete_turn,
                     self.turn.live_usage.unwrap_or_default(),
@@ -1460,6 +1460,7 @@ impl ThreadEventForwarder {
                     user_input: None,
                     command_output: None,
                     input_id: None,
+                    sequence,
                 },
             )
             .await;
@@ -1709,6 +1710,9 @@ impl ThreadEventForwarder {
                         user_input: None,
                         command_output,
                         input_id: None,
+                        // Unnumbered (spec RS1): it never enters the live buffer, so no snapshot
+                        // holds it, and a bootstrap must not drop it against one.
+                        sequence: None,
                     },
                 )
                 .await;
@@ -1872,6 +1876,7 @@ impl ThreadEventForwarder {
                     user_input: None,
                     command_output: None,
                     input_id: None,
+                    sequence: None,
                 },
             )
             .await;
@@ -1951,6 +1956,9 @@ impl ThreadEventForwarder {
                     user_input: None,
                     command_output: None,
                     input_id: None,
+                    // Unnumbered (spec RS1): applied outside the live buffer, so no snapshot
+                    // holds it, and a bootstrap must not drop it against one.
+                    sequence: None,
                 },
             )
             .await;
@@ -1996,6 +2004,7 @@ impl ThreadEventForwarder {
         self.note_owned_event(&event).await;
 
         let append_to_live_buffer = self.admit_to_live_buffer(event_turn, &event);
+        let mut sequence = None;
         if completes.is_none() {
             let Some(applied) = self.apply_to_runtime(
                 preparation_permit.as_ref(),
@@ -2011,6 +2020,7 @@ impl ThreadEventForwarder {
                 event_kind = event.kind(),
                 "applied agent event to thread runtime"
             );
+            sequence = applied.sequence;
             hub.publish(thread_id, Outbound::RuntimeEffects(applied))
                 .await;
         }
@@ -2028,6 +2038,7 @@ impl ThreadEventForwarder {
                 user_input: live_turn_user_input(&self.turn.context),
                 input_id: self.turn.context.user_input.input_id(),
                 command_output: None,
+                sequence,
             },
         )
         .await;
@@ -2523,7 +2534,7 @@ impl ThreadEventForwarder {
                 "context compaction turn completed"
             );
         }
-        let Some(tid) = self
+        let Some((tid, sequence)) = self
             .complete_forwarded_turn(completed_turn, usage, status.clone())
             .await
         else {
@@ -2536,6 +2547,7 @@ impl ThreadEventForwarder {
                 user_input: None,
                 command_output: None,
                 input_id: None,
+                sequence,
             },
         )
         .await;
@@ -2659,7 +2671,7 @@ impl ThreadEventForwarder {
         completed_turn: TurnId,
         usage: giskard_core::token::TokenUsage,
         status: TurnStatus,
-    ) -> Option<TurnId> {
+    ) -> Option<(TurnId, Option<u64>)> {
         let thread_id = self.thread_id();
         let project_id = self.binding.project_id;
         let ctx = &self.turn.context;
@@ -2722,6 +2734,7 @@ impl ThreadEventForwarder {
             usage,
             status: status.clone(),
         };
+        let completion_sequence;
         if persist_outcome.history_appended {
             self.seen_turn_ids.insert(tid);
             let applied = match self.turn.lease.as_mut() {
@@ -2732,6 +2745,7 @@ impl ThreadEventForwarder {
                     None,
                 ),
             };
+            completion_sequence = applied.sequence;
             self.services
                 .hub
                 .publish(thread_id, Outbound::RuntimeEffects(applied))
@@ -2788,7 +2802,7 @@ impl ThreadEventForwarder {
             metadata_updated = persist_outcome.metadata_updated,
             "completed turn cleanup finished"
         );
-        Some(tid)
+        Some((tid, completion_sequence))
     }
 }
 

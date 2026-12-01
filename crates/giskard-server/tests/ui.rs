@@ -2815,6 +2815,66 @@ fn browser_tracks_rendered_items_by_scoped_dom_identity() {
     );
 }
 
+/// Live events against a bootstrap (spec RS3): held from its `thread_state` to its
+/// `bootstrap_complete`, then applied only above its `through`, and late ones at or below it
+/// dropped.
+#[test]
+fn browser_holds_live_events_until_the_bootstrap_completes() {
+    let body = app_js();
+    let dispatch = between(
+        body,
+        "function handleServer(msg, ws) {",
+        "function handleThreadRuntimeOverview(",
+    );
+    assert!(dispatch.contains("case \"event\": receiveLiveEvent(msg); break;"));
+    assert!(
+        dispatch.contains("case \"bootstrap_complete\": endBootstrapHold(msg.through); break;")
+    );
+    assert!(!dispatch.contains("case \"event\": handleEvent(msg.agent_event); break;"));
+    // A failed bootstrap sends no completion: what it held goes through.
+    assert!(dispatch.contains(
+        "if (state.bootstrapHold && String(msg.action || \"\").startsWith(\"subscribe\")) endBootstrapHold(null);"
+    ));
+    let scoped = between(
+        body,
+        "function isThreadScopedServerMessage(msg) {",
+        "function isCurrentThreadServerMessage(",
+    );
+    assert!(scoped.contains("case \"bootstrap_complete\":"));
+    let thread_state = between(
+        body,
+        "if (appliesBootstrap) {",
+        "applyThreadMetadata(s, recoverConflict);",
+    );
+    assert!(thread_state.contains("beginBootstrapHold();"));
+    let receive = between(
+        body,
+        "function receiveLiveEvent(msg) {",
+        "function endBootstrapHold(",
+    );
+    assert_order(
+        receive,
+        "state.bootstrapHold.push(msg);",
+        "handleEvent(msg.agent_event);",
+    );
+    assert!(receive.contains("Number(sequence) <= state.sequenceFloor) return;"));
+    let end = between(
+        body,
+        "function endBootstrapHold(through) {",
+        "function handleThreadRuntimeOverview(",
+    );
+    assert_order(
+        end,
+        "state.bootstrapHold = null;",
+        "for (const msg of held) receiveLiveEvent(msg);",
+    );
+    assert_order(
+        end,
+        "state.sequenceFloor = Number(through);",
+        "for (const msg of held) receiveLiveEvent(msg);",
+    );
+}
+
 #[test]
 fn browser_incremental_resync_reconciles_in_flight_turn() {
     let body = app_js();

@@ -1783,6 +1783,7 @@ async fn wait_for_turn_completed(
                 if let Ok(ServerMessage::Event {
                     thread_id: event_thread,
                     agent_event,
+                    ..
                 }) = serde_json::from_str(&text)
                     && event_thread == thread_id
                     && matches!(*agent_event, WireAgentEvent::TurnCompleted { .. })
@@ -1812,6 +1813,7 @@ async fn wait_for_turn_started(
                 if let Ok(ServerMessage::Event {
                     thread_id: event_thread,
                     agent_event,
+                    ..
                 }) = serde_json::from_str(&text)
                     && event_thread == thread_id
                     && let WireAgentEvent::TurnStarted { turn, .. } = *agent_event
@@ -1839,6 +1841,7 @@ async fn wait_for_turn_started_with_input(
                 if let Ok(ServerMessage::Event {
                     thread_id: event_thread,
                     agent_event,
+                    ..
                 }) = serde_json::from_str(&text)
                     && event_thread == thread_id
                     && let WireAgentEvent::TurnStarted {
@@ -1892,6 +1895,7 @@ async fn wait_for_agent_message_item(
                 if let Ok(ServerMessage::Event {
                     thread_id: event_thread,
                     agent_event,
+                    ..
                 }) = serde_json::from_str(&text)
                     && event_thread == thread_id
                     && let WireAgentEvent::ItemCompleted { turn, item, .. } = *agent_event
@@ -1925,6 +1929,7 @@ async fn wait_for_command_started(
                 if let Ok(ServerMessage::Event {
                     thread_id: event_thread,
                     agent_event,
+                    ..
                 }) = serde_json::from_str(&text)
                     && event_thread == thread_id
                     && let WireAgentEvent::ItemStarted { turn, item, .. } = *agent_event
@@ -1957,6 +1962,7 @@ async fn wait_for_approval_request(
                 if let Ok(ServerMessage::Event {
                     thread_id: event_thread,
                     agent_event,
+                    ..
                 }) = serde_json::from_str(&text)
                     && event_thread == thread_id
                     && let WireAgentEvent::ApprovalRequested { request, .. } = *agent_event
@@ -2030,6 +2036,7 @@ async fn wait_for_thread_activity(
                     ServerMessage::Event {
                         thread_id,
                         agent_event,
+                        ..
                     } if thread_id == inactive_thread => {
                         panic!(
                             "inactive thread full event leaked without subscription: {agent_event:?}"
@@ -2037,7 +2044,8 @@ async fn wait_for_thread_activity(
                     }
                     ServerMessage::Event { thread_id, .. }
                     | ServerMessage::HistoryDelta { thread_id, .. }
-                    | ServerMessage::RunningTasks { thread_id, .. } => {
+                    | ServerMessage::RunningTasks { thread_id, .. }
+                    | ServerMessage::BootstrapComplete { thread_id, .. } => {
                         assert_eq!(
                             thread_id, active_thread,
                             "thread-scoped message should belong to subscribed thread"
@@ -2851,6 +2859,7 @@ async fn compact_context_does_not_block_turns_on_other_threads_or_projects() {
                 if let ServerMessage::Event {
                     thread_id,
                     agent_event,
+                    ..
                 } = server_msg
                     && matches!(*agent_event, WireAgentEvent::TurnCompleted { .. })
                 {
@@ -2947,6 +2956,7 @@ async fn inactive_thread_progress_sends_activity_without_full_event_subscription
                     ServerMessage::Event {
                         thread_id,
                         agent_event,
+                        ..
                     } if thread_id == inactive_thread => {
                         panic!(
                             "inactive thread full event leaked without subscription: {agent_event:?}"
@@ -2959,7 +2969,8 @@ async fn inactive_thread_progress_sends_activity_without_full_event_subscription
                         );
                     }
                     ServerMessage::HistoryDelta { thread_id, .. }
-                    | ServerMessage::RunningTasks { thread_id, .. } => {
+                    | ServerMessage::RunningTasks { thread_id, .. }
+                    | ServerMessage::BootstrapComplete { thread_id, .. } => {
                         assert_eq!(
                             thread_id, active_thread,
                             "snapshots should belong to the subscribed thread"
@@ -5140,6 +5151,7 @@ async fn reverse_subagent_activity_preserves_parent_and_uses_one_forwarder() {
         let Ok(ServerMessage::Event {
             thread_id,
             agent_event,
+            ..
         }) = serde_json::from_str(&text)
         else {
             continue;
@@ -6290,6 +6302,7 @@ async fn websocket_serializes_harness_error_events() {
                 user_input: None,
                 command_output: None,
                 input_id: None,
+                sequence: None,
             },
         )
         .await;
