@@ -2870,11 +2870,17 @@ fn browser_holds_live_events_until_the_bootstrap_completes() {
         "state.bootstrapHold = null;",
         "for (const msg of held) receiveLiveEvent(msg);",
     );
+    // A failed bootstrap clears the floor rather than keep one from an earlier process (RS3).
+    assert!(end.contains("state.sequenceFloor = through != null ? Number(through) : null;"));
     assert_order(
         end,
-        "state.sequenceFloor = Number(through);",
+        "state.sequenceFloor = through != null ? Number(through) : null;",
         "for (const msg of held) receiveLiveEvent(msg);",
     );
+    // A new socket forgets the old one's hold and floor: its server may have restarted (RS1).
+    let open = between(body, "ws.onopen = () => {", "ws.onmessage = (m) => {");
+    assert!(open.contains("state.bootstrapHold = null;"));
+    assert!(open.contains("state.sequenceFloor = null;"));
 }
 
 /// Pending steers are the server's to tell (spec SP1–SP4): every tab shows one until its echo or
