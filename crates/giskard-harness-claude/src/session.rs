@@ -16,6 +16,7 @@ use giskard_core::approval::ApprovalDecision;
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
 use giskard_core::ids::{ApprovalId, InputId, ServerRequestId, ThreadId, TurnId};
+use giskard_core::item::{SteerFailure, SteerFailureReason};
 use giskard_core::model::ModelRef;
 use giskard_core::server_request::ServerRequestResponse;
 use giskard_harness::EventLog;
@@ -1651,6 +1652,13 @@ impl Supervisor {
                 reason = %reason,
                 "refusing a steer"
             );
+            let row = self.mapper.failed_steer_row(
+                turn,
+                input_id,
+                &text,
+                SteerFailure::new(SteerFailureReason::Refused, Some(reason.clone())),
+            );
+            self.append(row);
             let _ = reply.send(Err(HarnessError::Protocol(reason)));
             return Ok(());
         }
@@ -1660,11 +1668,26 @@ impl Supervisor {
         let line = match user_message_line(&text, &[], &command_uuid) {
             Ok(line) => line,
             Err(error) => {
+                let row = self.mapper.failed_steer_row(
+                    turn,
+                    input_id,
+                    &text,
+                    SteerFailure::new(SteerFailureReason::Refused, Some(error.to_string())),
+                );
+                self.append(row);
                 let _ = reply.send(Err(error));
                 return Ok(());
             }
         };
         if let Err(error) = self.child.write_line(&line).await {
+            // Part of the line may have reached the CLI: its fate is unknown.
+            let row = self.mapper.failed_steer_row(
+                turn,
+                input_id,
+                &text,
+                SteerFailure::new(SteerFailureReason::Lost, Some(error.to_string())),
+            );
+            self.append(row);
             let _ = reply.send(Err(error.clone()));
             return Err(error);
         }
@@ -1766,13 +1789,15 @@ impl Supervisor {
     /// The mapper's outputs from a withdrawal answer: settlements only.
     fn on_steer_outputs(&mut self, outputs: Vec<MapperOutput>) {
         for output in outputs {
-            if let MapperOutput::SteerSettled {
-                command_uuid,
-                steered_turn,
-                outcome,
-            } = output
-            {
-                self.on_steer_settled(&command_uuid, steered_turn, outcome);
+            match output {
+                // A withdrawn steer's failed row, ahead of its answer (spec SO1).
+                MapperOutput::Event(event) => self.append(event),
+                MapperOutput::SteerSettled {
+                    command_uuid,
+                    steered_turn,
+                    outcome,
+                } => self.on_steer_settled(&command_uuid, steered_turn, outcome),
+                _ => {}
             }
         }
     }

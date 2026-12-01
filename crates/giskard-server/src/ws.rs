@@ -222,13 +222,15 @@ fn steer_ws_error(
     thread_id: ThreadId,
     request_id: Option<String>,
 ) -> WsError {
+    // The code is the contract the browser reads (spec SO4): `turn_steer_failed` only for a steer
+    // that was recorded, whose outcome row settles it; `turn_not_steerable` for one refused
+    // before, which nothing else will settle.
     let (code, message) = match &error {
-        SteerTurnError::NotSteerable { .. }
-        | SteerTurnError::Harness(HarnessError::Unsupported(_)) => (
+        SteerTurnError::NotSteerable { .. } | SteerTurnError::NotRecorded(_) => (
             "turn_not_steerable",
             "The running turn cannot accept that message.",
         ),
-        _ => (
+        SteerTurnError::Harness(_) => (
             "turn_steer_failed",
             "The message was not added to the running turn.",
         ),
@@ -722,10 +724,10 @@ async fn handle_client_msg(
                 .action("steer_input"));
             }
 
-            // Do not hold this connection's receive loop while the harness answers. The user must
-            // still be able to press Stop from the same tab while steering is pending. Codex bounds
-            // its own JSON-RPC request; dropping an outer timeout future could report failure while
-            // the already-queued provider request later succeeds.
+            // Do not hold this connection's receive loop while the harness answers: an adapter
+            // answers once the steer's outcome is known (spec SO2), which can take the rest of the
+            // turn, and the user must still be able to press Stop from the same tab. No outer
+            // timeout either: the steer's row, not this answer, says what became of it.
             let input_id = InputId::new();
             assign_input_id(
                 tx,
@@ -2428,12 +2430,26 @@ mod tests {
                 .contains("capability not offered")
         );
 
-        let unsupported = steer_ws_error(
+        // Refused before it was recorded: no row will come, and the code says so (spec SO4).
+        for refused_unrecorded in [
+            HarnessError::Unsupported("steering disabled".into()),
+            HarnessError::ThreadNotFound(thread_id),
+            HarnessError::Protocol("thread is read-only".into()),
+        ] {
+            let error = steer_ws_error(
+                SteerTurnError::NotRecorded(refused_unrecorded),
+                thread_id,
+                None,
+            );
+            assert_eq!(error.info.code, "turn_not_steerable");
+        }
+        // Recorded and refused by the harness, whatever its error: its row settles it.
+        let unsupported_by_harness = steer_ws_error(
             SteerTurnError::Harness(HarnessError::Unsupported("steering disabled".into())),
             thread_id,
             None,
         );
-        assert_eq!(unsupported.info.code, "turn_not_steerable");
+        assert_eq!(unsupported_by_harness.info.code, "turn_steer_failed");
 
         let provider_failure = steer_ws_error(
             SteerTurnError::Harness(HarnessError::Protocol("provider rejected steering".into())),

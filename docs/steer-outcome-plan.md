@@ -9,8 +9,15 @@ plan every steer ends as exactly one row of its turn, `delivered` or `failed`, w
 adapter that knows which, and every view (live, reconnect, reload, history) shows the same thing.
 The server decides no outcome: it lists a steer as pending until its row arrives, and nothing else.
 
-**Status:** planned. It builds on PR #348 (spec 1.111, RS1–RS3; 1.112, SP1–SP4), which gave the
-server a list of pending steers, numbered live frames and the steer dock.
+**Status:** implemented in one commit (spec 1.113, SO1–SO4), on PR #348 (spec 1.111, RS1–RS3; 1.112,
+SP1–SP4), which gave the server a list of pending steers, numbered live frames and the steer dock.
+Where the code differs from the text below, the code and spec hold: the replay harness gained a
+scripted refusal (`SCRIPTED_REFUSED_STEER`) and a scripted dropped steer (`SCRIPTED_DROPPED_STEER`)
+for the real-reconnect and reload e2e cases; the direct error's code says whether the steer was
+recorded (`turn_steer_failed` only then); an unclear `turn/steer` answer waits like a queued one;
+the Codex facade writes the `lost` row when its worker is gone; a late row that settles a steer this
+tab shows joins its turn's rows, and the reason is drawn beside the row's body, which the server's
+Markdown replaces.
 
 It is written for an implementing agent. Every file, symbol and behaviour below was verified
 against branch `giskard/steer-outcome` at `8546848`, and against the Codex source at `9a8b299471`
@@ -330,6 +337,11 @@ adapters do not report yet.
 - Both adapter READMEs.
 
 ## 6. Risks
+
+- A pending steer lives only in the server's memory. If the server process crashes, the adapter
+  dies with it, the steer never gets a row, and recovery commits its turn from the live file
+  (LO1) with no trace of the steer. Accepted for now: writing pending steers into the live turn
+  file, for recovery to add `lost` rows, can come later if needed.
 
 - `lost` is not "failed": a Claude Code child that dies after the CLI took a steer in but before
   it reported it shows the steer as possibly delivered. The row says so; nothing better is known.

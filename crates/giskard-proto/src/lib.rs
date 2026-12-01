@@ -28,7 +28,7 @@ pub use giskard_core::event::AgentEvent;
 pub use giskard_core::ids::{ApprovalId, ItemId, ServerRequestId};
 pub use giskard_core::item::{
     CommandExecutionStart, FileChangeEntry, FileChangeKind, ItemDelta, ItemKind, ItemStart,
-    SubagentAction, SubagentLink, SubagentStatus,
+    SteerFailure, SteerFailureReason, SubagentAction, SubagentLink, SubagentStatus,
 };
 pub use giskard_core::mcp::{
     McpAuthStatus, McpConnection, McpConnectionState, McpOauthStart, McpResource,
@@ -350,7 +350,7 @@ pub struct ErrorInfo {
     pub process_id: Option<String>,
 }
 
-/// A steer the harness has not yet echoed or refused (spec SP1).
+/// A steer the harness has not yet reported on: no echo and no failed row yet (spec SP1, SO3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSteer {
     pub input_id: InputId,
@@ -413,15 +413,6 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         sequence: u64,
         steer: PendingSteer,
-    },
-    /// The harness refused a recorded steer (SP2): it will not be echoed. Sent to every subscriber
-    /// of the thread; the sending connection also gets its `Error` (IN2). Numbered like an
-    /// `Event` (RS1).
-    SteerFailed {
-        thread_id: ThreadId,
-        sequence: u64,
-        input_id: InputId,
-        turn_id: TurnId,
     },
     /// A committed thread-catalog projection changed. The browser refetches the authoritative
     /// project list; repeated invalidations coalesce client-side.
@@ -1240,22 +1231,6 @@ mod tests {
             serde_json::from_value::<ServerMessage>(quiet).unwrap(),
             ServerMessage::BootstrapComplete { steers, .. } if steers.is_empty()
         ));
-        assert_eq!(
-            serde_json::to_value(ServerMessage::SteerFailed {
-                thread_id,
-                sequence: 8,
-                input_id,
-                turn_id,
-            })
-            .unwrap(),
-            serde_json::json!({
-                "type": "steer_failed",
-                "thread_id": thread_id.to_string(),
-                "sequence": 8,
-                "input_id": input_id.to_string(),
-                "turn_id": turn_id.to_string(),
-            })
-        );
     }
 
     #[test]

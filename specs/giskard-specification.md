@@ -9,7 +9,16 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.112
+**Version:** 1.113
+
+>  **Amendment — a steer's outcome is a row of its turn (1.113).** A steer that reached the agent
+> was recorded as its echo, but one that did not was only a `steer_failed` frame to the tabs
+> connected then, or nothing, the browser failing pending steers at `turn_completed`: a reload
+> showed no failure, a reconnect had to guess, and the guess was wrong for a Claude Code steer that
+> runs as the next turn. Every steer now ends as exactly one `user_message` row of its turn, the
+> echo or a failed row with its reason, written by the adapter, which knows, before it answers
+> `steer_turn`. The server decides no outcome and the browser infers none. See the changelog
+> (SO1–SO4).
 
 > **Amendment — pending steers are the server's to tell (1.112).** A steer lived only in the tab
 > that sent it until the agent echoed it. A reload lost its row, other tabs never saw it, and a
@@ -411,6 +420,47 @@
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
 
+**Changelog (1.112 → 1.113), a steer's outcome is a row of its turn:**
+- **SO1:** `UserMessage` gains `failure: Option<SteerFailure>`, `{ reason, detail? }`. Absent, the
+  row is the agent's echo; present, a steer that never reached the agent, `reason` one of `refused`
+  (the harness refused it), `interrupted` (its turn was stopped first), `not_taken_in` (its turn
+  ended without it, a Codex hook block among them), `withdrawn` (the adapter withdrew it, the agent
+  never reporting it) or `lost` (the agent went away before reporting it; it may have reached it),
+  and `detail` the harness's words. A reason this build does not know, or a value that does not
+  parse, reads as an unknown failure, never as delivered. It is persisted with the turn like any
+  item; a row for a turn already saved amends it (LA). A failed row is never the turn's prompt: the
+  live prompt slot, the provisional prompt and the persisted turn's prompt fallback skip it.
+- **SO2:** `AgentHarness::steer_turn`: every call ends with exactly one outcome row carrying its
+  `input_id`, emitted before the call is answered, whatever happens to the agent: the echo
+  (delivered, in the turn that took the steer in) or a failed row (in the steered turn). `Ok` means
+  the echo, `Err` a failed row whose `detail` is the error. Codex answers `turn/steer` once the
+  steer is queued, so its adapter settles the steer by the echo, by the steered turn's completion
+  without it (`interrupted` or `not_taken_in`, emitted before that completion), by an error response
+  from Codex (`refused`), or by Codex going away (`lost`, from the worker, or from the facade when
+  the worker is gone before it answered). An unclear answer (the connection failed, or the answer
+  names another turn or does not decode) settles nothing: Codex may have queued the steer, which
+  waits for its echo or its turn's end. `turn/steer` has no timeout. Claude Code's adapter maps its
+  settled outcomes to rows (a Stop withdrawal `interrupted`, the backstop `withdrawn`, a drop
+  `not_taken_in`, the child exiting `lost`, a refusal before writing `refused`). An adapter that
+  itself dies leaves its steers pending; no defence is built for that fault-only path.
+- **SO3:** The server decides no outcome. A steer leaves the pending list (SP1) only when a
+  `UserMessage` carrying its input id is applied, in whatever turn and whenever it comes; neither
+  `steer_turn`'s answer nor a turn's end or release settles it. The answer only gives the sending
+  connection its `Error` (IN2), whose code says whether the steer was recorded: `turn_steer_failed`
+  only for one the harness answered with an error, after it was recorded, whose failed row settles
+  it; `turn_not_steerable` for one refused before it was recorded (not the steerable turn, the
+  thread not loaded or not writable, its harness gone or unable to steer), and the checks before the
+  registry keep their own codes; none of these has a row. `steer_failed` is removed. A row for a
+  turn already saved goes through the late path: amended into the turn, applied to the runtime, and
+  published unnumbered (RS1).
+- **SO4:** The browser infers no outcome. `turn_completed` and a turn-level `error` no longer fail
+  pending steers. A steer row is settled by its row: the echo confirms it, a failed row marks it
+  failed and shows its reason; either leaves the dock as the newest row, or joins its turn's rows
+  when the row is for a turn already over. The sender's direct `Error` fails its row unless its code
+  is `turn_steer_failed`, the one code that says a row will follow. On a reconnect a set-aside steer
+  that is listed goes back to the dock and any other is dropped: its row, delivered or failed, is in
+  the thread and drawn when that part is.
+
 **Changelog (1.111 → 1.112), pending steers are the server's to tell:**
 - **SP1:** Once a `SteerInput` passes its checks, the server records the steer (input id, steered
   turn, text, and the request token) in the thread's runtime state, in memory, before the harness is
@@ -420,12 +470,13 @@
   itself if that comes after the turn ended. A steer the harness took in is echoed before its turn
   ends, so one still pending then was dropped (Codex discards a queued steer when its turn is
   interrupted). A steer whose answer is still awaited outlives its turn, as a Claude Code steer that
-  runs as the next turn does.
+  runs as the next turn does. (Since 1.113 only its outcome row removes it, SO3.)
 - **SP2:** Recording a steer publishes `steer_pending { thread_id, sequence, steer }` to every
   subscriber of the thread, after the sender's `input_assigned` and before any event for it. A
   refusal publishes `steer_failed { thread_id, sequence, input_id, turn_id }` to every subscriber;
   the sending connection also gets its `Error` with the request token (IN2), which says why. Both
-  take their sequence under the runtime-entry lock, as an applied event does (RS1).
+  take their sequence under the runtime-entry lock, as an applied event does (RS1). (Since 1.113
+  there is no `steer_failed`: a refusal is a failed row, SO1, SO3.)
 - **SP3:** A subscribe bootstrap reads the pending steers in the same runtime lock as its live
   snapshot and `through` (RS2), and sends them in `bootstrap_complete { thread_id, through, steers
   }`. A steer is either listed there or was echoed in what the bootstrap sent, or settled without an
@@ -442,7 +493,8 @@
   been echoed in a part of the turn the bounded snapshot left out. Listed steers the tab does not
   show are drawn pending. A bootstrap that fails puts the set-aside steers back. A steer is no
   longer failed because a reconnect's history holds its turn; `turn_completed` still fails the
-  pending steers of the turn it ends.
+  pending steers of the turn it ends. (Since 1.113 no failure is inferred: SO4 replaces the
+  settlement rules above.)
 
 **Changelog (1.110 → 1.111), a bootstrap and the live stream agree:**
 - **RS1:** The process-local sequence of RT1 is one counter for the whole process, taken under the
@@ -502,10 +554,11 @@
 - **IN4:** A `UserMessage` item that records input Giskard submitted (`start_turn` with an
   `input_id`, or `steer_turn`) carries that input's id, on whichever turn received it; items for
   input Giskard did not submit carry none, and adapters never mint one. Codex receives it as
-  `clientUserMessageId` on `turn/start` and `turn/steer` and echoes it as the item's `clientId`;
-  the adapter needs Codex **0.136.0** or later, the first that echoes it, and refuses an older or
+  `clientUserMessageId` on `turn/start` and `turn/steer` and echoes it as the item's `clientId`; the
+  adapter needs Codex **0.136.0** or later, the first that echoes it, and refuses an older or
   unversioned Codex at the handshake. The Claude Code adapter writes it as the stdin line's `uuid`
-  and sets it on the echo it emits, a steer taken in by the next turn included.
+  and sets it on the echo it emits, a steer taken in by the next turn included. (Since 1.113 a
+  failed steer's row carries the steer's id too, SO1.)
 - **IN5:** The browser keeps one pending entry per optimistic row, keyed by its send's token:
   `input_assigned` names it, the echo whose `input_id` matches confirms it, and an `error` with
   its `request_id` fails exactly it. Text decides nothing, so an older turn with the same text, or a
@@ -798,7 +851,8 @@
   active user turn. It is not a second `SendInput`, a new turn, or a queued follow-up. (Since 1.110
   it also carries a `request_id`, and the steer has an input id, IN2.)
 - **TS2:** `AgentHarness::steer_turn` is capability-gated. Codex maps it to `turn/steer` with the
-  exact native `expectedTurnId` and verifies the response returns that same turn.
+  exact native `expectedTurnId` and verifies the response returns that same turn. (Since 1.113 the
+  reply follows the steer's outcome row, SO2.)
 - **TS3:** While an active steerable turn has composer text, Send appears beside the always-usable
   Stop control. Only one optimistic steer is pending per browser tab; failures leave the real turn
   active. (Since 1.110 the limit is a UI rule only: the row is confirmed by its input id, IN5, not

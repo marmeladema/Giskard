@@ -10,6 +10,10 @@ export const PASSWORD = process.env.GISKARD_REPLAY_PASSWORD ?? "giskard";
 export const SCRIPTED_REPLY = "Hello from the scripted replay harness!";
 export const SCRIPTED_STEERING_TRIGGER = "Hold this turn open for scripted steering.";
 export const SCRIPTED_STEERING_REPLY = "Scripted steering accepted on the active turn.";
+/** A steer the replay server refuses with a `refused` row; in sync with `SCRIPTED_REFUSED_STEER`. */
+export const SCRIPTED_REFUSED_STEER = "Refuse this steer.";
+/** A steer the replay server holds, then drops when its turn ends; in sync with `SCRIPTED_DROPPED_STEER`. */
+export const SCRIPTED_DROPPED_STEER = "Drop this steer.";
 export const SCRIPTED_DIFF_TRIGGER = "Trigger two scripted lazy diffs.";
 export const SCRIPTED_DIFF_PATH = "src/lazy-diff.rs";
 export const SCRIPTED_SUBAGENT_TRIGGER = "Spawn the scripted linked sub-agent.";

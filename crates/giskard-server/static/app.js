@@ -187,16 +187,16 @@ let state = {
   // (spec IN5): `{ token, kind: "prompt" | "steer", element, turnId, inputId }`, `inputId` null
   // until the server's `input_assigned` names it. At most one prompt and one steer (TS3).
   pendingInputs:new Map(),
-  // Live frames against a subscribe bootstrap (spec RS3): `bootstrapHold` keeps the `event`,
-  // `steer_pending` and `steer_failed` frames that arrive between the bootstrap's `thread_state`
-  // and its `bootstrap_complete`; `sequenceFloor` is that bootstrap's `through`, at or below which
-  // a frame is already drawn.
+  // Live frames against a subscribe bootstrap (spec RS3): `bootstrapHold` keeps the `event` and
+  // `steer_pending` frames that arrive between the bootstrap's `thread_state` and its
+  // `bootstrap_complete`; `sequenceFloor` is that bootstrap's `through`, at or below which a frame
+  // is already drawn.
   bootstrapHold:null, sequenceFloor:null,
-  // Pending steers across tabs and reconnects (spec SP4). `sentSteerTokens`: the request tokens
-  // this page sent, so a steer listed by the server is known as its own. `echoedInputIds` /
-  // `failedSteerIds`: what this thread view has seen settle. During a subscribe bootstrap the
-  // tab's steer rows wait in `steersAside` until its `bootstrap_complete` settles them.
-  sentSteerTokens:new Set(), echoedInputIds:new Set(), failedSteerIds:new Set(),
+  // Pending steers across tabs and reconnects (spec SP4, SO4). `sentSteerTokens`: the request
+  // tokens this page sent, so a steer listed by the server is known as its own. `echoedInputIds`:
+  // the steers this thread view has seen a row for, delivered or failed. During a subscribe
+  // bootstrap the tab's steer rows wait in `steersAside` until its `bootstrap_complete` settles them.
+  sentSteerTokens:new Set(), echoedInputIds:new Set(),
   steersAside:null,
   // The open thread's `ThreadState.active_turn` from its latest subscribe bootstrap.
   threadActiveTurn:null,
@@ -4059,7 +4059,13 @@ function failPendingInput(entry) {
 // the attachments the echo cannot.
 function confirmPendingInput(entry, item, turnId) {
   state.pendingInputs.delete(entry.token);
-  if (entry.kind === "steer") undockSteerRow(entry);
+  if (entry.kind === "steer") {
+    undockSteerRow(entry);
+    // A row for a turn already over (`addLateItemToItsTurn`) joins that turn's rows, where history
+    // has it too.
+    const target = renderTarget();
+    if (target !== $("transcript") && entry.element) target.appendChild(entry.element);
+  }
   entry.element.classList.remove("pending");
   const body = entry.element.querySelector(".body");
   if (!preservesUserInputDisplay(body)) renderItemBodyForItem(body, item, turnId);
@@ -4151,11 +4157,10 @@ function lastTranscriptChild(target) {
 }
 function clearSteerTracking() {
   state.echoedInputIds.clear();
-  state.failedSteerIds.clear();
   state.steersAside = null;
 }
 // The server recorded a steer (`steer_pending`, or listed by a bootstrap): every tab shows it
-// pending until its echo or its `steer_failed`. The sending tab already has its row.
+// pending until its outcome row, delivered or failed. The sending tab already has its row.
 function showPendingSteer(steer) {
   const inputId = String(steer.input_id);
   const token = String(steer.request_id || "");
@@ -4178,16 +4183,8 @@ function showPendingSteer(steer) {
 function handleSteerPending(steer) {
   if (!steer || steer.input_id == null) return;
   const inputId = String(steer.input_id);
-  if (state.echoedInputIds.has(inputId) || state.failedSteerIds.has(inputId)) return;
+  if (state.echoedInputIds.has(inputId)) return;
   showPendingSteer(steer);
-}
-// The harness refused a recorded steer: fail its row in whichever tab shows it. The sending tab
-// also gets the `error` for its request, which says why.
-function handleSteerFailed(inputId) {
-  if (inputId == null) return;
-  const id = String(inputId);
-  state.failedSteerIds.add(id);
-  failPendingInput(pendingInputById(id));
 }
 // A subscribe bootstrap begins: take this tab's steer rows out of the transcript the bootstrap is
 // about to rebuild. Its `bootstrap_complete` decides what becomes of each.
@@ -4203,9 +4200,10 @@ function setSteersAsideForBootstrap() {
   updateComposerControls();
 }
 // The bootstrap's steers, after its history and live snapshot are drawn and before the frames it
-// held are replayed: the steers the harness had neither echoed nor refused when the snapshot was
-// read. A steer is listed, or echoed in what this bootstrap drew, or settled without an echo.
-// `listed` null (the bootstrap failed) puts every set-aside steer back as it was.
+// held are replayed: the steers the harness had not reported on when the snapshot was read. A
+// set-aside steer that is listed goes back to the dock; any other has its outcome row somewhere in
+// the thread, delivered or failed (spec SO1), drawn when that part is, and its own row goes. Nothing
+// is inferred. `listed` null (the bootstrap failed) puts every set-aside steer back as it was.
 function settleSteersAfterBootstrap(listed) {
   const aside = state.steersAside || [];
   state.steersAside = null;
@@ -4224,34 +4222,20 @@ function settleSteersAfterBootstrap(listed) {
   }
   const byToken = new Map();
   for (const steer of byId.values()) if (steer.request_id) byToken.set(String(steer.request_id), steer);
-  const transcript = $("transcript");
   for (const entry of aside) {
     // An entry still waiting for its `input_assigned` learns its id from its token.
     const steer = (entry.inputId && byId.get(entry.inputId)) || byToken.get(entry.token) || null;
-    const inputId = entry.inputId || (steer ? String(steer.input_id) : null);
-    if (inputId && state.echoedInputIds.has(inputId)) continue;   // its echo is drawn
-    if (!entry.element || !transcript) continue;
-    if (steer && !state.failedSteerIds.has(inputId)) {
-      entry.inputId = inputId;
-      entry.element.dataset.inputId = inputId;
-      dockSteerRow(entry.element);
-      state.pendingInputs.set(entry.token, entry);
-      byId.delete(inputId);
-      continue;
-    }
-    // Neither listed nor echoed in what was drawn. It failed if a `steer_failed` named it; otherwise
-    // it may as well have been echoed in a part of the turn the bounded snapshot left out, or never
-    // have arrived, and it goes as a reload would.
-    if (inputId && state.failedSteerIds.has(inputId)) {
-      entry.element.classList.remove("pending");
-      entry.element.classList.add("failed");
-      entry.element.dataset.turn = entry.turnId || "pending";
-      transcript.insertBefore(entry.element, transcriptEnd(transcript));
-    }
+    if (!steer || !entry.element) continue;
+    const inputId = String(steer.input_id);
+    if (state.echoedInputIds.has(inputId)) continue;   // its row is drawn
+    entry.inputId = inputId;
+    entry.element.dataset.inputId = inputId;
+    dockSteerRow(entry.element);
+    state.pendingInputs.set(entry.token, entry);
+    byId.delete(inputId);
   }
   for (const steer of byId.values()) {
-    const inputId = String(steer.input_id);
-    if (state.echoedInputIds.has(inputId) || state.failedSteerIds.has(inputId)) continue;
+    if (state.echoedInputIds.has(String(steer.input_id))) continue;
     showPendingSteer(steer);
   }
   updateComposerControls();
@@ -4277,7 +4261,6 @@ function isThreadScopedServerMessage(msg) {
     case "input_assigned":
     case "bootstrap_complete":
     case "steer_pending":
-    case "steer_failed":
       return true;
     case "request_state":
       return true;
@@ -4319,8 +4302,7 @@ function handleServer(msg, ws) {
   switch (msg.type) {
     case "thread_state": renderThreadState(msg, msg.active_turn); break;
     case "input_assigned": assignPendingInput(msg); break;
-    case "steer_pending":
-    case "steer_failed": receiveLiveEvent(msg); break;
+    case "steer_pending": receiveLiveEvent(msg); break;
     case "thread_metadata_result":
       applyThreadMetadata(msg);
       finishMetadataAction(msg.request_id);
@@ -4345,7 +4327,13 @@ function handleServer(msg, ws) {
       // A direct error names the send it answers by its token; fail exactly that input. One without
       // a token (`invalid_ws_message`) still fails by action, as before ids.
       if (msg.request_id != null) {
-        failPendingInput(state.pendingInputs.get(String(msg.request_id)));
+        const entry = state.pendingInputs.get(String(msg.request_id));
+        // The code says whether the steer was recorded (spec SO4): `turn_steer_failed` only for
+        // one the harness answered, whose outcome row settles it (failing it here too would draw
+        // that row twice); any other code is a steer refused before it was recorded, which nothing
+        // else will settle.
+        const settledByItsRow = entry && entry.kind === "steer" && msg.code === "turn_steer_failed";
+        if (!settledByItsRow) failPendingInput(entry);
       } else if (msg.action === "steer_input") {
         failPendingSteers(null);
       } else if (msg.action === "send_input") {
@@ -4411,7 +4399,6 @@ function receiveLiveEvent(msg) {
   const sequence = msg.sequence;
   if (sequence != null && state.sequenceFloor != null && Number(sequence) <= state.sequenceFloor) return;
   if (msg.type === "steer_pending") handleSteerPending(msg.steer);
-  else if (msg.type === "steer_failed") handleSteerFailed(msg.input_id);
   else handleEvent(msg.agent_event);
 }
 // `steers` null: the bootstrap failed, and its set-aside steers go back as they were.
@@ -4422,10 +4409,6 @@ function endBootstrapHold(through, steers) {
   // and after a server restart the floor of the previous process would drop every new event
   // (RS1 numbers restart with the process), so it clears the floor instead.
   state.sequenceFloor = through != null ? Number(through) : null;
-  // A refusal the snapshot read already reflects is not replayed, but still says its steer failed.
-  for (const msg of held) {
-    if (msg.type === "steer_failed" && msg.input_id != null) state.failedSteerIds.add(String(msg.input_id));
-  }
   settleSteersAfterBootstrap(steers);
   for (const msg of held) receiveLiveEvent(msg);
 }
@@ -5506,7 +5489,11 @@ function renderPersistedTurn(turn) {
   const prevRenderTurnId = state.currentRenderTurnId;
   state.currentRenderTurnId = turn.id;
   const items = turn.items || [];
-  const hasUserItem = items.some(it => ((it.payload||it).kind) === "user_message");
+  // The turn's prompt is a delivered user message; a failed steer's row is not one (spec SO1).
+  const hasUserItem = items.some(it => {
+    const p = it.payload || it;
+    return p.kind === "user_message" && !p.failure;
+  });
   const inputText = persistedUserInputDisplayText(turn.user_input);
   const hasAttachments = !!(turn.user_input && (turn.user_input.attachments || []).length);
   if (!hasUserItem && inputText) {
@@ -5515,7 +5502,8 @@ function renderPersistedTurn(turn) {
   let replacedUserItem = false;
   for (const it of items) {
     const payload = it.payload || it;
-    if (hasAttachments && !replacedUserItem && payload.kind === "user_message") {
+    // The prompt's echo, not a failed steer's row (spec SO1).
+    if (hasAttachments && !replacedUserItem && payload.kind === "user_message" && !payload.failure) {
       addItem(userMessageItemWithText(it, inputText), turn.id, true);
       replacedUserItem = true;
     } else {
@@ -5656,7 +5644,7 @@ function renderTurnItemsPage(partial, page) {
       // is the detached container here, so it would draw a second prompt; register the echo onto
       // the row the transcript already has instead. A user turn's echo rode along in the snapshot,
       // so a persisted page returning it is an ordinary upsert.
-      const isPromptEcho = p.kind === "user_message" && promptBody && !isRenderedItem(item, turnId) &&
+      const isPromptEcho = p.kind === "user_message" && !p.failure && promptBody && !isRenderedItem(item, turnId) &&
         (provisional.dataset.inputId && p.input_id
           ? p.input_id === provisional.dataset.inputId
           : p.text === provisional.dataset.copyText);
@@ -5788,9 +5776,8 @@ function handleEvent(ev) {
       break;
     case "turn_completed":
       state.firstTurnStartingThreadId = null;
-      // Without its user_message acknowledgement, a pending steer lost the completion race, and a
-      // prompt was never taken in.
-      failPendingSteers(ev.turn);
+      // A prompt the turn never echoed was never taken in. A pending steer is not failed here: its
+      // outcome is its own row, which may come later (spec SO4).
       if (ev.turn) failPendingPrompts(ev.turn, false);
       // This turn is now persisted; advance the high-water cursor and stop stamping rows to it.
       if (ev.turn) state.newestPersistedTurnId = ev.turn;
@@ -5846,7 +5833,6 @@ function handleEvent(ev) {
         setTurnActive(false);
       }
       failPendingPrompts(ev.turn, true);   // resolve the optimistic bubble to a failed state
-      failPendingSteers(ev.turn);
       errorBubble(errorText(ev.error));
       break;
     // A non-fatal advisory: show it as a warning, and do NOT fail the pending message — otherwise
@@ -9233,9 +9219,11 @@ function addItem(item, turnId, fromHistory) {
     state.echoedInputIds.add(String(p.input_id));
   }
   const echoedInput = p.kind === "user_message" ? pendingInputById(p.input_id) : null;
+  // A failed steer's row is not the turn's prompt (spec SO1).
+  const isDeliveredUserMessage = p.kind === "user_message" && !p.failure;
   const hasPreservedUserDisplay = p.kind === "user_message" &&
     ((echoedInput && echoedInput.element && preservesUserInputDisplay(echoedInput.element)) ||
-     !!provisionalUserBodyForTurn(turnId));
+     (isDeliveredUserMessage && !!provisionalUserBodyForTurn(turnId)));
   const visible = hasVisiblePayload(p) || hasPreservedUserDisplay;
   if (isRenderedItem(item, turnId)) {
     // Upsert: a repeated item id within the same turn refreshes the existing row.
@@ -9293,7 +9281,7 @@ function addItem(item, turnId, fromHistory) {
       markRenderedItem(item, turnId);
       return;
     }
-    const provisionalBody = provisionalUserBodyForTurn(turnId);
+    const provisionalBody = isDeliveredUserMessage ? provisionalUserBodyForTurn(turnId) : null;
     if (provisionalBody) {
       delete provisionalBody.parentElement.dataset.liveUserInput;
       if (!preservesUserInputDisplay(provisionalBody)) {
@@ -9473,6 +9461,7 @@ function hasVisiblePayload(p) {
 function renderItemBody(body, p) {
   const msg = body.parentElement;
   msg.className = "msg " + classForPayload(p);
+  renderSteerFailure(msg, p);
   msg.querySelector(".role").textContent = roleForPayload(p);
   clearRowToggle(msg);
   // Markdown messages keep their raw source so the row copy button yields Markdown, not rendered
@@ -9570,8 +9559,34 @@ function normalizeCommandDuration(durationMs, startedAtMs) {
   if (Number.isFinite(started) && started > 0) return Date.now() - started;
   return null;
 }
+// A failed steer's reason, under its text (spec SO1). A child of the row, not of the body, which
+// the server's rendered Markdown replaces when it arrives.
+function renderSteerFailure(msg, p) {
+  const existing = msg.querySelector(":scope > .steer-failure");
+  const failure = p && p.kind === "user_message" ? p.failure : null;
+  if (!failure) {
+    if (existing) existing.remove();
+    return;
+  }
+  const note = existing || document.createElement("div");
+  note.className = "steer-failure";
+  note.textContent = steerFailureText(failure);
+  if (!existing) msg.append(note);
+}
+// What a failed steer's row says (spec SO1).
+function steerFailureText(failure) {
+  const reason = failure && failure.reason;
+  const said = {
+    refused: "Not delivered: the agent refused it.",
+    interrupted: "Not delivered: the turn was stopped first.",
+    not_taken_in: "Not delivered: the turn ended without taking it in.",
+    withdrawn: "Not delivered: withdrawn, the agent never reported it.",
+    lost: "Unknown: the agent stopped before reporting it; it may have reached it.",
+  }[reason] || "Not delivered.";
+  return failure && failure.detail ? `${said} (${failure.detail})` : said;
+}
 function classForPayload(p) {
-  if (p.kind==="user_message") return "user";
+  if (p.kind==="user_message") return p.failure ? "user failed" : "user";
   if (p.kind==="reasoning") return "reasoning";
   if (p.kind==="command_execution") return "cmd";
   if (p.kind==="file_change") return "file";

@@ -273,13 +273,21 @@ impl LoadedThreadBinding {
     }
 }
 
+/// Why `steer_turn` failed. The variant says whether the steer was recorded (spec SO3): a steer
+/// refused before it was recorded has no outcome row and never will; one the harness answered with
+/// an error was recorded, and its row says what became of it.
 #[derive(Debug)]
 pub(crate) enum SteerTurnError {
+    /// The expected turn is not the thread's steerable turn. Not recorded.
     NotSteerable {
         thread_id: ThreadId,
         expected_turn: TurnId,
         active_turn: Option<TurnId>,
     },
+    /// Refused before it was recorded for any other reason: the thread is not loaded or not
+    /// writable, its harness is gone or cannot steer.
+    NotRecorded(HarnessError),
+    /// Recorded, and the harness answered with an error; its failed row settles it.
     Harness(HarnessError),
 }
 
@@ -302,14 +310,8 @@ impl fmt::Display for SteerTurnError {
                 formatter,
                 "turn {expected_turn} is not steerable for thread {thread_id}; there is no acknowledged active user turn"
             ),
-            Self::Harness(error) => error.fmt(formatter),
+            Self::NotRecorded(error) | Self::Harness(error) => error.fmt(formatter),
         }
-    }
-}
-
-impl From<HarnessError> for SteerTurnError {
-    fn from(error: HarnessError) -> Self {
-        Self::Harness(error)
     }
 }
 
@@ -1242,9 +1244,10 @@ impl HarnessRegistry {
     }
 
     /// Append text to an exact acknowledged user turn without reserving another turn lease.
-    /// Send a steer to the harness. Once its checks pass, the steer is recorded and shown pending
-    /// in every tab before the harness is called, and leaves when its fate is known (spec SP1–SP2);
-    /// a refusal is published to every tab as well as returned.
+    ///
+    /// Once its checks pass, the steer is recorded and shown pending in every tab before the
+    /// harness is called (spec SP1–SP2); it leaves when the adapter's outcome row for it is
+    /// applied (SO1–SO3). The error says whether it was recorded (`SteerTurnError`).
     pub(crate) async fn steer_turn(
         &self,
         thread_id: ThreadId,
@@ -1253,13 +1256,13 @@ impl HarnessRegistry {
         request_id: String,
         text: String,
     ) -> Result<(), SteerTurnError> {
-        let resolved = self
-            .shared
-            .resolve_loaded_thread(thread_id)
-            .await
-            .ok_or(HarnessError::ThreadNotFound(thread_id))?;
+        let resolved = self.shared.resolve_loaded_thread(thread_id).await.ok_or(
+            SteerTurnError::NotRecorded(HarnessError::ThreadNotFound(thread_id)),
+        )?;
         let project_id = resolved.binding.project_id;
-        self.ensure_thread_writable(project_id, thread_id).await?;
+        self.ensure_thread_writable(project_id, thread_id)
+            .await
+            .map_err(SteerTurnError::NotRecorded)?;
 
         let runtime =
             ResolvedThreadRuntime::new(self.shared.services.runtime.clone(), resolved.authority);
@@ -1276,9 +1279,11 @@ impl HarnessRegistry {
             .shared
             .active_harness(project_id, &resolved.binding.harness)
             .await
-            .ok_or(HarnessError::ThreadNotFound(thread_id))?;
+            .ok_or(SteerTurnError::NotRecorded(HarnessError::ThreadNotFound(
+                thread_id,
+            )))?;
         if !harness.capabilities().turn_steering {
-            return Err(SteerTurnError::Harness(HarnessError::Unsupported(
+            return Err(SteerTurnError::NotRecorded(HarnessError::Unsupported(
                 "active-turn steering is not supported by this harness".into(),
             )));
         }
@@ -1309,20 +1314,8 @@ impl HarnessRegistry {
         let result = harness
             .steer_turn(&handle, expected_turn, input_id, text)
             .await;
-        if let Some((refused, sequence)) = runtime.settle_steer_reply(input_id, result.is_ok()) {
-            self.shared
-                .services
-                .hub
-                .publish(
-                    thread_id,
-                    Outbound::SteerFailed {
-                        sequence,
-                        input_id: refused.input_id,
-                        turn_id: refused.turn_id,
-                    },
-                )
-                .await;
-        }
+        // The reply answers the sending tab only (spec IN2, SO3): the steer's outcome is its row,
+        // which the adapter emitted before answering and which takes it off the pending list.
         match &result {
             Ok(()) => info!(
                 %project_id,

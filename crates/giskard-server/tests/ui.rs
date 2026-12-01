@@ -2152,7 +2152,7 @@ fn browser_marks_turn_active_when_send_is_accepted() {
     // early `break`, which used to leave the row pending forever.
     assert_order(
         error_case,
-        "failPendingInput(state.pendingInputs.get(String(msg.request_id)));",
+        "if (!settledByItsRow) failPendingInput(entry);",
         "if (msg.code === \"thread_read_only\") {",
     );
 }
@@ -2221,12 +2221,26 @@ fn browser_reconciles_pending_steering_without_clearing_the_active_turn() {
     );
     assert!(fail_steers.contains("if (entry.kind !== \"steer\") continue;"));
     assert!(!fail_steers.contains("setTurnActive("));
+    // Nothing but a direct error without a token calls it: a turn's end or error fails no steer,
+    // whose outcome is its own row (spec SO4).
+    assert_eq!(
+        body.matches("failPendingSteers(").count(),
+        2,
+        "its definition and one caller"
+    );
+    assert!(body.contains(
+        "} else if (msg.action === \"steer_input\") {\n        failPendingSteers(null);"
+    ));
+    // A steer the harness answered is settled by its row, not by the direct error (SO3).
+    assert!(body.contains(
+        "const settledByItsRow = entry && entry.kind === \"steer\" && msg.code === \"turn_steer_failed\";"
+    ));
 
     // A direct error fails exactly the input its token names; one without a token by action.
     let error_case = between(body, "case \"error\":", "      break;\n  }");
     assert_order(
         error_case,
-        "failPendingInput(state.pendingInputs.get(String(msg.request_id)));",
+        "if (!settledByItsRow) failPendingInput(entry);",
         "} else if (msg.action === \"steer_input\") {",
     );
 
@@ -2883,9 +2897,9 @@ fn browser_holds_live_events_until_the_bootstrap_completes() {
     assert!(open.contains("state.sequenceFloor = null;"));
 }
 
-/// Pending steers are the server's to tell (spec SP1–SP4): every tab shows one until its echo or
-/// its `steer_failed`, at the bottom of the thread, and a bootstrap settles the tab's own against
-/// the list in its `bootstrap_complete`.
+/// Pending steers are the server's to tell, and outcomes the adapter's (spec SP1–SP4, SO1–SO4):
+/// every tab shows a steer at the bottom of the thread until its outcome row, delivered or failed,
+/// and a bootstrap settles the tab's own against the list in its `bootstrap_complete`.
 #[test]
 fn browser_settles_pending_steers_from_the_server() {
     let body = app_js();
@@ -2894,24 +2908,19 @@ fn browser_settles_pending_steers_from_the_server() {
         "function handleServer(msg, ws) {",
         "function handleThreadRuntimeOverview(",
     );
-    assert!(dispatch.contains(
-        "case \"steer_pending\":\n    case \"steer_failed\": receiveLiveEvent(msg); break;"
-    ));
+    assert!(dispatch.contains("case \"steer_pending\": receiveLiveEvent(msg); break;"));
     assert!(
-        !body.contains("pending_steers"),
-        "the list rides on bootstrap_complete"
+        !body.contains("\"steer_failed\""),
+        "a failure is a row, not a frame"
     );
+    assert!(!body.contains("handleSteerFailed"));
+    assert!(!body.contains("failedSteerIds"));
     let scoped = between(
         body,
         "function isThreadScopedServerMessage(msg) {",
         "function isCurrentThreadServerMessage(",
     );
-    for kind in ["steer_pending", "steer_failed"] {
-        assert!(
-            scoped.contains(&format!("case \"{kind}\":")),
-            "{kind} is thread-scoped"
-        );
-    }
+    assert!(scoped.contains("case \"steer_pending\":"));
     let begin = between(
         body,
         "function beginSubscribeBootstrap() {",
@@ -2919,18 +2928,6 @@ fn browser_settles_pending_steers_from_the_server() {
     );
     assert!(begin.contains("beginBootstrapHold();"));
     assert!(begin.contains("setSteersAsideForBootstrap();"));
-    // Held like events, and filtered by the same floor.
-    let receive = between(
-        body,
-        "function receiveLiveEvent(msg) {",
-        "function endBootstrapHold(",
-    );
-    assert_order(
-        receive,
-        "state.bootstrapHold.push(msg);",
-        "if (msg.type === \"steer_pending\") handleSteerPending(msg.steer);",
-    );
-    // Settled before the held frames replay; a held refusal marks its steer failed either way.
     let end = between(
         body,
         "function endBootstrapHold(through, steers) {",
@@ -2938,37 +2935,31 @@ fn browser_settles_pending_steers_from_the_server() {
     );
     assert_order(
         end,
-        "state.failedSteerIds.add(String(msg.input_id));",
-        "settleSteersAfterBootstrap(steers);",
-    );
-    assert_order(
-        end,
         "settleSteersAfterBootstrap(steers);",
         "for (const msg of held) receiveLiveEvent(msg);",
     );
 
+    // Settling infers nothing: listed back to the dock, any other dropped (its row is in the thread).
     let settle = between(
         body,
         "function settleSteersAfterBootstrap(listed) {",
         "function serverMessageThreadId(",
     );
     assert_order(settle, "if (listed == null) {", "const byId = new Map();");
-    assert_order(
-        settle,
-        "if (inputId && state.echoedInputIds.has(inputId)) continue;",
-        "if (steer && !state.failedSteerIds.has(inputId)) {",
-    );
     assert!(
         settle.contains("byToken.get(entry.token)"),
         "an entry without its id learns it from its token"
     );
-    // Unlisted and not echoed: failed only on a seen refusal; otherwise dropped.
-    assert!(settle.contains("if (inputId && state.failedSteerIds.has(inputId)) {"));
-    assert_order(
-        settle,
-        "for (const entry of aside) {",
-        "for (const steer of byId.values()) {",
+    assert!(settle.contains("if (!steer || !entry.element) continue;"));
+    assert!(!settle.contains("\"failed\""), "no failure is inferred");
+
+    // Turn end and turn error leave pending steers alone.
+    let completed = between(
+        body,
+        "    case \"turn_completed\":",
+        "    case \"approval_requested\":",
     );
+    assert!(!completed.contains("failPendingSteers"));
 
     let own = between(
         body,
@@ -3000,20 +2991,43 @@ fn browser_settles_pending_steers_from_the_server() {
         "const echoedInput =",
     );
     assert!(add_item.contains("state.echoedInputIds.add(String(p.input_id));"));
-    assert!(!body.contains("failedSteerRows"));
 
-    // The dock: rows go above it; leaving it breaks the task group; rows asking what follows or
-    // precedes the end skip it.
+    // A failed row: drawn failed with its reason, and never taken for the turn's prompt.
+    assert!(
+        body.contains(
+            "if (p.kind===\"user_message\") return p.failure ? \"user failed\" : \"user\";"
+        )
+    );
+    // The reason is a child of the row: the server's Markdown replaces the body when it arrives.
+    let note = between(
+        body,
+        "function renderSteerFailure(msg, p) {",
+        "function steerFailureText(",
+    );
+    assert!(note.contains("note.textContent = steerFailureText(failure);"));
+    assert!(note.contains("if (!existing) msg.append(note);"));
+    let render = between(
+        body,
+        "function renderItemBody(body, p) {",
+        "body.replaceChildren();",
+    );
+    assert!(render.contains("renderSteerFailure(msg, p);"));
+    assert!(body.contains("const provisionalBody = isDeliveredUserMessage ? provisionalUserBodyForTurn(turnId) : null;"));
+    assert!(body.contains("return p.kind === \"user_message\" && !p.failure;"));
+    assert!(
+        body.contains(
+            "const isPromptEcho = p.kind === \"user_message\" && !p.failure && promptBody"
+        )
+    );
+
+    // The dock: rows go above it; leaving it breaks the task group; a row settled late joins its
+    // turn; rows asking what follows or precedes the end skip it.
     let append = between(
         body,
         "function appendBubble(cls, role) {",
         "function attachRowCopy(el) {",
     );
     assert!(append.contains("t.insertBefore(el, transcriptEnd(t));"));
-    assert!(body.contains("else t.insertBefore(row, transcriptEnd(t));"));
-    assert!(body.contains(
-        "$(\"transcript\").insertBefore(keptPrompt.element, transcriptEnd($(\"transcript\")));"
-    ));
     let undock = between(
         body,
         "function undockSteerRow(entry) {",
@@ -3029,20 +3043,18 @@ fn browser_settles_pending_steers_from_the_server() {
         "function confirmPendingInput(entry, item, turnId) {",
         "function dropDetachedPendingInputs()",
     );
-    assert!(confirm.contains("if (entry.kind === \"steer\") undockSteerRow(entry);"));
+    assert_order(
+        confirm,
+        "undockSteerRow(entry);",
+        "if (target !== $(\"transcript\") && entry.element) target.appendChild(entry.element);",
+    );
     let fail = between(
         body,
         "function failPendingInput(entry) {",
         "function confirmPendingInput(",
     );
     assert!(fail.contains("if (entry.kind === \"steer\") undockSteerRow(entry);"));
-    let collapse = between(
-        body,
-        "function collapseSupersededReasoningRows(root) {",
-        "setReasoningExpanded(msg, false",
-    );
-    assert!(collapse.contains("if (!nextTranscriptSibling(msg)) continue;"));
-    assert!(body.contains(": (previous === null ? !nextTranscriptSibling(msg) : previous);"));
+    assert!(body.contains("if (!nextTranscriptSibling(msg)) continue;"));
     assert!(body.contains("const prev = lastTranscriptChild(target);"));
 }
 

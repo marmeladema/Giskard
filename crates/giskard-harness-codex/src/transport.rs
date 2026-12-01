@@ -453,7 +453,7 @@ where
             }
             JsonRpcMessage::Error(response) => {
                 let message = format!(
-                    "JSON-RPC error ({}): {}",
+                    "{JSON_RPC_ERROR_PREFIX}({}): {}",
                     response.error.code, response.error.message
                 );
                 deliver_response(&waiters, response.id, Err(HarnessError::Transport(message)));
@@ -537,6 +537,15 @@ fn deliver_response(waiters: &Waiters, id: RequestId, result: Result<Value, Harn
     } else {
         debug!(request_id = %id, "dropping Codex response without a pending request");
     }
+}
+
+/// How an error response from Codex reads once delivered: a `Transport` error whose message
+/// starts with this, as a closed connection's does not.
+const JSON_RPC_ERROR_PREFIX: &str = "JSON-RPC error ";
+
+/// Whether a request's error is Codex's own error response, rather than the connection failing.
+pub(super) fn is_json_rpc_error_response(error: &HarnessError) -> bool {
+    matches!(error, HarnessError::Transport(message) if message.starts_with(JSON_RPC_ERROR_PREFIX))
 }
 
 fn fail_all_waiters(waiters: &Waiters, message: &str) {

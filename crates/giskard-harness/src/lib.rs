@@ -759,6 +759,14 @@ pub trait AgentHarness: Send + Sync {
     /// Send additional text input to the exact acknowledged turn that is still active.
     ///
     /// `input_id` names the steer; the `UserMessage` that echoes it carries it (see the trait doc).
+    ///
+    /// Every call ends with exactly one outcome row carrying `input_id`, emitted on the thread's
+    /// stream before the call is answered, whatever happens to the agent (spec SO1–SO2): the echo,
+    /// in the turn that took the steer in, or a `UserMessage` with a `failure`, in the steered turn
+    /// (refused, interrupted, not taken in, withdrawn, or lost when the agent went away before
+    /// reporting it). A row for a turn that already ended is emitted all the same. `Ok` means the
+    /// row was the echo; `Err` means it was a failed row, and its message is the row's detail. The
+    /// server takes its outcome from the row alone (SO3).
     async fn steer_turn(
         &self,
         thread: &ThreadHandle,
