@@ -2254,7 +2254,7 @@ impl Supervisor {
         self.mapper.note_turn_model(model);
         self.mapper.note_prompt(prompt);
         self.mapper
-            .note_command(command_uuid, CommandKind::Prompt, input_id);
+            .note_command(command_uuid.clone(), CommandKind::Prompt, input_id);
         for output in outputs {
             if let MapperOutput::Event(event) = output {
                 self.append(event);
@@ -2274,6 +2274,8 @@ impl Supervisor {
             turn_id = %turn,
             pid = display_opt(self.pid),
             action = "start_turn",
+            %command_uuid,
+            input_id = display_opt(input_id),
             bytes = line.len(),
             "writing a user message"
         );

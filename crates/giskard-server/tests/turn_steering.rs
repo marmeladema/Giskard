@@ -22,6 +22,10 @@ struct SteeringScript {
     steer: Gate,
     steer_error: tokio::sync::Mutex<Option<HarnessError>>,
     interrupted: AtomicBool,
+    /// Emit a call's events (for a prompt, `turn_started` and its echo) before waiting on its
+    /// gate, so they are on their way while the harness has not answered, as a real adapter's
+    /// can be.
+    answers_late: bool,
 }
 
 impl SteeringScript {
@@ -31,6 +35,17 @@ impl SteeringScript {
             steer: Gate::open(),
             steer_error: tokio::sync::Mutex::new(None),
             interrupted: AtomicBool::new(false),
+            answers_late: false,
+        }
+    }
+
+    /// Events first, then hold each call open until released (`release_start`, `release_steer`).
+    fn answering_late() -> Self {
+        Self {
+            start: Gate::held(),
+            steer: Gate::held(),
+            answers_late: true,
+            ..Self::acknowledged()
         }
     }
 
@@ -65,11 +80,29 @@ impl Script for SteeringScript {
     }
 
     async fn start_turn(&self, _core: &FakeCore, call: &TurnCall) -> Result<(), HarnessError> {
-        self.start.pass().await;
+        if !self.answers_late {
+            self.start.pass().await;
+        }
         call.log.append(AgentEvent::TurnStarted {
             thread: call.thread,
             turn: call.turn,
         });
+        if self.answers_late {
+            call.log.append(AgentEvent::ItemCompleted {
+                thread: call.thread,
+                turn: call.turn,
+                item: Item {
+                    id: ItemId::new(),
+                    harness_item_id: format!("prompt_{}", call.turn),
+                    payload: ItemPayload::UserMessage {
+                        text: call.input.as_text().unwrap_or_default().to_owned(),
+                        input_id: call.input.input_id(),
+                    },
+                    created_at: chrono::Utc::now(),
+                },
+            });
+            self.start.pass().await;
+        }
         Ok(())
     }
 
@@ -77,7 +110,9 @@ impl Script for SteeringScript {
         if let Some(error) = self.steer_error.lock().await.clone() {
             return Err(error);
         }
-        self.steer.pass().await;
+        if !self.answers_late {
+            self.steer.pass().await;
+        }
         if self.interrupted.load(Ordering::SeqCst) {
             return Err(HarnessError::Protocol("steering was interrupted".into()));
         }
@@ -95,6 +130,9 @@ impl Script for SteeringScript {
                 created_at: chrono::Utc::now(),
             },
         });
+        if self.answers_late {
+            self.steer.pass().await;
+        }
         Ok(())
     }
 
@@ -819,10 +857,12 @@ fn echo_of(message: &ServerMessage, text: &str) -> Option<Option<InputId>> {
 
 /// A send and a steer are each answered, on the sending connection only, with the id the server
 /// minted, ahead of every event for that input; the id reaches the harness, the turn's
-/// `turn_started`, the echo, and the persisted turn (spec IN1, IN2).
+/// `turn_started`, both echoes, and the persisted turn (spec IN1, IN2). The fake emits each call's
+/// events before it answers and holds the call open, so a reply sent after the harness answered
+/// would reliably arrive behind them.
 #[tokio::test]
 async fn sends_and_steers_are_answered_with_their_input_id_ahead_of_their_events() {
-    let harness = FakeHarness::new(SteeringScript::acknowledged());
+    let harness = FakeHarness::new(SteeringScript::answering_late());
     let server = start_server(harness.clone()).await;
     let state = &server.state;
     let client = reqwest::Client::new();
@@ -844,13 +884,27 @@ async fn sends_and_steers_are_answered_with_their_input_id_ahead_of_their_events
         },
     )
     .await;
-    let seen = read_until(&mut sender, "the prompt's turn_started", is_turn_started).await;
+    // The harness call is still held open: everything below arrived before it answered.
+    let seen = read_until(&mut sender, "the prompt's echo", |message| {
+        echo_of(message, "original prompt").is_some()
+    })
+    .await;
     let [(request_id, prompt_id)] = &assigned(&seen)[..] else {
-        panic!("expected one input_assigned before turn_started, saw {seen:?}");
+        panic!("expected one input_assigned before the prompt's events, saw {seen:?}");
     };
     let prompt_id = *prompt_id;
     assert_eq!(request_id, "send-1");
-    assert_eq!(turn_started_input_id(seen.last().unwrap()), Some(prompt_id));
+    let reply_at = position(&seen, |m| matches!(m, ServerMessage::InputAssigned { .. }));
+    let started_at = position(&seen, is_turn_started);
+    assert!(
+        reply_at < started_at,
+        "the reply precedes turn_started: {seen:?}"
+    );
+    assert_eq!(turn_started_input_id(&seen[started_at]), Some(prompt_id));
+    assert_eq!(
+        echo_of(seen.last().unwrap(), "original prompt"),
+        Some(Some(prompt_id))
+    );
     let turn_id = wait_for_started_turn(&harness, thread_id).await;
     let submitted = harness
         .core
@@ -861,12 +915,12 @@ async fn sends_and_steers_are_answered_with_their_input_id_ahead_of_their_events
         .await;
     assert_eq!(submitted, prompt_id);
     // Another tab sees the turn and its id, never the reply.
-    let elsewhere = read_until(&mut other, "turn_started elsewhere", is_turn_started).await;
-    assert!(assigned(&elsewhere).is_empty());
-    assert_eq!(
-        turn_started_input_id(elsewhere.last().unwrap()),
-        Some(prompt_id)
-    );
+    let elsewhere = read_until(&mut other, "the prompt's echo elsewhere", |message| {
+        echo_of(message, "original prompt").is_some()
+    })
+    .await;
+    assert!(assigned(&elsewhere).is_empty(), "{elsewhere:?}");
+    harness.script.release_start();
     wait_for_acknowledged_turn_after(&mut sender, &seen, thread_id, turn_id).await;
 
     send(
@@ -889,7 +943,6 @@ async fn sends_and_steers_are_answered_with_their_input_id_ahead_of_their_events
     let steer_id = *steer_id;
     assert_eq!(request_id, "steer-1");
     assert_ne!(steer_id, prompt_id);
-    assert!(position(&seen, |m| matches!(m, ServerMessage::InputAssigned { .. })) < seen.len() - 1);
     assert_eq!(
         echo_of(seen.last().unwrap(), "steered follow-up"),
         Some(Some(steer_id))
@@ -902,6 +955,13 @@ async fn sends_and_steers_are_answered_with_their_input_id_ahead_of_their_events
         })
         .await;
     assert_eq!(steered, steer_id);
+    // The steer's reply stays off the other tab too.
+    let elsewhere = read_until(&mut other, "the steer's echo elsewhere", |message| {
+        echo_of(message, "steered follow-up").is_some()
+    })
+    .await;
+    assert!(assigned(&elsewhere).is_empty(), "{elsewhere:?}");
+    harness.script.release_steer();
 
     harness.core.complete_turn(thread_id, turn_id);
     wait_for_turn_completed(&mut sender, thread_id).await;
@@ -921,11 +981,19 @@ async fn sends_and_steers_are_answered_with_their_input_id_ahead_of_their_events
         tokio::task::yield_now().await;
     };
     assert_eq!(saved.user_input.input_id(), Some(prompt_id));
-    assert!(saved.items.iter().any(|item| item.payload
-        == ItemPayload::UserMessage {
-            text: "steered follow-up".into(),
-            input_id: Some(steer_id),
-        }));
+    for (text, input_id) in [
+        ("original prompt", prompt_id),
+        ("steered follow-up", steer_id),
+    ] {
+        assert!(
+            saved.items.iter().any(|item| item.payload
+                == ItemPayload::UserMessage {
+                    text: text.into(),
+                    input_id: Some(input_id),
+                }),
+            "the stored echo of {text:?} carries its id"
+        );
+    }
 }
 
 /// A send refused before the harness is asked gets an `error` carrying its `request_id` and no
