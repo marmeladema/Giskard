@@ -745,7 +745,9 @@ async fn flat_thread_with_a_persisted_turn(kind: LateKind) -> FlatThread {
     // The flat history this build cannot parse is still appended to, so wait on the file.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let data = tokio::fs::read_to_string(&flat_history).await.unwrap();
+        let data = tokio::fs::read_to_string(&flat_history)
+            .await
+            .unwrap_or_default();
         if data.contains(&turn.to_string()) {
             break;
         }
