@@ -190,9 +190,12 @@ test("a reconnect fails a send that never became a turn", async ({ page }) => {
   await page.locator("#input").fill(text);
   await page.locator("#sendBtn").click();
   await assign(page, "prompt");
+  await expect(page.locator("#stopBtn")).toBeVisible();
   await page.evaluate(() => { state.threadActiveTurn = false; });
   await deliver(page, { type: "history_delta", turns: [] });
   await expect(transcript.locator(".msg.user.failed", { hasText: text })).toHaveCount(1);
+  // Nothing is running any more: the composer does not wait for a turn.
+  await expect(page.locator("#stopBtn")).toBeHidden();
 });
 
 // Reconnect: a delta turn whose prompt is the pending send settled it while the socket was down. The
@@ -204,6 +207,7 @@ test("a reconnect delta naming the send leaves one confirmed row", async ({ page
   await page.locator("#input").fill(text);
   await page.locator("#sendBtn").click();
   const inputId = await assign(page, "prompt");
+  await expect(page.locator("#stopBtn")).toBeVisible();
   await page.evaluate(() => { state.threadActiveTurn = false; });
   await deliver(page, {
     type: "history_delta",
@@ -218,6 +222,8 @@ test("a reconnect delta naming the send leaves one confirmed row", async ({ page
   });
   await expect(transcript.locator(".msg.user", { hasText: text })).toHaveCount(1);
   await expect(transcript.locator(".msg.user.pending, .msg.user.failed")).toHaveCount(0);
+  // The send's turn is over, and no other is in view: the composer does not wait for one.
+  await expect(page.locator("#stopBtn")).toBeHidden();
 });
 
 // Reconnect: a steer whose turn completed in the delta without taking it in is failed, and the
@@ -274,4 +280,25 @@ test("a live snapshot naming the send keeps its row for the echo", async ({ page
   });
   await expect(transcript.locator(".msg.user", { hasText: text })).toHaveCount(1);
   await expect(transcript.locator(".msg.user.pending", { hasText: text })).toHaveCount(0);
+});
+
+// An attachment-only prompt echoes with no text of its own. Its echo still confirms the row by id,
+// so the row is neither left pending nor failed when its turn completes.
+test("an attachment-only send is confirmed by its echo", async ({ page }) => {
+  const transcript = await openIdleThread(page, "Start the thread.");
+  await page.locator("#attachmentInput").setInputFiles({
+    name: "pixel.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+      "base64",
+    ),
+  });
+  await expect(page.locator(".attachment-chip")).toHaveCount(1);
+  await page.locator("#sendBtn").click();
+
+  await expect(transcript.locator(".msg.agent", { hasText: SCRIPTED_REPLY })).toHaveCount(2);
+  await expect(page.locator("#stopBtn")).toBeHidden();
+  await expect(transcript.locator(".msg.user")).toHaveCount(2);
+  await expect(transcript.locator(".msg.user.pending, .msg.user.failed")).toHaveCount(0);
 });

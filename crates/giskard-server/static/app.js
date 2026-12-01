@@ -5004,7 +5004,7 @@ function renderHistoryDelta(msg) {
   const completedLiveTurn = !!(liveId && turns.some(turn => String(turn.id) === liveId));
   // Steer rows the delta fails sit in the live block the reconcile below removes; they are kept
   // aside and put back after the delta's turns, so the failure stays on screen.
-  const failedSteerRows = reconcilePendingInputsWithDelta(turns);
+  const { failedSteerRows, settledPrompt } = reconcilePendingInputsWithDelta(turns);
   failedSteerRows.forEach(row => row.remove());
   // A prompt still waiting for its `input_assigned` when the socket dropped has no id to look for
   // (§6 of the input-ids plan): it keeps the old rule, that any completed turn settled it.
@@ -5021,6 +5021,10 @@ function renderHistoryDelta(msg) {
   } else {
     state.pendingLiveSnapshotReconcile = !!liveId || !!pendingPromptInput();
   }
+  // `sendInput` marked a turn running. A prompt the delta settled or failed, with no live turn in
+  // view, leaves nothing running that this tab knows of; a live snapshot that follows turns it
+  // back on if another turn is.
+  if (settledPrompt && !liveId) setTurnActive(false);
 
   // Append completed-since turns. If the old live turn is still visible, insert the persisted turns
   // immediately before that live block so transcript chronology stays correct until the snapshot
@@ -5059,6 +5063,7 @@ function renderHistoryDelta(msg) {
 function reconcilePendingInputsWithDelta(turns) {
   dropDetachedPendingInputs();
   const failedSteerRows = [];
+  let settledPrompt = false;
   const promptIds = new Set();
   const echoedIds = new Set();
   const turnIds = new Set();
@@ -5078,14 +5083,16 @@ function reconcilePendingInputsWithDelta(turns) {
     if (settled) {
       state.pendingInputs.delete(entry.token);
       if (entry.element) entry.element.remove();
+      if (entry.kind === "prompt") settledPrompt = true;
     } else if (entry.kind === "prompt" ? state.threadActiveTurn === false
                                        : entry.turnId && turnIds.has(entry.turnId)) {
       failPendingInput(entry);
       if (entry.kind === "steer" && entry.element) failedSteerRows.push(entry.element);
+      if (entry.kind === "prompt") settledPrompt = true;
     }
   }
   updateComposerControls();
-  return failedSteerRows;
+  return { failedSteerRows, settledPrompt };
 }
 
 // Remove the in-flight turn's DOM on an incremental resync. Completed turns are immutable and stay
@@ -8940,6 +8947,10 @@ function appendStream(turnId, text, itemId, deltaType) {
 }
 function finalizeStreamedItem(item, turnId) {
   if (!item || !item.payload) return false;
+  // The echo of this tab's own send is confirmed by `addItem` (spec IN5), even with no text of its
+  // own: an attachment-only prompt echoes empty, and taken as invisible here its row would never
+  // be confirmed, then failed at `turn_completed` as a prompt the turn never echoed.
+  if (item.payload.kind === "user_message" && pendingInputById(item.payload.input_id)) return false;
   const key = scopedItemKey(turnId, item.id);
   const body = state.streamElsByItemId.get(key) ||
     state.commandBodyElsByItemId.get(key) ||
