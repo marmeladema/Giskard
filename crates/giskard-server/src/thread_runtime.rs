@@ -99,9 +99,8 @@ pub(crate) struct ThreadRuntimeSupport {
 /// - caches for persisted turns, cleared only with the entry:
 ///   `persisted_command_output_versions`;
 /// - `tasks`, which outlive turns because a command may finish after its turn persisted.
-/// - `steers`, which outlive their turn while the harness has not answered them (spec SP1): each
-///   leaves when its echo is applied (`apply_event_locked`), when the harness refuses it
-///   (`settle_steer_reply`), or, once accepted, at the end of a turn (`settle_completed_turn`).
+/// - `steers`, which outlive their turn while the harness has not reported them (spec SP1, SO3):
+///   each leaves when its outcome row is applied (`apply_event_locked`), and only then.
 ///
 /// A new per-item value that ends with the turn goes in `ItemOutputState`; a new per-turn
 /// value that has slot or sharing semantics goes in `CapturedDiffState`; anything that
@@ -283,17 +282,6 @@ impl ResolvedThreadRuntime {
     /// Records a steer before the harness is called (spec SP1); returns its sequence (RS1).
     pub(crate) fn record_steer(&self, steer: PendingSteer) -> u64 {
         self.support.record_steer(&self.authority, steer)
-    }
-
-    /// Settles a recorded steer's reply; returns it with the refusal's sequence when refused, for
-    /// publication.
-    pub(crate) fn settle_steer_reply(
-        &self,
-        input_id: InputId,
-        accepted: bool,
-    ) -> Option<(PendingSteer, u64)> {
-        self.support
-            .settle_steer_reply(&self.authority, input_id, accepted)
     }
 
     /// Reports whether the reconnect buffer contains an active turn.
@@ -1092,19 +1080,6 @@ impl ThreadRuntimeSupport {
         let entry = self.entry_or_create(authority);
         let mut entry = lock_unpoison(&entry, "thread runtime entry");
         let mut applied = self.apply_event_locked(thread_id, event, true, None, &mut entry);
-        // A steer the harness accepted is echoed before its turn ends, so one still here was
-        // dropped: Codex discards a queued steer when its turn is interrupted. The browser fails
-        // it at this `turn_completed`.
-        for steer in entry.steers.sweep_accepted() {
-            debug!(
-                %thread_id,
-                turn_id = display_opt(event.turn()),
-                steered_turn_id = %steer.turn_id,
-                input_id = %steer.input_id,
-                action = "steer_settled",
-                "accepted steer ended with its turn without an echo; no longer pending"
-            );
-        }
         match persisted_turn {
             None => {
                 // The forwarder settles a turn only after its history append (spec RS2).
@@ -1179,37 +1154,6 @@ impl ThreadRuntimeSupport {
         next_sequence()
     }
 
-    /// The harness answered a recorded steer. Refused, it leaves, and is returned with the
-    /// refusal's sequence so its failure can be published. Accepted, it stays until its echo or
-    /// the end of a turn, unless its turn already ended: an answer that late comes from a turn
-    /// that ended without its echo, as the turn-end sweep would have found it.
-    pub(crate) fn settle_steer_reply(
-        &self,
-        authority: &Arc<ThreadAuthority>,
-        input_id: InputId,
-        accepted: bool,
-    ) -> Option<(PendingSteer, u64)> {
-        let thread_id = authority.thread_id();
-        let entry = self.existing_entry(authority)?;
-        let mut entry = lock_unpoison(&entry, "thread runtime entry");
-        if !accepted {
-            let refused = entry.steers.remove(input_id)?;
-            return Some((refused, next_sequence()));
-        }
-        let steered_turn = entry.steers.accept(input_id)?;
-        if entry.gate.steerable_turn_id() != Some(steered_turn) {
-            entry.steers.remove(input_id);
-            debug!(
-                %thread_id,
-                steered_turn_id = %steered_turn,
-                %input_id,
-                action = "steer_settled",
-                "steer accepted after its turn ended without an echo; no longer pending"
-            );
-        }
-        None
-    }
-
     pub(crate) fn steerable_turn_id(&self, authority: &Arc<ThreadAuthority>) -> Option<TurnId> {
         let entry = self.existing_entry(authority)?;
         lock_unpoison(&entry, "thread runtime entry")
@@ -1243,17 +1187,6 @@ impl ThreadRuntimeSupport {
                 turn_id = display_opt(owner.acknowledged_turn),
                 elapsed_ms = owner.reserved_at.elapsed().as_millis(),
                 "released active thread runtime"
-            );
-        }
-        // The turn ended without a completion: an accepted steer it never echoed is dropped, as
-        // at a completion (spec SP1).
-        for steer in entry.steers.sweep_accepted() {
-            debug!(
-                %thread_id,
-                steered_turn_id = %steer.turn_id,
-                input_id = %steer.input_id,
-                action = "steer_settled",
-                "accepted steer ended with its released turn without an echo; no longer pending"
             );
         }
         self.refresh_overview(thread_id, &entry)

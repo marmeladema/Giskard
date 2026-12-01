@@ -293,14 +293,18 @@ sends its `HistoryDelta`, then its `LiveTurnSnapshot` if a turn is running, then
 hold every event of the thread numbered through `through`: a client applies the live events it
 received during the bootstrap only above it, and drops later ones at or below it (spec RS1–RS3).
 
-Steers the harness has neither echoed nor refused are the server's to tell (spec SP1–SP4). Once a
-`SteerInput` passes its checks, the server records it and sends
-`SteerPending { thread_id, sequence, steer }` to every subscriber of the thread, after the sender's
-`InputAssigned`; `steer` is `{ input_id, turn_id, text, request_id }`, the `request_id` being the
-sending frame's token. A refusal sends `SteerFailed { thread_id, sequence, input_id, turn_id }` to
-every subscriber, besides the sender's `Error`. A steer stops being pending at its echo, at a
-refusal, or, once the harness accepted it, when its turn ends without its echo. A bootstrap's
-`BootstrapComplete` lists the steers still pending in `steers`, read with its live snapshot.
+Steers the harness has not yet reported on are the server's to list, and every steer's outcome is a
+row of its turn (spec SP1–SP4, SO1–SO4). Once a `SteerInput` passes its checks, the server records
+it and sends `SteerPending { thread_id, sequence, steer }` to every subscriber of the thread, after
+the sender's `InputAssigned`; `steer` is `{ input_id, turn_id, text, request_id }`, the `request_id`
+being the sending frame's token. The adapter then reports the steer as one `user_message` item
+carrying its `input_id`: the echo, or a failed row with `failure: { reason, detail? }`, `reason` one
+of `refused`, `interrupted`, `not_taken_in`, `withdrawn`, `lost`. The steer stops being pending when
+that row is applied, and nothing else settles it. The sender's `Error` says whether the steer was
+recorded: `turn_steer_failed` only for a recorded steer the harness answered with an error, whose
+failed row settles it; any other code is a steer refused before it was recorded, which has no row. A
+bootstrap's `BootstrapComplete` lists the steers still pending in `steers`, read with its live
+snapshot.
 
 `GET /api/projects/{id}/threads/{thread_id}/history` returns completed turns oldest-first as
 `{ thread_id, turns, has_more }`. `before=<TurnId>` selects the page immediately before that turn;

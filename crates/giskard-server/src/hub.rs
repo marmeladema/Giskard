@@ -6,7 +6,7 @@ use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, warn};
 
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{InputId, ProjectId, ThreadId, TurnId};
+use giskard_core::ids::{InputId, ProjectId, ThreadId};
 use giskard_core::user_input::UserInput;
 use giskard_proto::{
     ErrorInfo, PendingSteer, RunningTask, ServerMessage, ThreadDeletionProgress,
@@ -51,12 +51,6 @@ pub enum Outbound {
     /// A steer recorded for the harness, shown pending in every tab (spec SP2), with the sequence
     /// it took when recorded (RS1).
     SteerPending { sequence: u64, steer: PendingSteer },
-    /// A recorded steer the harness refused (spec SP2), with the sequence the refusal took.
-    SteerFailed {
-        sequence: u64,
-        input_id: InputId,
-        turn_id: TurnId,
-    },
 }
 
 pub type ClientId = usize;
@@ -377,22 +371,6 @@ impl Hub {
                 )
                 .await;
             }
-            Outbound::SteerFailed {
-                sequence,
-                input_id,
-                turn_id,
-            } => {
-                self.send_ordered(
-                    thread_id,
-                    ServerMessage::SteerFailed {
-                        thread_id,
-                        sequence,
-                        input_id,
-                        turn_id,
-                    },
-                )
-                .await;
-            }
         }
     }
 
@@ -430,7 +408,6 @@ fn server_message_kind(msg: &ServerMessage) -> &'static str {
         ServerMessage::InputAssigned { .. } => "input_assigned",
         ServerMessage::BootstrapComplete { .. } => "bootstrap_complete",
         ServerMessage::SteerPending { .. } => "steer_pending",
-        ServerMessage::SteerFailed { .. } => "steer_failed",
         ServerMessage::ThreadCatalogChanged => "thread_catalog_changed",
         ServerMessage::ThreadDeletionProgress(_) => "thread_deletion_progress",
         ServerMessage::HistoryDelta { .. } => "history_delta",

@@ -32,7 +32,7 @@ use giskard_core::event::AgentEvent;
 use giskard_core::ids::{ApprovalId, InputId, ItemId, ThreadId, TurnId};
 use giskard_core::item::{
     FileChangeEntry, FileChangeKind, Item, ItemDelta, ItemKind, ItemPayload, ItemStart,
-    SubagentAction, SubagentLink, SubagentStatus,
+    SteerFailure, SteerFailureReason, SubagentAction, SubagentLink, SubagentStatus,
 };
 use giskard_core::token::TokenUsage;
 use giskard_core::turn::{TurnOverrides, TurnStatus, TurnStatusKind};
@@ -115,6 +115,15 @@ const SCRIPTED_REASONING_DETAIL: &str = "Then answering with the deterministic s
 /// text is echoed as a same-turn user-message item before the deterministic reply and completion.
 const SCRIPTED_STEERING_TRIGGER: &str = "Hold this turn open for scripted steering.";
 const SCRIPTED_STEERING_REPLY: &str = "Scripted steering accepted on the active turn.";
+/// A steer with this text is refused, with its `refused` row, as an adapter refuses one; the turn
+/// stays steerable. Mirrored in `tests/e2e/tests/helpers.ts`.
+const SCRIPTED_REFUSED_STEER: &str = "Refuse this steer.";
+/// A steer with this text is held a moment, then its turn ends without it, as Codex's does when a
+/// turn ends with the steer still queued: a `not_taken_in` row, then the turn's completion. Long
+/// enough for a test to reconnect or reload while the steer is pending. Mirrored in
+/// `tests/e2e/tests/helpers.ts`.
+const SCRIPTED_DROPPED_STEER: &str = "Drop this steer.";
+const SCRIPTED_DROPPED_STEER_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Streams and completes the canned reply, then starts a reasoning note, streams
 /// `SCRIPTED_REASONING_DETAIL` into it word by word, and holds the turn open with the note
 /// unfinished, so browser tests can reload mid-stream and check the coalesced live snapshot.
@@ -1011,30 +1020,86 @@ impl AgentHarness for ScriptedHarness {
             return Err(HarnessError::ThreadNotFound(thread.thread));
         };
         let mut active_steering_turns = self.active_steering_turns.lock().await;
-        if active_steering_turns.get(&thread.thread) != Some(&expected_turn) {
-            return Err(HarnessError::Protocol(format!(
-                "scripted thread {} is not waiting for steering on turn {expected_turn}",
-                thread.thread
-            )));
+        let waiting = active_steering_turns.get(&thread.thread) == Some(&expected_turn);
+        if !waiting || text == SCRIPTED_REFUSED_STEER {
+            let message = if waiting {
+                "scripted refusal of this steer".to_owned()
+            } else {
+                format!(
+                    "scripted thread {} is not waiting for steering on turn {expected_turn}",
+                    thread.thread
+                )
+            };
+            // Every steer ends with its outcome row, ahead of the answer (spec SO1–SO2).
+            let _ = sender.append(AgentEvent::ItemCompleted {
+                thread: thread.thread,
+                turn: expected_turn,
+                item: Item {
+                    id: ItemId::new(),
+                    harness_item_id: format!("scripted_steering_refused_{input_id}"),
+                    payload: ItemPayload::UserMessage {
+                        text,
+                        input_id: Some(input_id),
+                        failure: Some(SteerFailure::new(
+                            SteerFailureReason::Refused,
+                            Some(message.clone()),
+                        )),
+                    },
+                    created_at: chrono::Utc::now(),
+                },
+            });
+            return Err(HarnessError::Protocol(message));
         }
         active_steering_turns.remove(&thread.thread);
         drop(active_steering_turns);
 
         let thread_id = thread.thread;
-        tokio::spawn(async move {
+        if text == SCRIPTED_DROPPED_STEER {
+            tokio::time::sleep(SCRIPTED_DROPPED_STEER_DELAY).await;
+            // Its row first, an item of the turn, then the turn's end (spec SO2).
             let _ = sender.append(AgentEvent::ItemCompleted {
                 thread: thread_id,
                 turn: expected_turn,
                 item: Item {
                     id: ItemId::new(),
-                    harness_item_id: format!("scripted_steering_user_{expected_turn}"),
+                    harness_item_id: format!("scripted_steering_dropped_{input_id}"),
                     payload: ItemPayload::UserMessage {
                         text,
                         input_id: Some(input_id),
+                        failure: Some(SteerFailure::new(SteerFailureReason::NotTakenIn, None)),
                     },
                     created_at: chrono::Utc::now(),
                 },
             });
+            let _ = sender.append(AgentEvent::TurnCompleted {
+                thread: thread_id,
+                turn: expected_turn,
+                usage: TokenUsage::new(24, 7),
+                status: TurnStatus {
+                    kind: TurnStatusKind::Completed,
+                    message: None,
+                },
+            });
+            return Err(HarnessError::Protocol(format!(
+                "turn {expected_turn} ended before it took the scripted steer in"
+            )));
+        }
+        // The echo before the answer (spec SO2); the reply and the completion follow.
+        let _ = sender.append(AgentEvent::ItemCompleted {
+            thread: thread_id,
+            turn: expected_turn,
+            item: Item {
+                id: ItemId::new(),
+                harness_item_id: format!("scripted_steering_user_{expected_turn}"),
+                payload: ItemPayload::UserMessage {
+                    text,
+                    input_id: Some(input_id),
+                    failure: None,
+                },
+                created_at: chrono::Utc::now(),
+            },
+        });
+        tokio::spawn(async move {
             tokio::task::yield_now().await;
             let _ = sender.append(AgentEvent::ItemCompleted {
                 thread: thread_id,
@@ -1246,6 +1311,7 @@ fn start_scripted_turn(
             payload: ItemPayload::UserMessage {
                 text: prompt.text.clone(),
                 input_id: prompt.input_id,
+                failure: None,
             },
             created_at: chrono::Utc::now(),
         },
@@ -1614,6 +1680,7 @@ mod scripted_harness_tests {
             ItemPayload::UserMessage {
                 text: "fix the bug".into(),
                 input_id: Some(input_id),
+                failure: None,
             }
         );
     }

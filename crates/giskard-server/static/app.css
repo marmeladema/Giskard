@@ -858,6 +858,7 @@
   .kv b { color:var(--muted); font-weight:500; }
   .msg.pending { opacity:.7; }
   .msg.failed { border:1px solid #f85149; }
+  .steer-failure { margin-top:6px; font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
   .msg.selected { box-shadow:inset 3px 0 0 var(--accent); }
   .msg.cmd.state-running, .msg.running-command,
   .msg.tool.state-running, .msg.running-tool { border-color:#d29922; }

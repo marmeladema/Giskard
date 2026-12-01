@@ -255,6 +255,16 @@ fn is_terminal_command_completion(event: &AgentEvent) -> bool {
         .unwrap_or(false)
 }
 
+/// A steer's outcome row (spec SO1): a `UserMessage` carrying the input id of input Giskard sent,
+/// delivered or failed.
+fn is_steer_outcome_row(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::ItemCompleted { item, .. }
+            if matches!(&item.payload, ItemPayload::UserMessage { input_id: Some(_), .. })
+    )
+}
+
 /// A sub-agent's outcome row: a completed `Activity` that carries the sub-agent's link.
 fn is_subagent_outcome(event: &AgentEvent) -> bool {
     matches!(
@@ -1575,7 +1585,7 @@ impl ThreadEventForwarder {
         // path, not the command and tool branches below. It still writes the store and reaches
         // clients, so, as `prepare_output` and the runtime application do for a completion, a
         // forwarder whose runtime authority was replaced stops here.
-        if is_subagent_outcome(&event) {
+        if is_subagent_outcome(&event) || is_steer_outcome_row(&event) {
             let runtime = &self.services.runtime;
             let current = runtime
                 .event_application_permit(&self.authority)
@@ -1583,7 +1593,11 @@ impl ThreadEventForwarder {
             if !current {
                 return ForwarderControl::Exit(ForwarderExitReason::RuntimeAuthorityReplaced);
             }
-            self.apply_late_subagent_outcome(event).await;
+            if is_steer_outcome_row(&event) {
+                self.apply_late_steer_outcome(event).await;
+            } else {
+                self.apply_late_subagent_outcome(event).await;
+            }
             return ForwarderControl::Continue;
         }
         let thread_id = self.thread_id();
@@ -1797,6 +1811,87 @@ impl ThreadEventForwarder {
             }
         }
         ForwarderControl::Continue
+    }
+
+    /// A steer's outcome row for a turn already saved: a failed row an adapter emits once the turn
+    /// it steered has ended (spec SO1). It is amended into that turn, applied to the runtime so the
+    /// pending list drops the steer, and published unnumbered, since no snapshot holds it (RS1).
+    async fn apply_late_steer_outcome(&mut self, event: AgentEvent) {
+        let thread_id = self.thread_id();
+        let project_id = self.binding.project_id;
+        let AgentEvent::ItemCompleted { turn, item, .. } = &event else {
+            return;
+        };
+        let ItemPayload::UserMessage {
+            input_id: Some(input_id),
+            failure,
+            ..
+        } = &item.payload
+        else {
+            return;
+        };
+        let (turn, item_id, input_id) = (*turn, item.id, *input_id);
+        let failure = failure.as_ref().map(|failure| failure.reason);
+        match self
+            .services
+            .thread_metadata
+            .amend_turn_item(project_id, thread_id, turn, item)
+            .await
+        {
+            Ok(AmendOutcome::Amended) => info!(
+                %project_id,
+                %thread_id,
+                %turn,
+                %item_id,
+                %input_id,
+                failure = ?failure,
+                action = "amend_turn_item",
+                kind = "steer_outcome",
+                "amended a persisted turn with a steer's outcome"
+            ),
+            Ok(AmendOutcome::Unsupported) => warn!(
+                %project_id,
+                %thread_id,
+                %turn,
+                %item_id,
+                %input_id,
+                action = "amend_turn_item",
+                kind = "steer_outcome",
+                "a steer's outcome is shown but not persisted: the thread has no per-turn payload"
+            ),
+            Err(error) => error!(
+                %project_id,
+                %thread_id,
+                %turn,
+                %item_id,
+                %input_id,
+                action = "amend_turn_item",
+                kind = "steer_outcome",
+                %error,
+                "failed to amend a persisted turn with a steer's outcome"
+            ),
+        }
+        let applied = self
+            .services
+            .runtime
+            .apply_event(&self.authority, &event, false);
+        self.services
+            .hub
+            .publish(thread_id, Outbound::RuntimeEffects(applied))
+            .await;
+        self.services
+            .hub
+            .publish(
+                thread_id,
+                Outbound::Transcript {
+                    event: Box::new(event),
+                    user_input: None,
+                    command_output: None,
+                    input_id: None,
+                    sequence: None,
+                },
+            )
+            .await;
     }
 
     /// A backgrounded sub-agent outlives its delegating turn, so its outcome row (the `Activity`
@@ -7084,6 +7179,7 @@ mod tests {
                     payload: ItemPayload::UserMessage {
                         text: input.into(),
                         input_id: None,
+                        failure: None,
                     },
                     created_at: now,
                 },

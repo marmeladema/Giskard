@@ -24,7 +24,8 @@ use giskard_core::event::AgentEvent;
 use giskard_core::ids::{ApprovalId, InputId, ItemId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::item::{
     CommandExecutionStart, FileChangeEntry, FileChangeKind, Item, ItemDelta, ItemKind, ItemPayload,
-    ItemStart, SubagentAction, SubagentLink, SubagentStatus, ToolCallStart, command_description,
+    ItemStart, SteerFailure, SteerFailureReason, SubagentAction, SubagentLink, SubagentStatus,
+    ToolCallStart, command_description,
 };
 use giskard_core::model::ModelRef;
 use giskard_core::server_request::ServerRequest;
@@ -205,6 +206,24 @@ impl SteerOutcome {
                     .into(),
             )),
         }
+    }
+
+    /// What a failed row says for an outcome that will not reach the model; `None` when it did.
+    pub fn failure(&self) -> Option<SteerFailure> {
+        let (reason, detail) = match self {
+            SteerOutcome::TakenIn { .. } | SteerOutcome::NextTurn { .. } => return None,
+            SteerOutcome::Withdrawn(WithdrawReason::Stop) => {
+                (SteerFailureReason::Interrupted, None)
+            }
+            SteerOutcome::Withdrawn(WithdrawReason::Backstop) => {
+                (SteerFailureReason::Withdrawn, None)
+            }
+            SteerOutcome::Dropped { state } => {
+                (SteerFailureReason::NotTakenIn, Some(state.clone()))
+            }
+            SteerOutcome::Unknown => (SteerFailureReason::Lost, None),
+        };
+        Some(SteerFailure::new(reason, detail))
     }
 
     fn as_str(&self) -> &'static str {
@@ -4350,6 +4369,7 @@ impl ClaudeMapper {
             return;
         }
         steer.settled = true;
+        let (text, input_id) = (steer.text.clone(), steer.input_id);
         if matches!(
             outcome,
             SteerOutcome::Withdrawn(_) | SteerOutcome::Dropped { .. }
@@ -4364,11 +4384,40 @@ impl ClaudeMapper {
                 "the steering input will not reach the model"
             );
         }
+        // A steer that will not reach the model ends as a failed row of the turn it steered,
+        // ahead of its answer (spec SO1–SO2). One taken in already has its echo.
+        if let Some(failure) = outcome.failure() {
+            out.push(self.event(self.failed_steer_row(steered_turn, input_id, &text, failure)));
+        }
         out.push(MapperOutput::SteerSettled {
             command_uuid: command_uuid.to_owned(),
             steered_turn,
             outcome,
         });
+    }
+
+    /// The row of a steer that never reached the model, in the turn it steered (spec SO1).
+    pub fn failed_steer_row(
+        &self,
+        turn: TurnId,
+        input_id: InputId,
+        text: &str,
+        failure: SteerFailure,
+    ) -> AgentEvent {
+        AgentEvent::ItemCompleted {
+            thread: self.thread,
+            turn,
+            item: Item {
+                id: ItemId::new(),
+                harness_item_id: format!("user:{turn}:steer:{input_id}:failed"),
+                payload: ItemPayload::UserMessage {
+                    text: text.to_owned(),
+                    input_id: Some(input_id),
+                    failure: Some(failure),
+                },
+                created_at: Utc::now(),
+            },
+        }
     }
 
     /// Forget a steer once it is settled and its lifecycle has ended.
@@ -4592,7 +4641,11 @@ impl ClaudeMapper {
             item: Item {
                 id,
                 harness_item_id,
-                payload: ItemPayload::UserMessage { text, input_id },
+                payload: ItemPayload::UserMessage {
+                    text,
+                    input_id,
+                    failure: None,
+                },
                 created_at: Utc::now(),
             },
         }));
@@ -6946,7 +6999,8 @@ mod tests {
             messages[0].payload,
             ItemPayload::UserMessage {
                 text: sent_texts("text-turn").remove(0),
-                input_id: None
+                input_id: None,
+                failure: None,
             }
         );
         let started = all
@@ -7044,7 +7098,8 @@ mod tests {
             messages,
             [ItemPayload::UserMessage {
                 text: "pong?".into(),
-                input_id: None
+                input_id: None,
+                failure: None,
             }]
         );
         logs_assert(lines_with(
@@ -7079,7 +7134,8 @@ mod tests {
                     messages[0].payload,
                     ItemPayload::UserMessage {
                         text: sent.clone(),
-                        input_id: None
+                        input_id: None,
+                        failure: None,
                     }
                 );
             }
@@ -8296,7 +8352,8 @@ mod tests {
             items[0].payload,
             ItemPayload::UserMessage {
                 text: DELEGATION_PROMPT.into(),
-                input_id: None
+                input_id: None,
+                failure: None,
             }
         );
         assert!(items[0].harness_item_id.starts_with("user:"));
@@ -8433,7 +8490,8 @@ mod tests {
             items[0].payload,
             ItemPayload::UserMessage {
                 text: FORKED_SKILL_PROMPT.into(),
-                input_id: None
+                input_id: None,
+                failure: None,
             }
         );
         assert!(items.iter().any(|item| matches!(
@@ -8939,7 +8997,8 @@ mod tests {
             completed_items(child_outputs)[0].payload,
             ItemPayload::UserMessage {
                 text: prompt,
-                input_id: None
+                input_id: None,
+                failure: None,
             }
         );
     }
@@ -8977,7 +9036,8 @@ mod tests {
                 items[0].payload,
                 ItemPayload::UserMessage {
                     text: prompt,
-                    input_id: None
+                    input_id: None,
+                    failure: None,
                 },
                 "{name}"
             );
@@ -9625,6 +9685,8 @@ mod tests {
             };
             let id = &item.harness_item_id;
             if let Some((_, uuid)) = id.split_once(":steer:") {
+                // A failed row's id ends `:failed`; it carries the steer's id all the same.
+                let uuid = uuid.trim_end_matches(":failed");
                 assert_eq!(*input_id, Some(recorded_input_id(uuid)), "{id}");
             } else if id.ends_with(":sent") {
                 let sent = prompt_ids.get(turn).copied();
@@ -9758,7 +9820,9 @@ mod tests {
             .into_iter()
             .filter_map(|event| match event {
                 AgentEvent::ItemCompleted { item, .. } => match &item.payload {
-                    ItemPayload::UserMessage { text, input_id } => Some((text.clone(), *input_id)),
+                    ItemPayload::UserMessage { text, input_id, .. } => {
+                        Some((text.clone(), *input_id))
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -10022,6 +10086,7 @@ mod tests {
     }
 
     /// The `(turn, text)` of each steer `UserMessage`, in emission order.
+    /// The steers' delivered echoes: a failed row is not one (spec SO1).
     fn steer_messages(outputs: &[MapperOutput]) -> Vec<(TurnId, String)> {
         events(outputs)
             .into_iter()
@@ -10030,10 +10095,31 @@ mod tests {
                     if item.harness_item_id.contains(":steer:") =>
                 {
                     match &item.payload {
-                        ItemPayload::UserMessage { text, .. } => Some((*turn, text.clone())),
+                        ItemPayload::UserMessage {
+                            text,
+                            failure: None,
+                            ..
+                        } => Some((*turn, text.clone())),
                         _ => None,
                     }
                 }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The steers' failed rows, as (turn, reason), in order (spec SO1).
+    fn failed_steers(outputs: &[MapperOutput]) -> Vec<(TurnId, SteerFailureReason)> {
+        events(outputs)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::ItemCompleted { turn, item, .. } => match &item.payload {
+                    ItemPayload::UserMessage {
+                        failure: Some(failure),
+                        ..
+                    } => Some((*turn, failure.reason)),
+                    _ => None,
+                },
                 _ => None,
             })
             .collect()
@@ -10461,6 +10547,14 @@ mod tests {
         mapper.map_line(&steer_line("s-1", "cancelled"));
         let outputs = mapper.map_line(&result_line(&["other"]));
         assert!(steer_messages(&outputs).is_empty());
+        // Dropped: a failed row of the turn it steered, ahead of its answer.
+        assert_eq!(
+            failed_steers(&outputs)
+                .into_iter()
+                .map(|(_, reason)| reason)
+                .collect::<Vec<_>>(),
+            vec![SteerFailureReason::NotTakenIn]
+        );
         assert_eq!(
             settled(&outputs),
             vec![(
@@ -10547,6 +10641,11 @@ mod tests {
         let outputs = mapper.child_exited("signal: 9");
         let outcomes = settled(&outputs);
         assert_eq!(outcomes, vec![("s-1".to_owned(), SteerOutcome::Unknown)]);
+        // Its fate unknown: a `lost` row of the turn it steered, ahead of its answer (spec SO1).
+        assert_eq!(
+            failed_steers(&outputs),
+            vec![(turn, SteerFailureReason::Lost)]
+        );
         let error = outcomes[0].1.clone().into_result(turn).unwrap_err();
         assert!(
             matches!(&error, HarnessError::Transport(message) if message.contains("may have reached the model")),

@@ -112,7 +112,8 @@ where
             tokio::select! {
                 biased;
                 _ = wait_for_shutdown_request(&mut self.receivers.shutdown) => {
-                    self.fail_pending_steers("Codex harness shut down before turn steering completed");
+                    self.fail_pending_steers("Codex harness shut down before turn steering completed")
+                        .await;
                     cleanup_all_active_turn_uploads(&mut self.client, &mut self.active_turns).await;
                     shutdown_codex_transport(self.client, &self.workspace_root).await;
                     self.worker_queue.close();
@@ -127,6 +128,9 @@ where
                             self.handle_server_message(msg).await;
                         }
                         Ok(None) => {
+                            // Before the turns end, so each steer's row is an item of its turn.
+                            self.fail_pending_steers("Codex stopped before reporting the steering input")
+                                .await;
                             cleanup_all_active_turn_uploads(&mut self.client, &mut self.active_turns).await;
                             emit_incomplete_active_turns(
                                 &self.senders,
@@ -169,6 +173,8 @@ where
                                     workspace_root = %self.workspace_root.display(),
                                     "Codex stream failed before all active turns completed"
                                 );
+                                self.fail_pending_steers("Codex stopped before reporting the steering input")
+                                    .await;
                                 cleanup_all_active_turn_uploads(&mut self.client, &mut self.active_turns).await;
                                 emit_incomplete_active_turns(
                                     &self.senders,
@@ -182,9 +188,9 @@ where
                         }
                     }
                 }
-                completed = poll_pending_steer(&mut self.pending_steers), if !self.pending_steers.is_empty() => {
-                    let (index, result) = completed;
-                    self.finish_pending_steer(index, result);
+                answered = poll_pending_steer(&mut self.pending_steers), if self.pending_steers.iter().any(|pending| pending.request.is_some()) => {
+                    let (index, result) = answered;
+                    self.on_steer_answer(index, result).await;
                 }
                 queued = self.receivers.commands.recv() => {
                     let queued = match queued {
@@ -215,7 +221,8 @@ where
                 }
             }
         }
-        self.fail_pending_steers("Codex worker stopped before turn steering completed");
+        self.fail_pending_steers("Codex worker stopped before turn steering completed")
+            .await;
         self.worker_queue.close();
         self.discoveries.close();
         self.receivers.done.send_replace(true);
@@ -474,7 +481,22 @@ where
                             })
                             .flatten()
                     });
+                    // A steer's outcome row comes before its turn's completion, so it is an item of
+                    // the turn; a steer's echo settles it once broadcast (spec SO1–SO2).
+                    if let AgentEvent::TurnCompleted { turn, status, .. } = &event {
+                        let reason = if status.kind == TurnStatusKind::Interrupted {
+                            SteerFailureReason::Interrupted
+                        } else {
+                            SteerFailureReason::NotTakenIn
+                        };
+                        self.fail_steers_of_turn(thread, *turn, reason, status.message.clone())
+                            .await;
+                    }
+                    let echoed_steer = delivered_input_id(&event);
                     let _ = broadcast_event(&self.senders, thread, || event).await;
+                    if let Some(input_id) = echoed_steer {
+                        self.settle_echoed_steer(thread, input_id);
+                    }
                     if let Some(turn) = completed_active_turn {
                         cleanup_active_turn_upload(
                             &mut self.client,
@@ -490,17 +512,26 @@ where
                             remaining_active_turns = self.active_turns.len(),
                             "Codex turn completion observed"
                         );
-                    } else if let Some((turn, message)) = fatal_completion
-                        && emit_fatal_turn_completion(&self.senders, thread, turn, message).await
-                    {
-                        cleanup_active_turn_upload(
-                            &mut self.client,
-                            &mut self.active_turns,
-                            thread,
-                        )
-                        .await;
-                        self.active_turns.remove(&thread);
-                        self.mapper.clear_active_turn(thread);
+                    } else if let Some((turn, message)) = fatal_completion {
+                        if let Some(turn) = turn {
+                            self.fail_steers_of_turn(
+                                thread,
+                                turn,
+                                SteerFailureReason::NotTakenIn,
+                                Some(message.clone()),
+                            )
+                            .await;
+                        }
+                        if emit_fatal_turn_completion(&self.senders, thread, turn, message).await {
+                            cleanup_active_turn_upload(
+                                &mut self.client,
+                                &mut self.active_turns,
+                                thread,
+                            )
+                            .await;
+                            self.active_turns.remove(&thread);
+                            self.mapper.clear_active_turn(thread);
+                        }
                     }
                 } else if let Some(message) = mapping::fatal_turn_error(&notif) {
                     let (harness_thread_id, native_turn_id) = match &notif {
@@ -545,8 +576,155 @@ impl<C> CodexInstance<C>
 where
     C: CodexTransport,
 {
-    fn finish_pending_steer(&mut self, index: usize, result: Result<(), HarnessError>) {
+    /// Codex answered a steer's `turn/steer` (spec SO2). Queued, the steer waits for its echo or
+    /// its turn's end; refused, it gets its `refused` row and is answered; an unclear answer is
+    /// logged and the steer waits as a queued one does, since Codex may have queued it.
+    async fn on_steer_answer(&mut self, index: usize, answer: SteerAnswer) {
+        let refused = {
+            let Some(pending) = self.pending_steers.get_mut(index) else {
+                return;
+            };
+            if !pending.token_finished {
+                pending.token_finished = true;
+                self.worker_queue.mark_finished(pending.token);
+            }
+            match answer {
+                SteerAnswer::Queued => {
+                    debug!(
+                        thread_id = %pending.thread.thread,
+                        harness_thread_id = %pending.thread.harness_thread_id,
+                        turn_id = %pending.expected_turn,
+                        input_id = %pending.input_id,
+                        native_turn_id = %pending.native_turn_id,
+                        elapsed_ms = pending.started_at.elapsed().as_millis(),
+                        "Codex queued the steering input; waiting for its echo or its turn's end"
+                    );
+                    None
+                }
+                SteerAnswer::Unclear(error) => {
+                    warn!(
+                        action = "steer_turn",
+                        method = codex_codes::protocol::methods::TURN_STEER,
+                        thread_id = %pending.thread.thread,
+                        harness_thread_id = %pending.thread.harness_thread_id,
+                        turn_id = %pending.expected_turn,
+                        input_id = %pending.input_id,
+                        native_turn_id = %pending.native_turn_id,
+                        error = %error,
+                        elapsed_ms = pending.started_at.elapsed().as_millis(),
+                        "Codex's answer to the steering input is unclear; waiting for its echo or its turn's end"
+                    );
+                    None
+                }
+                SteerAnswer::Refused(error) => {
+                    warn!(
+                        action = "steer_turn",
+                        method = codex_codes::protocol::methods::TURN_STEER,
+                        thread_id = %pending.thread.thread,
+                        harness_thread_id = %pending.thread.harness_thread_id,
+                        turn_id = %pending.expected_turn,
+                        input_id = %pending.input_id,
+                        native_turn_id = %pending.native_turn_id,
+                        error = %error,
+                        elapsed_ms = pending.started_at.elapsed().as_millis(),
+                        "Codex refused the steering input"
+                    );
+                    Some((
+                        pending.thread.thread,
+                        pending.expected_turn,
+                        pending.input_id,
+                        pending.text.clone(),
+                        error,
+                    ))
+                }
+            }
+        };
+        if let Some((thread, turn, input_id, text, error)) = refused {
+            self.refuse_steer(thread, turn, input_id, &text, &error)
+                .await;
+            if let Some(index) = self
+                .pending_steers
+                .iter()
+                .position(|pending| pending.input_id == input_id)
+            {
+                self.settle_steer(index, Err(error));
+            }
+        }
+    }
+
+    /// Emit a refused steer's row (spec SO1). Borrows only the senders: `&self` would hold the
+    /// pending steers' request futures, which are not `Sync`, across the await.
+    fn refuse_steer(
+        &self,
+        thread: ThreadId,
+        turn: TurnId,
+        input_id: InputId,
+        text: &str,
+        error: &HarnessError,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let senders = self.senders.clone();
+        let text = text.to_owned();
+        let failure = SteerFailure::new(SteerFailureReason::Refused, Some(error.to_string()));
+        async move {
+            emit_failed_steer_row(&senders, thread, turn, input_id, &text, failure).await;
+        }
+    }
+
+    /// The steer's echo was broadcast: it reached the agent.
+    fn settle_echoed_steer(&mut self, thread: ThreadId, input_id: InputId) {
+        if let Some(index) = self
+            .pending_steers
+            .iter()
+            .position(|pending| pending.thread.thread == thread && pending.input_id == input_id)
+        {
+            self.settle_steer(index, Ok(()));
+        }
+    }
+
+    /// The steered turn ended and the steers still waiting were not echoed: emit their rows,
+    /// before the turn's completion is broadcast, and answer them.
+    async fn fail_steers_of_turn(
+        &mut self,
+        thread: ThreadId,
+        turn: TurnId,
+        reason: SteerFailureReason,
+        detail: Option<String>,
+    ) {
+        while let Some((input_id, text)) = self.next_steer_of_turn(thread, turn) {
+            let failure = SteerFailure::new(reason, detail.clone());
+            emit_failed_steer_row(&self.senders, thread, turn, input_id, &text, failure).await;
+            let Some(index) = self
+                .pending_steers
+                .iter()
+                .position(|pending| pending.input_id == input_id)
+            else {
+                break;
+            };
+            let message = match reason {
+                SteerFailureReason::Interrupted => {
+                    format!("turn {turn} was stopped before Codex took the steering input")
+                }
+                _ => format!("turn {turn} ended before Codex took the steering input"),
+            };
+            self.settle_steer(index, Err(HarnessError::Protocol(message)));
+        }
+    }
+
+    /// The next steer still waiting on `turn`, as owned values: no borrow of the pending steers,
+    /// whose request futures are not `Sync`, may live across the awaits that follow.
+    fn next_steer_of_turn(&self, thread: ThreadId, turn: TurnId) -> Option<(InputId, String)> {
+        self.pending_steers
+            .iter()
+            .find(|pending| pending.thread.thread == thread && pending.expected_turn == turn)
+            .map(|pending| (pending.input_id, pending.text.clone()))
+    }
+
+    /// Answer a steer whose outcome is known, its row already emitted, and forget it.
+    fn settle_steer(&mut self, index: usize, result: Result<(), HarnessError>) {
         let pending = self.pending_steers.swap_remove(index);
+        if !pending.token_finished {
+            self.worker_queue.mark_finished(pending.token);
+        }
         match &result {
             Ok(()) => debug!(
                 thread_id = %pending.thread.thread,
@@ -555,23 +733,10 @@ where
                 input_id = %pending.input_id,
                 native_turn_id = %pending.native_turn_id,
                 elapsed_ms = pending.started_at.elapsed().as_millis(),
-                "Codex accepted turn steering input"
+                action = "steer_settled",
+                "Codex took the steering input in"
             ),
-            Err(HarnessError::Timeout(_)) => warn!(
-                action = "steer_turn",
-                method = codex_codes::protocol::methods::TURN_STEER,
-                thread_id = %pending.thread.thread,
-                harness_thread_id = %pending.thread.harness_thread_id,
-                turn_id = %pending.expected_turn,
-                input_id = %pending.input_id,
-                native_turn_id = %pending.native_turn_id,
-                elapsed_ms = pending.started_at.elapsed().as_millis(),
-                timeout_ms = CODEX_JSON_RPC_TIMEOUT.as_millis(),
-                "Codex turn steering request timed out; worker continued processing controls"
-            ),
-            Err(error) => warn!(
-                action = "steer_turn",
-                method = codex_codes::protocol::methods::TURN_STEER,
+            Err(error) => info!(
                 thread_id = %pending.thread.thread,
                 harness_thread_id = %pending.thread.harness_thread_id,
                 turn_id = %pending.expected_turn,
@@ -579,15 +744,17 @@ where
                 native_turn_id = %pending.native_turn_id,
                 error = %error,
                 elapsed_ms = pending.started_at.elapsed().as_millis(),
-                "Codex turn steering request failed"
+                action = "steer_settled",
+                "the steering input did not reach Codex's agent"
             ),
         }
         let _ = pending.response.send(result);
-        self.worker_queue.mark_finished(pending.token);
     }
 
-    fn fail_pending_steers(&mut self, message: &str) {
-        for pending in self.pending_steers.drain(..) {
+    /// Codex is going away: every steer still waiting gets a `lost` row (it may have reached the
+    /// agent) and its answer.
+    async fn fail_pending_steers(&mut self, message: &str) {
+        for pending in std::mem::take(&mut self.pending_steers) {
             warn!(
                 action = "steer_turn",
                 thread_id = %pending.thread.thread,
@@ -597,12 +764,24 @@ where
                 native_turn_id = %pending.native_turn_id,
                 error = message,
                 elapsed_ms = pending.started_at.elapsed().as_millis(),
-                "abandoning pending Codex turn steering request"
+                "Codex went away before the steering input settled"
             );
+            let failure = SteerFailure::new(SteerFailureReason::Lost, Some(message.to_owned()));
+            emit_failed_steer_row(
+                &self.senders,
+                pending.thread.thread,
+                pending.expected_turn,
+                pending.input_id,
+                &pending.text,
+                failure,
+            )
+            .await;
+            if !pending.token_finished {
+                self.worker_queue.mark_finished(pending.token);
+            }
             let _ = pending
                 .response
                 .send(Err(HarnessError::Transport(message.to_owned())));
-            self.worker_queue.mark_finished(pending.token);
         }
     }
 
@@ -693,21 +872,22 @@ where
                 text,
                 response,
             } => {
-                let active = match self.active_turns.get(&thread.thread) {
-                    Some(active) => active,
-                    None => {
-                        let _ = response.send(Err(HarnessError::Protocol(format!(
-                            "cannot steer turn {expected_turn}: thread {} has no active turn",
-                            thread.thread
-                        ))));
-                        return true;
-                    }
-                };
-                if active.acknowledged_turn != expected_turn {
-                    let _ = response.send(Err(HarnessError::Protocol(format!(
+                let refusal = match self.active_turns.get(&thread.thread) {
+                    None => Some(format!(
+                        "cannot steer turn {expected_turn}: thread {} has no active turn",
+                        thread.thread
+                    )),
+                    Some(active) if active.acknowledged_turn != expected_turn => Some(format!(
                         "cannot steer stale turn {expected_turn}: active turn for thread {} is {}",
                         thread.thread, active.acknowledged_turn
-                    ))));
+                    )),
+                    Some(_) => None,
+                };
+                if let Some(refusal) = refusal {
+                    let error = HarnessError::Protocol(refusal);
+                    self.refuse_steer(thread.thread, expected_turn, input_id, &text, &error)
+                        .await;
+                    let _ = response.send(Err(error));
                     return true;
                 }
                 let Some(native_turn_id) = self
@@ -715,10 +895,13 @@ where
                     .active_native_turn_for_thread(thread.thread)
                     .map(str::to_owned)
                 else {
-                    let _ = response.send(Err(HarnessError::Protocol(format!(
-                            "cannot steer turn {expected_turn}: Codex has no active native turn for thread {}",
-                            thread.thread
-                        ))));
+                    let error = HarnessError::Protocol(format!(
+                        "cannot steer turn {expected_turn}: Codex has no active native turn for thread {}",
+                        thread.thread
+                    ));
+                    self.refuse_steer(thread.thread, expected_turn, input_id, &text, &error)
+                        .await;
+                    let _ = response.send(Err(error));
                     return true;
                 };
                 let request = match start_steer_request(
@@ -740,19 +923,23 @@ where
                             error = %error,
                             "could not start Codex turn steering request"
                         );
+                        self.refuse_steer(thread.thread, expected_turn, input_id, &text, &error)
+                            .await;
                         let _ = response.send(Err(error));
                         return true;
                     }
                 };
                 self.pending_steers.push(PendingSteer {
                     token,
+                    token_finished: false,
                     response,
                     thread,
                     expected_turn,
                     input_id,
+                    text,
                     native_turn_id,
                     started_at: Instant::now(),
-                    request,
+                    request: Some(request),
                 });
                 return false;
             }

@@ -19,8 +19,8 @@ use giskard_core::event::AgentEvent;
 use giskard_core::ids::{ApprovalId, InputId, ItemId, ServerRequestId, ThreadId, TurnId};
 use giskard_core::item::{
     CommandExecutionStart, CommandOutputDescriptor, FileChangeEntry, FileChangeKind, Item,
-    ItemDelta, ItemKind, ItemPayload, ItemStart, REASONING_PREVIEW_MAX_BYTES, SubagentAction,
-    SubagentLink, SubagentStatus, ToolCallStart, ToolOutputDescriptor,
+    ItemDelta, ItemKind, ItemPayload, ItemStart, REASONING_PREVIEW_MAX_BYTES, SteerFailure,
+    SubagentAction, SubagentLink, SubagentStatus, ToolCallStart, ToolOutputDescriptor,
 };
 use giskard_core::server_request::ServerRequest;
 use giskard_core::token::TokenUsage;
@@ -206,6 +206,9 @@ pub enum WireItemPayload {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_id: Option<InputId>,
+        /// A steer that never reached the agent (spec SO1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<SteerFailure>,
     },
     AgentMessage {
         text: String,
@@ -660,7 +663,15 @@ impl From<SubagentLink> for WireSubagentLink {
 impl From<ItemPayload> for WireItemPayload {
     fn from(p: ItemPayload) -> Self {
         match p {
-            ItemPayload::UserMessage { text, input_id } => Self::UserMessage { text, input_id },
+            ItemPayload::UserMessage {
+                text,
+                input_id,
+                failure,
+            } => Self::UserMessage {
+                text,
+                input_id,
+                failure,
+            },
             ItemPayload::AgentMessage { text } => Self::AgentMessage { text },
             ItemPayload::Reasoning { text } => Self::Reasoning {
                 text,
@@ -934,6 +945,7 @@ mod tests {
             payload: ItemPayload::UserMessage {
                 text: "go".into(),
                 input_id,
+                failure: None,
             },
             created_at: Utc::now(),
         };

@@ -1809,6 +1809,7 @@ mod live_turn_tests {
             ItemPayload::UserMessage {
                 text: "run it".into(),
                 input_id: None,
+                failure: None,
             }
         );
     }

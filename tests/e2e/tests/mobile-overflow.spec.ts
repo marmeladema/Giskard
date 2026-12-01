@@ -107,6 +107,11 @@ for (const appearance of APPEARANCES) {
         .toBe(true);
 
       await complete(page, "agent-overflow", { kind: "agent_message", text: AGENT_TEXT });
+      // A failed steer's row carries its reason in a `.steer-failure` child of the row.
+      await complete(page, "failed-steer-overflow", {
+        kind: "user_message", text: AGENT_TEXT,
+        failure: { reason: "refused", detail: LONG_LINE },
+      });
       await complete(page, "command-overflow", {
         kind: "command_execution", command: `cat ${LONG_TOKEN} | grep ${LONG_TOKEN}`, cwd: `/home/${LONG_TOKEN}`,
         output: `${LONG_CODE}\n${LONG_TOKEN}\n`, exit_code: 0, status: "completed", process_id: null, duration_ms: 12,

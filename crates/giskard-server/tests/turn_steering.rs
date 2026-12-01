@@ -5,7 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
 use giskard_core::ids::{InputId, ItemId, ProjectId, ThreadId, TurnId};
-use giskard_core::item::{Item, ItemPayload};
+use giskard_core::item::{Item, ItemPayload, SteerFailure, SteerFailureReason};
 use giskard_harness::{HarnessCapabilities, ThreadHandle};
 use giskard_proto::{ClientMessage, RuntimeTurnState, ServerMessage, WireAgentEvent};
 use giskard_server::AppState;
@@ -73,6 +73,7 @@ impl SteeringScript {
         self.steer.release();
     }
 
+    /// Answer `Ok` without a row: the row comes later, as the test sends it.
     fn accept_steers_silently(&self) {
         self.silent_steers.store(true, Ordering::SeqCst);
     }
@@ -106,6 +107,7 @@ impl Script for SteeringScript {
                     payload: ItemPayload::UserMessage {
                         text: call.input.as_text().unwrap_or_default().to_owned(),
                         input_id: call.input.input_id(),
+                        failure: None,
                     },
                     created_at: chrono::Utc::now(),
                 },
@@ -116,13 +118,21 @@ impl Script for SteeringScript {
     }
 
     async fn steer_turn(&self, _core: &FakeCore, call: &SteerCall) -> Result<(), HarnessError> {
+        // Every steer ends with its outcome row, ahead of the answer (spec SO1–SO2).
         if let Some(error) = self.steer_error.lock().await.clone() {
+            call.log.append(failed_row(
+                call,
+                SteerFailureReason::Refused,
+                Some(error.to_string()),
+            ));
             return Err(error);
         }
         if !self.answers_late {
             self.steer.pass().await;
         }
         if self.interrupted.load(Ordering::SeqCst) {
+            call.log
+                .append(failed_row(call, SteerFailureReason::Interrupted, None));
             return Err(HarnessError::Protocol("steering was interrupted".into()));
         }
         if self.silent_steers.load(Ordering::SeqCst) {
@@ -138,6 +148,7 @@ impl Script for SteeringScript {
                 payload: ItemPayload::UserMessage {
                     text: call.text.clone(),
                     input_id: Some(call.input_id),
+                    failure: None,
                 },
                 created_at: chrono::Utc::now(),
             },
@@ -155,6 +166,42 @@ impl Script for SteeringScript {
     ) -> Result<(), HarnessError> {
         self.interrupted.store(true, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+/// A steer's failed row in the turn it steered (spec SO1).
+fn failed_row(call: &SteerCall, reason: SteerFailureReason, detail: Option<String>) -> AgentEvent {
+    failed_steer_row(
+        call.thread,
+        call.expected_turn,
+        call.input_id,
+        &call.text,
+        reason,
+        detail,
+    )
+}
+
+fn failed_steer_row(
+    thread: ThreadId,
+    turn: TurnId,
+    input_id: InputId,
+    text: &str,
+    reason: SteerFailureReason,
+    detail: Option<String>,
+) -> AgentEvent {
+    AgentEvent::ItemCompleted {
+        thread,
+        turn,
+        item: Item {
+            id: ItemId::new(),
+            harness_item_id: format!("failed_{input_id}"),
+            payload: ItemPayload::UserMessage {
+                text: text.to_owned(),
+                input_id: Some(input_id),
+                failure: Some(SteerFailure::new(reason, detail)),
+            },
+            created_at: chrono::Utc::now(),
+        },
     }
 }
 
@@ -859,6 +906,7 @@ fn echo_of(message: &ServerMessage, text: &str) -> Option<Option<InputId>> {
                 giskard_proto::WireItemPayload::UserMessage {
                     text: echoed,
                     input_id,
+                    ..
                 } if echoed == text => Some(*input_id),
                 _ => None,
             },
@@ -1003,6 +1051,7 @@ async fn sends_and_steers_are_answered_with_their_input_id_ahead_of_their_events
                 == ItemPayload::UserMessage {
                     text: text.into(),
                     input_id: Some(input_id),
+                    failure: None,
                 }),
             "the stored echo of {text:?} carries its id"
         );
@@ -1290,9 +1339,60 @@ async fn a_pending_steer_reaches_every_tab_and_is_listed_until_its_echo() {
     wait_for_turn_completed(&mut thread.observer, thread.thread_id).await;
 }
 
-/// A refused steer fails in every tab, and the sender also gets its error (SP2).
+/// The failure a steer's row carries, from a live `item_completed`.
+fn steer_row_failure(message: &ServerMessage, input_id: InputId) -> Option<Option<SteerFailure>> {
+    let ServerMessage::Event { agent_event, .. } = message else {
+        return None;
+    };
+    let WireAgentEvent::ItemCompleted { item, .. } = agent_event.as_ref() else {
+        return None;
+    };
+    match &item.payload {
+        giskard_proto::WireItemPayload::UserMessage {
+            input_id: Some(id),
+            failure,
+            ..
+        } if *id == input_id => Some(failure.clone()),
+        _ => None,
+    }
+}
+
+/// The saved turns a fresh subscribe's history holds.
+async fn bootstrap_history(thread: &SteeredThread) -> Vec<giskard_proto::WireTurn> {
+    let mut socket = ws::connect(thread.server.addr, &thread.cookie).await;
+    subscribe(&mut socket, thread.thread_id).await;
+    let seen = read_until(&mut socket, "the bootstrap's history", |message| {
+        matches!(message, ServerMessage::HistoryDelta { .. })
+    })
+    .await;
+    match seen.last() {
+        Some(ServerMessage::HistoryDelta { turns, .. }) => turns.clone(),
+        _ => unreachable!("read_until stops on the match"),
+    }
+}
+
+/// The failure of the row a saved turn holds for `input_id`, if any row does.
+fn saved_steer_row(
+    turns: &[giskard_proto::WireTurn],
+    input_id: InputId,
+) -> Option<Option<SteerFailure>> {
+    turns
+        .iter()
+        .flat_map(|turn| turn.items.iter())
+        .find_map(|item| match &item.payload {
+            giskard_proto::WireItemPayload::UserMessage {
+                input_id: Some(id),
+                failure,
+                ..
+            } if *id == input_id => Some(failure.clone()),
+            _ => None,
+        })
+}
+
+/// A refused steer ends as a refused row of its turn, in every tab and in the saved turn; the
+/// sender also gets its error, which says why (spec SO1–SO3).
 #[tokio::test]
-async fn a_refused_steer_fails_in_every_tab_and_leaves_the_list() {
+async fn a_refused_steer_is_a_failed_row_in_every_tab_and_the_saved_turn() {
     let harness = FakeHarness::new(SteeringScript::acknowledged());
     harness
         .script
@@ -1302,32 +1402,54 @@ async fn a_refused_steer_fails_in_every_tab_and_leaves_the_list() {
     steer(&mut thread, "refused", "refused-token").await;
 
     let observed = wait_for_steer_pending(&mut thread.observer, "steer_pending").await;
-    read_until(
+    let seen = read_until(
         &mut thread.observer,
-        "the other tab's steer_failed",
-        |message| {
-            matches!(message, ServerMessage::SteerFailed { input_id, turn_id, .. }
-            if *input_id == observed.input_id && *turn_id == thread.turn_id)
-        },
+        "the other tab's failed row",
+        |message| steer_row_failure(message, observed.input_id).is_some(),
     )
     .await;
-    let sent = read_until(&mut thread.sender, "the sender's steer_failed", |message| {
-        matches!(message, ServerMessage::SteerFailed { input_id, .. } if *input_id == observed.input_id)
+    let failure = steer_row_failure(seen.last().unwrap(), observed.input_id)
+        .unwrap()
+        .expect("a refused steer's row is failed");
+    assert_eq!(failure.reason, SteerFailureReason::Refused);
+    assert!(
+        failure
+            .detail
+            .is_some_and(|detail| detail.contains("scripted steer refusal"))
+    );
+    // The reply reaches the sender directly, the row through the thread's forwarder: either may
+    // come first.
+    let sent = read_until(&mut thread.sender, "the sender's failed row", |message| {
+        steer_row_failure(message, observed.input_id).is_some()
     })
     .await;
-    assert!(sent.iter().any(|message| matches!(message,
-        ServerMessage::SteerPending { steer, .. } if steer.input_id == observed.input_id)));
-    let error = wait_for_error(&mut thread.sender, "steer_input", "turn_steer_failed").await;
+    let error = match sent.iter().find_map(|message| match message {
+        ServerMessage::Error { error } if error.action.as_deref() == Some("steer_input") => {
+            Some(error.clone())
+        }
+        _ => None,
+    }) {
+        Some(error) => error,
+        None => wait_for_error(&mut thread.sender, "steer_input", "turn_steer_failed").await,
+    };
+    assert_eq!(error.code, "turn_steer_failed");
     assert_eq!(error.request_id.as_deref(), Some("refused-token"));
     assert!(bootstrap_pending_steers(&thread).await.is_empty());
+
     harness.core.complete_turn(thread.thread_id, thread.turn_id);
     wait_for_turn_completed(&mut thread.observer, thread.thread_id).await;
+    let saved = bootstrap_history(&thread).await;
+    let failure = saved_steer_row(&saved, observed.input_id)
+        .expect("the saved turn holds the steer's row")
+        .expect("failed");
+    assert_eq!(failure.reason, SteerFailureReason::Refused);
 }
 
-/// An accepted steer is pending until its echo; a turn that ends without one dropped it (SP1).
+/// The server decides no outcome (spec SO3): a steer the harness answered `Ok` stays listed across
+/// its turn's end until its row arrives; a row for a turn already saved amends that turn.
 #[tokio::test]
 #[traced_test]
-async fn an_accepted_steer_never_echoed_leaves_the_list_when_its_turn_ends() {
+async fn a_steer_stays_listed_until_its_row_even_after_its_turn_ends() {
     let harness = FakeHarness::new(SteeringScript::acknowledged());
     harness.script.accept_steers_silently();
     let mut thread = steered_thread(&harness).await;
@@ -1338,27 +1460,111 @@ async fn an_accepted_steer_never_echoed_leaves_the_list_when_its_turn_ends() {
         .wait_for_calls(|call| matches!(call, Call::SteerTurn { .. }), 1)
         .await;
 
-    let listed = bootstrap_pending_steers(&thread).await;
-    assert_eq!(
-        listed,
-        vec![observed.clone()],
-        "accepted and not yet echoed: still pending"
-    );
-
     harness.core.complete_turn(thread.thread_id, thread.turn_id);
     wait_for_turn_completed(&mut thread.observer, thread.thread_id).await;
+    assert_eq!(
+        bootstrap_pending_steers(&thread).await,
+        vec![observed.clone()],
+        "neither its answer nor its turn's end settles a steer"
+    );
+
+    harness.core.append(
+        thread.thread_id,
+        failed_steer_row(
+            thread.thread_id,
+            thread.turn_id,
+            observed.input_id,
+            "dropped by the turn",
+            SteerFailureReason::NotTakenIn,
+            None,
+        ),
+    );
+    let seen = read_until(&mut thread.observer, "the late failed row", |message| {
+        steer_row_failure(message, observed.input_id).is_some()
+    })
+    .await;
+    assert!(
+        matches!(
+            seen.last(),
+            Some(ServerMessage::Event { sequence: None, .. })
+        ),
+        "no snapshot holds a late row: it goes unnumbered"
+    );
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    while !bootstrap_pending_steers(&thread).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the row takes it off the list"
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+    }
+    let saved = bootstrap_history(&thread).await;
+    let failure = saved_steer_row(&saved, observed.input_id)
+        .expect("the saved turn was amended with the row")
+        .expect("failed");
+    assert_eq!(failure.reason, SteerFailureReason::NotTakenIn);
+    assert!(logs_contain(
+        "amended a persisted turn with a steer's outcome"
+    ));
+}
+
+/// A row an adapter emits as the steered turn ends, as Codex's does, is an item of that turn: every
+/// tab gets it before `turn_completed`, numbered, and the saved turn holds it (spec SO1–SO2).
+#[tokio::test]
+#[traced_test]
+async fn a_row_emitted_at_the_turns_end_is_saved_with_the_turn() {
+    let harness = FakeHarness::new(SteeringScript::acknowledged());
+    harness.script.accept_steers_silently();
+    let mut thread = steered_thread(&harness).await;
+    steer(&mut thread, "ended without it", "end-token").await;
+    let observed = wait_for_steer_pending(&mut thread.observer, "steer_pending").await;
+    harness
+        .core
+        .wait_for_calls(|call| matches!(call, Call::SteerTurn { .. }), 1)
+        .await;
+
+    harness.core.append(
+        thread.thread_id,
+        failed_steer_row(
+            thread.thread_id,
+            thread.turn_id,
+            observed.input_id,
+            "ended without it",
+            SteerFailureReason::NotTakenIn,
+            None,
+        ),
+    );
+    harness.core.complete_turn(thread.thread_id, thread.turn_id);
+    let seen = read_until(&mut thread.observer, "the turn's completion", |message| {
+        matches!(message, ServerMessage::Event { agent_event, .. }
+            if matches!(agent_event.as_ref(), WireAgentEvent::TurnCompleted { .. }))
+    })
+    .await;
+    let row_at = seen
+        .iter()
+        .position(|message| steer_row_failure(message, observed.input_id).is_some())
+        .expect("the row reaches the tab");
+    assert!(row_at < seen.len() - 1, "the row precedes turn_completed");
+    assert!(
+        matches!(
+            &seen[row_at],
+            ServerMessage::Event {
+                sequence: Some(_),
+                ..
+            }
+        ),
+        "an item of the live turn is numbered"
+    );
+    let saved = bootstrap_history(&thread).await;
+    let failure = saved_steer_row(&saved, observed.input_id)
+        .expect("the saved turn holds the row")
+        .expect("failed");
+    assert_eq!(failure.reason, SteerFailureReason::NotTakenIn);
     assert!(bootstrap_pending_steers(&thread).await.is_empty());
-    let input_id = observed.input_id.to_string();
-    logs_assert(|lines: &[&str]| {
-        lines
-            .iter()
-            .any(|line| {
-                line.contains(&input_id)
-                    && line.contains("accepted steer ended with its turn without an echo")
-            })
-            .then_some(())
-            .ok_or_else(|| "the dropped steer was not logged".to_owned())
-    });
+    assert!(
+        !logs_contain("amended a persisted turn with a steer's outcome"),
+        "saved with the turn, not amended into it"
+    );
 }
 
 /// A steer the harness has not answered outlives the end of its turn: Claude Code runs one that

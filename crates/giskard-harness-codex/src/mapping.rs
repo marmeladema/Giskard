@@ -2809,6 +2809,7 @@ fn map_thread_item_complete(
             ItemPayload::UserMessage {
                 text,
                 input_id: echoed_input_id(client_id.as_deref(), &harness_item_id),
+                failure: None,
             }
         }
         codex_codes::ThreadItem::AgentMessage { text, .. } => {
@@ -4438,7 +4439,7 @@ mod tests {
             }
             match mapper.map_notification(&completed_item(item), ThreadId::new()) {
                 Some(AgentEvent::ItemCompleted { item, .. }) => match item.payload {
-                    ItemPayload::UserMessage { text, input_id } => {
+                    ItemPayload::UserMessage { text, input_id, .. } => {
                         assert_eq!(text, "fix the bug");
                         input_id
                     }

@@ -437,8 +437,12 @@ deduplicated away), since the server reads no handle.
   carrying the steer's `input_id`) goes on the turn it was written into while that turn runs, else
   on the next turn, which the mapper opens for it; it settles each steer once
   (`MapperOutput::SteerSettled`), and a definite failure needs positive evidence (a confirmed
-  withdrawal, `discarded`, `refused`, or a `cancelled` the next `result` does not list). The
-  `steer-*` fixtures drive these tests.
+  withdrawal, `discarded`, `refused`, or a `cancelled` the next `result` does not list). Every
+  steer ends with one outcome row ahead of its answer (spec SO1–SO2): its echo, or a failed
+  `UserMessage` (`user:<turn_id>:steer:<command_uuid>:failed`) in the steered turn, reason
+  `interrupted` (withdrawn by a Stop), `withdrawn` (the backstop), `not_taken_in` (dropped, with the
+  CLI's state), `lost` (the child exited first, or the stdin write failed) or `refused` (refused
+  before anything was written). The `steer-*` fixtures drive these tests.
 - **Interrupt** writes the `interrupt` control request and resolves on its response, within 10 s.
   The response (`interrupt_receipt_v1`) lists under `still_queued` the stamped messages the
   interrupt left queued and under `cancelled` those it withdrew; their counts are logged

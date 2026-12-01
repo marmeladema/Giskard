@@ -352,7 +352,8 @@ impl LiveItemEntry {
 
     fn is_user_message(&self) -> bool {
         match &self.completed {
-            Some(item) => matches!(item.payload, ItemPayload::UserMessage { .. }),
+            // A failed steer's row is not what the turn was asked (spec SO1).
+            Some(item) => matches!(item.payload, ItemPayload::UserMessage { failure: None, .. }),
             None => self
                 .start
                 .as_ref()
@@ -2886,6 +2887,7 @@ mod tests {
                 ItemPayload::UserMessage {
                     text: text.into(),
                     input_id: None,
+                    failure: None,
                 },
             )
         };

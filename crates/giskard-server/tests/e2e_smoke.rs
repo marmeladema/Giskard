@@ -1424,6 +1424,7 @@ fn duplicate_history_fixture(
                 payload: ItemPayload::UserMessage {
                     text: "old input".into(),
                     input_id: None,
+                    failure: None,
                 },
                 created_at: now,
             },
@@ -1462,6 +1463,7 @@ fn duplicate_history_fixture(
                 payload: ItemPayload::UserMessage {
                     text: "new input".into(),
                     input_id: None,
+                    failure: None,
                 },
                 created_at: now,
             },
@@ -2046,8 +2048,7 @@ async fn wait_for_thread_activity(
                     | ServerMessage::HistoryDelta { thread_id, .. }
                     | ServerMessage::RunningTasks { thread_id, .. }
                     | ServerMessage::BootstrapComplete { thread_id, .. }
-                    | ServerMessage::SteerPending { thread_id, .. }
-                    | ServerMessage::SteerFailed { thread_id, .. } => {
+                    | ServerMessage::SteerPending { thread_id, .. } => {
                         assert_eq!(
                             thread_id, active_thread,
                             "thread-scoped message should belong to subscribed thread"
@@ -2973,8 +2974,7 @@ async fn inactive_thread_progress_sends_activity_without_full_event_subscription
                     ServerMessage::HistoryDelta { thread_id, .. }
                     | ServerMessage::RunningTasks { thread_id, .. }
                     | ServerMessage::BootstrapComplete { thread_id, .. }
-                    | ServerMessage::SteerPending { thread_id, .. }
-                    | ServerMessage::SteerFailed { thread_id, .. } => {
+                    | ServerMessage::SteerPending { thread_id, .. } => {
                         assert_eq!(
                             thread_id, active_thread,
                             "snapshots should belong to the subscribed thread"
@@ -6668,6 +6668,7 @@ async fn replayed_persisted_turn_events_are_not_duplicated() {
                         payload: ItemPayload::UserMessage {
                             text: "old input".into(),
                             input_id: None,
+                            failure: None,
                         },
                         created_at: now,
                     },

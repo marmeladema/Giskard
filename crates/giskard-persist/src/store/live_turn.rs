@@ -1752,6 +1752,7 @@ mod tests {
             payload: ItemPayload::UserMessage {
                 text: text.into(),
                 input_id: Some(input_id),
+                failure: None,
             },
             created_at,
         }
@@ -1826,7 +1827,8 @@ mod tests {
             item.payload,
             ItemPayload::UserMessage {
                 text: "and the test".into(),
-                input_id: None
+                input_id: None,
+                failure: None,
             }
         );
         assert!(logs_contain("dropping an input id"));

@@ -158,6 +158,58 @@ pub enum SubagentStatus {
     NotFound,
 }
 
+/// Why a steer never reached the agent (spec SO1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerFailure {
+    pub reason: SteerFailureReason,
+    /// The harness's own words, when it gave any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerFailureReason {
+    /// The harness refused it.
+    Refused,
+    /// The turn was stopped before it took the steer in.
+    Interrupted,
+    /// The turn ended without taking it in.
+    NotTakenIn,
+    /// The adapter withdrew it: the agent never reported it.
+    Withdrawn,
+    /// The agent went away before reporting it; it may have reached the agent.
+    Lost,
+    /// A reason this build does not know, written by a newer one.
+    #[serde(other)]
+    Unknown,
+}
+
+impl SteerFailure {
+    pub fn new(reason: SteerFailureReason, detail: Option<String>) -> Self {
+        Self { reason, detail }
+    }
+}
+
+/// A persisted `failure` that does not parse still says the steer failed: reading it as absent
+/// would show an undelivered steer as delivered. The record is kept (spec BR1–BR2).
+fn lenient_steer_failure<'de, D>(deserializer: D) -> Result<Option<SteerFailure>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match serde_json::from_value::<SteerFailure>(value) {
+        Ok(failure) => Ok(Some(failure)),
+        Err(error) => {
+            tracing::warn!(%error, "a steer failure that does not parse reads as an unknown failure");
+            Ok(Some(SteerFailure::new(SteerFailureReason::Unknown, None)))
+        }
+    }
+}
+
 /// The finalized item persisted in thread history and sent on `ItemCompleted`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
@@ -182,6 +234,14 @@ pub enum ItemPayload {
             deserialize_with = "crate::ids::lenient_input_id"
         )]
         input_id: Option<crate::ids::InputId>,
+        /// Absent: the agent received it (its echo). Present: a steer that never reached the agent,
+        /// written by the adapter that knows why (spec SO1).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_steer_failure"
+        )]
+        failure: Option<SteerFailure>,
     },
     AgentMessage {
         text: String,

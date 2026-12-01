@@ -2508,6 +2508,7 @@ mod tests {
         Action, ScriptRecord, ScriptedChild, Step, control, fixture_lines, user,
     };
     use giskard_core::item::ItemPayload;
+    use giskard_core::item::SteerFailureReason;
 
     const WORKSPACE: &str = "/work/project";
     const RESUME_ID: &str = "d9bfe887-699b-4c3d-9d6f-b7001e75764b";
@@ -8799,6 +8800,7 @@ mod tests {
     }
 
     /// `(turn, text)` of every steer `UserMessage` among `events`.
+    /// The steers' delivered echoes: a failed row is not one (spec SO1).
     fn steer_items(events: &[AgentEvent]) -> Vec<(TurnId, String)> {
         events
             .iter()
@@ -8807,10 +8809,31 @@ mod tests {
                     if item.harness_item_id.contains(":steer:") =>
                 {
                     match &item.payload {
-                        ItemPayload::UserMessage { text, .. } => Some((*turn, text.clone())),
+                        ItemPayload::UserMessage {
+                            text,
+                            failure: None,
+                            ..
+                        } => Some((*turn, text.clone())),
                         _ => None,
                     }
                 }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The reasons of the steers' failed rows, in order (spec SO1).
+    fn failed_steer_reasons(events: &[AgentEvent]) -> Vec<SteerFailureReason> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ItemCompleted { item, .. } => match &item.payload {
+                    ItemPayload::UserMessage {
+                        failure: Some(failure),
+                        ..
+                    } => Some(failure.reason),
+                    _ => None,
+                },
                 _ => None,
             })
             .collect()
@@ -8948,6 +8971,7 @@ mod tests {
         let (harness, _) = harness(vec![child]);
         let (options, _updates) = open_options(ThreadId::new(), None, "sonnet");
         let handle = harness.open_thread(options).await.unwrap();
+        let mut stream = harness.subscribe(&handle);
         let refused = |result: Result<(), HarnessError>, wanted: &str| match result {
             Err(HarnessError::Protocol(message)) => assert!(message.contains(wanted), "{message}"),
             other => panic!("expected a refusal naming {wanted:?}, got {other:?}"),
@@ -8974,6 +8998,15 @@ mod tests {
                 .steer_turn(&handle, stale, InputId::new(), "x".into())
                 .await,
             &format!("the active turn is {turn}"),
+        );
+        // Each refusal is a `refused` row of the turn it named, ahead of its answer (spec SO1).
+        let mut events = Vec::new();
+        while let Some(Ok(event)) = stream.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            failed_steer_reasons(&events),
+            vec![SteerFailureReason::Refused; 3]
         );
         // A sub-agent thread is refused before anything reaches a child.
         let mut route = handle.clone();
@@ -9034,6 +9067,11 @@ mod tests {
         assert!(written_at(&record, "cancel_async_message") < written_at(&record, "interrupt"));
         let events = until_completed(&mut stream).await;
         assert!(steer_items(&events).is_empty());
+        // Withdrawn by the Stop: a failed row of the turn it steered, before its completion.
+        assert_eq!(
+            failed_steer_reasons(&events),
+            vec![SteerFailureReason::Interrupted]
+        );
         assert_eq!(completion(&events).1, TurnStatusKind::Interrupted);
         logs_assert(lines_with(1, &[r#"action="steer_withdrawing""#]));
         harness.shutdown().await.unwrap();
@@ -9089,6 +9127,10 @@ mod tests {
         );
         let events = until_completed(&mut stream).await;
         assert!(steer_items(&events).is_empty());
+        assert_eq!(
+            failed_steer_reasons(&events),
+            vec![SteerFailureReason::Interrupted]
+        );
         harness.shutdown().await.unwrap();
     }
 

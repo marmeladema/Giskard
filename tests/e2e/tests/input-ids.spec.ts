@@ -1,5 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import {
+  SCRIPTED_DROPPED_STEER,
+  SCRIPTED_REFUSED_STEER,
   SCRIPTED_REPLY,
   SCRIPTED_STREAMING_HOLD_TRIGGER,
   SCRIPTED_STEERING_REPLY,
@@ -284,23 +286,89 @@ async function reconnectWith(page: Page, turn: string, steers: any[], during: an
   await deliver(page, { type: "bootstrap_complete", through: 100, steers });
 }
 
-// Reconnect (spec SP4): a steer the server no longer lists, refused while the tab was away, shows
-// failed, and the row stays on screen though the live block it sat in is gone. The refusal is
-// numbered at or below the bootstrap's through, so it is not replayed, but it still names the steer.
-test("a reconnect shows a steer refused while away as failed", async ({ page }) => {
-  const text = "Steer that was refused.";
-  const { transcript, turn } = await pendingSteer(page, text);
-  const inputId = await assign(page, "steer");
-  await reconnectWith(page, turn, [], [{ type: "steer_failed", sequence: 50, input_id: inputId, turn_id: turn }]);
-  await expect(transcript.locator(".msg.user.failed", { hasText: text })).toHaveCount(1);
-  await expect(transcript.locator(".msg.user.pending", { hasText: text })).toHaveCount(0);
+const failedUserMessage = (id: string, text: string, inputId: string, reason: string) => ({
+  id,
+  harness_item_id: `failed-${inputId}`,
+  payload: { kind: "user_message", text, input_id: inputId, failure: { reason } },
+  created_at: NEVER,
 });
 
-// Not listed, not echoed in what the bootstrap drew, and no refusal seen: its echo may sit in a part
-// of the turn the bounded snapshot left out, so the row goes, as a reload would, rather than show a
-// failure that may be false. The same for one that never learned its id.
-test("a reconnect drops an unlisted steer it saw no refusal for", async ({ page }) => {
-  const known = "Steer echoed long ago, perhaps.";
+// A steer's outcome is its row (spec SO1, SO4): a failed row settles this tab's pending steer,
+// out of the dock, failed, with its reason.
+test("a failed row settles a pending steer with its reason", async ({ page }) => {
+  const text = "Stopped before it was taken in.";
+  const { transcript, turn } = await pendingSteer(page, text);
+  const inputId = await assign(page, "steer");
+  await deliver(page, {
+    type: "event",
+    agent_event: {
+      kind: "item_completed",
+      turn,
+      item: failedUserMessage("01KX0000000000000000000061", text, inputId, "interrupted"),
+    },
+  });
+  const row = transcript.locator(".msg.user.failed", { hasText: text });
+  await expect(row).toHaveCount(1);
+  await expect(row.locator(".steer-failure")).toContainText("the turn was stopped first");
+  await expect(transcript.locator(".steer-dock .msg")).toHaveCount(0);
+  await expect(transcript.locator(".msg.user", { hasText: text })).toHaveCount(1);
+  expect(await page.evaluate(() => !!pendingSteerInput())).toBe(false);
+});
+
+// The browser infers nothing at a turn's end (spec SO4): a pending steer stays pending until its
+// row, which may come later (a Claude Code steer runs as the next turn).
+test("a turn's end leaves a pending steer pending", async ({ page }) => {
+  const text = "Still waiting for its row.";
+  const { transcript, turn } = await pendingSteer(page, text);
+  await assign(page, "steer");
+  await deliver(page, {
+    type: "event",
+    agent_event: { kind: "turn_completed", turn, usage: {}, status: { kind: "completed" } },
+  });
+  await expect(transcript.locator(".steer-dock .msg.user.pending", { hasText: text })).toHaveCount(1);
+  await expect(transcript.locator(".msg.user.failed", { hasText: text })).toHaveCount(0);
+});
+
+// A real refusal and a real reconnect: the replay server refuses a scripted steer, as an adapter
+// does, with a refused row; the reconnect's snapshot draws that row once, and the tab's own row,
+// unlisted, goes (spec SO1, SO4).
+test("a refused steer's row survives a real reconnect once", async ({ page }) => {
+  await login(page);
+  await page.locator(".proj", { hasText: "Demo" }).locator(".project-add").click();
+  await page.locator("#input").fill("Create a thread with one completed turn.");
+  await page.locator("#sendBtn").click();
+  await expect(page.locator("#transcript .msg.agent", { hasText: SCRIPTED_REPLY })).toHaveCount(1);
+  await expect(page.locator("#sendBtn")).toBeVisible();
+  await page.locator("#input").fill(SCRIPTED_STREAMING_HOLD_TRIGGER);
+  await page.locator("#sendBtn").click();
+  await expect(page.locator("#stopBtn")).toBeVisible();
+  await expect(page.locator("#transcript .msg.reasoning")).toHaveCount(1);
+
+  const text = SCRIPTED_REFUSED_STEER;
+  await page.locator("#input").fill(text);
+  await page.locator("#sendBtn").click();
+  const failed = page.locator("#transcript .msg.user.failed", { hasText: text });
+  await expect(failed).toHaveCount(1);
+  await expect(failed.locator(".steer-failure")).toContainText("the agent refused it");
+
+  await page.evaluate(() => {
+    (window as unknown as { connectWs: (options: unknown) => void })
+      .connectWs({ reconnect: true, reason: "test reconnect" });
+  });
+  await expect.poll(() => page.evaluate(() => state.bootstrapHold === null && state.sequenceFloor !== null)).toBe(true);
+  await expect(page.locator("#transcript .msg.user", { hasText: text })).toHaveCount(1);
+  await expect(failed).toHaveCount(1);
+  await expect(page.locator("#transcript .steer-dock .msg")).toHaveCount(0);
+
+  await page.locator("#stopBtn").click();
+  await expect(page.locator("#stopBtn")).toBeHidden();
+});
+
+// Neither listed nor with a row in what the bootstrap drew: its row, delivered or failed, is in a
+// part of the thread not drawn yet (a bounded snapshot's omitted items, an older page). The tab's
+// own row goes, as a reload's would; nothing is inferred. The same for one that never learned its id.
+test("a reconnect drops an unlisted steer with no row drawn", async ({ page }) => {
+  const known = "Steer whose row is out of view.";
   const { transcript, turn } = await pendingSteer(page, known);
   await assign(page, "steer");
   await reconnectWith(page, turn, []);
@@ -387,8 +455,8 @@ test("a pending steer stays last until its echo", async ({ page }) => {
 });
 
 // Another tab's steer (SP2): shown pending from its `steer_pending`, without holding this tab's
-// composer, and confirmed by its echo or failed by `steer_failed`.
-test("another tab's steer is shown pending until its echo or its failure", async ({ page }) => {
+// composer, and settled by its row: the echo, or a failed row.
+test("another tab's steer is shown pending until its row, delivered or failed", async ({ page }) => {
   const transcript = await openIdleThread(page, "Start the thread.");
   await page.locator("#input").fill(SCRIPTED_STEERING_TRIGGER);
   await page.locator("#sendBtn").click();
@@ -409,8 +477,16 @@ test("another tab's steer is shown pending until its echo or its failure", async
   await expect(transcript.locator(".msg.user", { hasText: echoed.text })).toHaveCount(1);
   await expect(transcript.locator(".msg.user.pending", { hasText: echoed.text })).toHaveCount(0);
 
-  await deliver(page, { type: "steer_failed", input_id: refused.input_id, turn_id: turn });
+  await deliver(page, {
+    type: "event",
+    agent_event: {
+      kind: "item_completed",
+      turn,
+      item: failedUserMessage("01KX0000000000000000000062", refused.text, refused.input_id, "refused"),
+    },
+  });
   await expect(transcript.locator(".msg.user.failed", { hasText: refused.text })).toHaveCount(1);
+  await expect(transcript.locator(".msg.user", { hasText: refused.text })).toHaveCount(1);
 
   // A late list naming the echoed steer does not draw it again.
   await page.evaluate(() => beginSubscribeBootstrap());
@@ -576,3 +652,51 @@ test("a real reconnect replaces the old socket's hold and floor", async ({ page 
   await page.locator("#stopBtn").click();
   await expect(page.locator("#stopBtn")).toBeHidden();
 });
+
+// Finding 2 of the second review, end to end: a steer pending when the tab goes away fails while
+// it is away (its turn ends without taking it in). After a real reconnect, or a reload, the
+// tab shows it once, failed, with its reason, and nothing left in the dock (spec SO1–SO4).
+for (const away of ["reconnect", "reload"] as const) {
+  test(`a steer that fails while the tab is away shows failed once after a ${away}`, async ({ page }) => {
+    const transcript = await openIdleThread(page, "Start the thread.");
+    await page.locator("#input").fill(SCRIPTED_STEERING_TRIGGER);
+    await page.locator("#sendBtn").click();
+    await expect(page.locator("#stopBtn")).toBeVisible();
+    await page.locator("#input").fill(SCRIPTED_DROPPED_STEER);
+    await page.locator("#sendBtn").click();
+    await expect(transcript.locator(".steer-dock .msg.user.pending", { hasText: SCRIPTED_DROPPED_STEER }))
+      .toHaveCount(1);
+
+    // Away for longer than the replay holds the steer (1.5 s), so it fails while no socket is open:
+    // the tab learns of it only from what the server sends back.
+    if (away === "reconnect") {
+      await page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__scheduleWsReconnect = w.scheduleWsReconnect;
+        w.scheduleWsReconnect = () => {};
+        state.ws.close();
+      });
+      await page.waitForTimeout(3000);
+      // Still away: no socket opened, and nothing of the steer's fate drawn.
+      expect(await page.evaluate(() => !state.ws || state.ws.readyState !== WebSocket.OPEN)).toBe(true);
+      await expect(transcript.locator(".msg.user.failed", { hasText: SCRIPTED_DROPPED_STEER })).toHaveCount(0);
+      await page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.scheduleWsReconnect = w.__scheduleWsReconnect;
+        (w.connectWs as (options: unknown) => void)({ reconnect: true, reason: "test reconnect" });
+      });
+    } else {
+      await page.goto("about:blank");
+      await page.waitForTimeout(3000);
+      await page.goBack();
+    }
+
+    const rows = page.locator("#transcript .msg.user", { hasText: SCRIPTED_DROPPED_STEER });
+    await expect(page.locator("#transcript .msg.user.failed", { hasText: SCRIPTED_DROPPED_STEER }))
+      .toHaveCount(1, { timeout: 15000 });
+    await expect(rows).toHaveCount(1);
+    await expect(rows.locator(".steer-failure")).toContainText("the turn ended without taking it in");
+    await expect(page.locator("#transcript .steer-dock .msg")).toHaveCount(0);
+    await expect(page.locator("#stopBtn")).toBeHidden();
+  });
+}

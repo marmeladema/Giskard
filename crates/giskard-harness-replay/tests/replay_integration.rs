@@ -48,6 +48,7 @@ fn make_fixture() -> (ReplayFixture, ThreadId, TurnId) {
                 payload: ItemPayload::UserMessage {
                     text: "Fix the auth module".into(),
                     input_id: None,
+                    failure: None,
                 },
                 created_at: now,
             },

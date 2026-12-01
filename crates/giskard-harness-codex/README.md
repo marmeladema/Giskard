@@ -428,17 +428,27 @@ rewritten one; the prompt's echo carries it either way.
 
 ## Turn steering
 
-The adapter advertises `turn_steering` and sends text-only steering input through `turn/steer`.
-The request remains task-owned pending state while the transport correlates its response, so a
-hung steering response does not block interrupt or other worker controls. Its queue token remains
-observable until the response, timeout, or shutdown resolves it. The caller supplies the expected
-Giskard `TurnId`; the adapter requires it to equal the acknowledged active turn, resolves that
-turn's Codex-native ID, sends the native ID as `expectedTurnId`, and requires the response to echo
-it exactly. A missing, completed, or stale turn, a missing native mapping, a response mismatch, and
-a timeout all fail the steering request without changing the active turn or its mapper state.
-Steering does not apply turn overrides or upload attachments and does not create another turn.
-The steer's input id is sent as `clientUserMessageId`, so its `userMessage` echo carries it back as
-`clientId`; the pending request keeps it for its settlement logs.
+The adapter advertises `turn_steering` and sends text-only steering input through `turn/steer`. The
+caller supplies the expected Giskard `TurnId`; the adapter requires it to equal the acknowledged
+active turn, resolves that turn's Codex-native ID, sends the native ID as `expectedTurnId`, and
+requires the response to echo it exactly. The steer's input id is sent as `clientUserMessageId`, so
+its `userMessage` echo carries it back as `clientId`. Steering does not apply turn overrides or
+upload attachments and does not create another turn.
+
+Codex answers `turn/steer` once the steer is queued, which says nothing about whether it will reach
+the model, so the answer settles nothing (spec SO2). The worker holds each steer until its outcome
+and emits its outcome row before answering `steer_turn` (SO1): the steer's echo settles it `Ok`; a
+completion of the steered turn without the echo emits a failed `UserMessage` row, reason
+`interrupted` when Codex reports the turn interrupted and `not_taken_in` otherwise (a hook block, a
+fatal error), before that completion is broadcast, and answers `Err`; an error response from Codex
+(a JSON-RPC error), or a refusal before any request (no active turn, a stale turn, no native
+mapping), emits a `refused` row with the error and answers it; and Codex going away (stream end,
+stream failure, shutdown) emits a `lost` row for each steer still waiting. An unclear answer (the
+connection failed before Codex answered, or the answer names another turn or does not decode)
+settles nothing, since Codex may have queued the steer: it waits for its echo or its turn's end. If
+the worker is gone before it answered, the facade emits the `lost` row itself. `turn/steer` has no
+timeout. The queue token is marked finished when the answer arrives or the steer settles, whichever
+is first, and a waiting steer never blocks interrupt or other worker controls.
 
 Harness shutdown is completion-based: every caller waits until the single worker has cleaned active
 turn uploads and closed the Codex transport. Transport shutdown is bounded; on timeout the adapter

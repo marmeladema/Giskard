@@ -533,6 +533,11 @@ are step 2's tests. Log assertions for `steer_written`, `steer_settled`, `steer_
 
 ### Step 4: browser, a steer that runs as the next turn, and the capability
 
+**Superseded** by `docs/steer-outcome-plan.md` (spec 1.113, SO1–SO4): the browser no longer fails a
+pending steer at `turn_completed`, so a steer that runs as the next turn simply stays pending in the
+dock until its echo, and every steer's failure is a row the adapter writes. What remains of this
+step is the capability (`turn_steering = true`, §4.8).
+
 Amended by the user input ids plan (`docs/user-input-ids-plan.md`, spec 1.110, IN1–IN5), which
 landed first: the browser keeps pending steers in `state.pendingInputs`, keyed by the request
 token each `steer_input` carries, and confirms a row by the `input_id` its `UserMessage` echo
