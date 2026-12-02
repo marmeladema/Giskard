@@ -14,6 +14,13 @@ bind = "127.0.0.1:8787"
 # loads. Set true in production behind HTTPS/TLS.
 secure_cookies = false
 
+# The browser WebSocket. Unknown keys are rejected at startup.
+[websocket]
+# Seconds between the WebSocket pings the server sends each browser. They keep an idle socket from
+# being dropped by a proxy, tunnel or NAT on the way, which the browser reports as
+# "Connection lost (1006)". Keep it below the shortest idle timeout on that path. 0 sends no pings.
+keepalive_seconds = 25
+
 [logging.file]
 # Optional daily rolling file sink in addition to console output. Relative paths are resolved from
 # GISKARD_DATA_DIR using normal filesystem semantics, so `..` may select a location outside it. A

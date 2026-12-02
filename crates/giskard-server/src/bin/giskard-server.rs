@@ -483,6 +483,7 @@ async fn run(
         app_shutdown.clone(),
     );
     state.disk_usage = monitor;
+    state.websocket = startup.config.websocket;
     let app = build_app(state);
     info!(bind = %bind, "listening");
     let result = giskard_server::shutdown::serve_then_shutdown_registry(

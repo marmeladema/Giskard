@@ -300,6 +300,16 @@ async fn send_activity_bootstrap(
         .await;
 }
 
+/// The next keepalive tick; never, when keepalive is off.
+async fn keepalive_tick(keepalive: &mut Option<tokio::time::Interval>) {
+    match keepalive {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn handle_ws(socket: WebSocket, state: AppState) {
     const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
     const SHUTDOWN_WRITER_GRACE: Duration = Duration::from_millis(100);
@@ -312,6 +322,15 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
     let replacements = state.hub.register_client(client_id, tx.clone()).await;
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel();
     let writer_shutdown = state.shutdown.clone();
+    // A socket is otherwise silent for as long as its thread is idle, and the proxies, tunnels and
+    // NATs between a browser and the server drop idle connections (Cloudflare after about 100
+    // seconds, mobile carriers sometimes after 30). A protocol ping, which every browser answers
+    // with a pong on its own, keeps the path busy inside those limits.
+    let mut keepalive = state.websocket.keepalive_interval().map(|period| {
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval
+    });
 
     // Order matters, and is load-bearing in both directions:
     //
@@ -362,6 +381,18 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                     message
                 }
                 replacement = replacements.recv() => replacement,
+                () = keepalive_tick(&mut keepalive) => {
+                    if let Err(e) = ws_sender.send(Message::Ping(Default::default())).await {
+                        debug!(
+                            %client_id,
+                            action = "write_ws_keepalive",
+                            error = %e,
+                            "WebSocket writer stopped"
+                        );
+                        break;
+                    }
+                    continue;
+                }
             };
             let json = match serde_json::to_string(&msg) {
                 Ok(json) => json,

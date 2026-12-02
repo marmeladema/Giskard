@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use giskard_core::ids::{ProjectId, ThreadId};
 use giskard_persist::PersistStore;
+use giskard_persist::config::WebSocketConfig;
 use giskard_server::{AppState, DriverEventSink, HarnessFactory, LogDriverEventSink, build_app};
 use tempfile::TempDir;
 
@@ -71,6 +72,7 @@ pub struct TestServerBuilder {
     data_dir: Option<std::path::PathBuf>,
     driver_events: Arc<dyn DriverEventSink>,
     seed: Option<Seed>,
+    websocket: Option<WebSocketConfig>,
 }
 
 impl TestServer {
@@ -86,6 +88,7 @@ impl TestServer {
             data_dir: None,
             driver_events: Arc::new(LogDriverEventSink),
             seed: None,
+            websocket: None,
         }
     }
 
@@ -208,6 +211,12 @@ impl TestServerBuilder {
         self
     }
 
+    /// Browser WebSocket settings in place of the defaults.
+    pub fn websocket(mut self, websocket: WebSocketConfig) -> Self {
+        self.websocket = Some(websocket);
+        self
+    }
+
     pub fn seed<F, Fut>(mut self, seed: F) -> Self
     where
         F: FnOnce(Arc<PersistStore>) -> Fut + Send + 'static,
@@ -253,7 +262,7 @@ impl TestServerBuilder {
         if let Some(seed) = self.seed {
             seed(store.clone()).await;
         }
-        let state = AppState::new_with_config(
+        let mut state = AppState::new_with_config(
             store,
             self.factory,
             auth::session_key(),
@@ -261,6 +270,9 @@ impl TestServerBuilder {
             None,
             self.driver_events,
         );
+        if let Some(websocket) = self.websocket {
+            state.websocket = websocket;
+        }
         let app = build_app(state.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder()
