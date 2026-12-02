@@ -36,7 +36,7 @@
 #   written just before the first frame naming it (`steer-folded`, `steer-next-turn`,
 #   `steer-withdrawn-interrupt`), not one with ask answers or a Stop written long before its frames
 #   (`steer-stop-late`).
-# - `initialize` reports `claude_code_version` 2.1.332, or `FAKE_CLAUDE_VERSION` (`none`: no field).
+# - `initialize` reports `claude_code_version` 2.1.334, or `FAKE_CLAUDE_VERSION` (`none`: no field).
 
 fixtures="$(dirname "$0")/fixtures"
 model=""
@@ -82,7 +82,7 @@ ask_line=$(grep -n '"type": "control_request"' "$fixtures/tool-allowed.out.jsonl
 effort="null"
 asked=""
 # What `initialize` reports as `claude_code_version`; `none` leaves the field out.
-version="${FAKE_CLAUDE_VERSION:-2.1.332}"
+version="${FAKE_CLAUDE_VERSION:-2.1.334}"
 # The `background-complete` task still running, if one was started.
 background=""
 
