@@ -147,7 +147,11 @@ directory after turn completion, upload/start failure, stream loss, channel clos
 it never writes uploads into the project workspace.
 
 `POST /api/projects/{id}/threads` requires `thread_id` and opens that existing persisted local
-thread. Linked transcript items use the dedicated parent/item endpoint above; the server resolves
+thread. A thread whose turns are still in the flat layout of an earlier version is listed by `GET`
+but refused here with `409 Conflict`, before any harness starts; the body says to stop the server,
+run `giskard-admin migrate-storage`, and start it again. Any other route that reads or writes such
+a thread's turns answers the same `409`, and the WebSocket reports it as a `thread_needs_migration`
+error. Linked transcript items use the dedicated parent/item endpoint above; the server resolves
 native routing, ownership, provenance, prompt, and lifecycle evidence from its authoritative item
 rather than accepting those fields from the browser. The parent thread must already be open with a
 live event owner; otherwise the linked-item open request returns `409 Conflict`. Thread summaries
@@ -219,8 +223,7 @@ A command or tool that settles after its turn was persisted is amended into that
 for the settled item is appended to the turn's payload file, and nothing is written to the history
 index. Both routes then serve the late output — from the runtime while it is still held, and from
 the payload once the amendment is durable and the runtime copy has been dropped, under the version
-the amended output hashes to. A thread on the flat layout has no per-turn payload to amend, so a
-late completion there is still logged and not retained. An amendment that cannot be written keeps
+the amended output hashes to. An amendment that cannot be written keeps
 the runtime copy, so a connected client and these routes still serve the output until the process
 restarts.
 

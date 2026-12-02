@@ -740,6 +740,12 @@ async fn open_thread(
     let Some(persisted) = state.store.load_thread(project_id, thread_id).await? else {
         return Err(ApiError::NotFound);
     };
+    // Before anything starts a harness for it: a thread whose turns are still format 1 is listed
+    // from its record, but cannot be opened until `giskard-admin migrate-storage` has run.
+    state
+        .store
+        .require_current_turns(project_id, thread_id)
+        .await?;
     let catalog =
         project_model_catalog(&state, &project_config, &app_config, &persisted.harness).await;
     let thread_file =
@@ -4775,8 +4781,7 @@ async fn captured_diff(
     let content = state
         .store
         .load_captured_diff(project_id, thread_id, turn_id, &diff_id)
-        .await
-        .map_err(|error| ApiError::Internal(error.to_string()))?
+        .await?
         .ok_or(ApiError::NotFound)?;
     Ok(Json(CapturedDiffResponse { diff_id, content }).into_response())
 }
@@ -4844,8 +4849,7 @@ async fn load_command_output(
     let output = state
         .store
         .load_command_output(project_id, thread_id, turn_id, item_id)
-        .await
-        .map_err(|error| ApiError::Internal(error.to_string()))?
+        .await?
         .ok_or(ApiError::NotFound)?;
     if let crate::thread_runtime::RuntimeCommandOutputLookup::Found(output) =
         runtime.command_output(turn_id, item_id)
@@ -5057,8 +5061,7 @@ async fn tool_output(
     let persisted = state
         .store
         .load_tool_output(project_id, thread_id, turn_id, item_id)
-        .await
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
+        .await?;
     if let Some(output) = runtime_output() {
         return tool_output_response(output.bytes, output.descriptor.version);
     }
@@ -5107,8 +5110,7 @@ async fn turn_item(
     let persisted = state
         .store
         .load_turn_item(project_id, thread_id, turn_id, item_id)
-        .await
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
+        .await?;
     if let Some(item) = live() {
         return Ok(Json(wire_turn_item(item)));
     }
@@ -5520,6 +5522,11 @@ fn log_api_error(status: axum::http::StatusCode, message: &str, level: ApiErrorL
 
 impl From<giskard_core::PersistError> for ApiError {
     fn from(e: giskard_core::PersistError) -> Self {
-        ApiError::Internal(e.to_string())
+        match e {
+            // Not a server fault: the thread's turns wait for `giskard-admin migrate-storage`, and
+            // the message says so.
+            giskard_core::PersistError::NeedsMigration { .. } => ApiError::Conflict(e.to_string()),
+            e => ApiError::Internal(e.to_string()),
+        }
     }
 }

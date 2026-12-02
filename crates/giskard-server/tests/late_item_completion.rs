@@ -232,12 +232,8 @@ impl Fixture {
     }
 
     fn payload_path(&self, turn: TurnId) -> std::path::PathBuf {
-        giskard_persist::layout::ThreadPaths::new(
-            self.threads_dir(),
-            self.thread_id,
-            giskard_persist::ThreadLayout::Directory,
-        )
-        .turn_payload(turn)
+        giskard_persist::layout::ThreadPaths::new(self.threads_dir(), self.thread_id)
+            .turn_payload(turn)
     }
 
     async fn get(&self, url: &str) -> reqwest::Response {
@@ -294,8 +290,7 @@ async fn run_turn_leaving_the_item_running(fixture: &Fixture, socket: &mut TestW
     turn
 }
 
-/// The same, without waiting on the turn index — for a thread whose history this build cannot
-/// parse, where the wait has to be made on the file itself.
+/// The same, without waiting on the turn index.
 async fn complete_turn_leaving_the_item_running(fixture: &Fixture, socket: &mut TestWs) -> TurnId {
     send_input(fixture, socket).await;
     ws::recv_until(socket, |message| match message {
@@ -355,6 +350,10 @@ fn item_is_settled(item: &Item) -> bool {
     match &item.payload {
         ItemPayload::CommandExecution { status, .. } => status.as_deref() == Some("completed"),
         ItemPayload::ToolCall { status, .. } => status.as_deref() == Some("completed"),
+        ItemPayload::Activity {
+            subagent: Some(link),
+            ..
+        } => link.status == Some(SubagentStatus::Completed),
         _ => false,
     }
 }
@@ -687,144 +686,28 @@ async fn a_failed_amendment_keeps_the_runtime_copy_serving_the_late_output() {
     });
 }
 
-// ---- G6: flat layout ----
+// ---- G6: sub-agent outcome ----
 
-/// A flat-layout thread whose turn has been persisted with its item unsettled, and the flat
-/// history's bytes at that point.
-struct FlatThread {
-    fixture: Fixture,
-    socket: TestWs,
-    turn: TurnId,
-    flat_history: std::path::PathBuf,
-    before: Vec<u8>,
-}
-
-impl FlatThread {
-    /// Asserts the amendment wrote nothing: the flat history is untouched and no payload exists.
-    async fn assert_nothing_written(&self) {
-        assert_eq!(
-            tokio::fs::read(&self.flat_history).await.unwrap(),
-            self.before,
-            "an unsupported amendment writes nothing"
-        );
-        assert!(
-            !self
-                .fixture
-                .threads_dir()
-                .join(self.fixture.thread_id.to_string())
-                .join("turns")
-                .exists(),
-            "an unsupported amendment does not create a turn payload"
-        );
-    }
-}
-
-async fn flat_thread_with_a_persisted_turn(kind: LateKind) -> FlatThread {
-    let fixture = start(kind).await;
-
-    // A format 1 history whose interior line cannot be parsed: the migration would lose turns, so
-    // the thread stays flat. That is the only way a live thread is still on format 1.
-    let threads_dir = fixture.threads_dir();
-    let thread_file = fixture
-        .server
-        .state
-        .store
-        .load_thread(fixture.pid(), fixture.thread_id)
-        .await
-        .unwrap()
-        .unwrap();
-    tokio::fs::remove_dir_all(threads_dir.join(fixture.thread_id.to_string()))
-        .await
-        .unwrap();
-    tokio::fs::write(
-        threads_dir.join(format!("{}.json", fixture.thread_id)),
-        serde_json::to_vec_pretty(&thread_file).unwrap(),
-    )
-    .await
-    .unwrap();
-    let flat_history = threads_dir.join(format!("{}.jsonl", fixture.thread_id));
-    tokio::fs::write(&flat_history, "torn interior line\n{}\n")
-        .await
-        .unwrap();
+/// A backgrounded sub-agent's outcome row arrives after its turn was saved. The open browser gets
+/// the row, and the saved turn carries it.
+#[tokio::test]
+async fn a_late_subagent_outcome_is_amended_into_its_turn() {
+    let fixture = start(LateKind::SubagentOutcome).await;
     let mut socket = subscribe(&fixture, None).await;
-    let turn = complete_turn_leaving_the_item_running(&fixture, &mut socket).await;
+    let turn = run_turn_leaving_the_item_running(&fixture, &mut socket).await;
 
-    // The flat history this build cannot parse is still appended to, so wait on the file.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let data = tokio::fs::read_to_string(&flat_history)
-            .await
-            .unwrap_or_default();
-        if data.contains(&turn.to_string()) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the turn was never appended to the flat history"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let before = tokio::fs::read(&flat_history).await.unwrap();
-    FlatThread {
-        fixture,
-        socket,
-        turn,
-        flat_history,
-        before,
-    }
-}
+    fixture.release();
+    expect_late_item_completion(&mut socket).await;
 
-/// A thread still on the format 1 flat layout has no per-turn payload to amend. The amendment is
-/// reported unsupported, nothing is written, and the late completion behaves exactly as it did
-/// before durable amendments existed.
-#[tokio::test]
-async fn a_flat_layout_thread_is_unsupported_and_behaves_as_before() {
-    let mut flat = flat_thread_with_a_persisted_turn(LateKind::Command).await;
-    let turn = flat.turn;
-
-    flat.fixture.release();
-    expect_late_item_completion(&mut flat.socket).await;
-
-    // Today's behaviour, unchanged: the live client saw it, and nothing durable moved.
-    flat.assert_nothing_written().await;
-    let fixture = &flat.fixture;
-    // And the runtime copy was dropped, as it is today: the route has nothing left to serve. (The
-    // status is the corrupt-history reader's, not the amendment's — this thread is unreadable by
-    // construction, which is the only way a live thread is still on format 1.)
-    let response = fixture
-        .get(&fixture.url(&format!(
-            "/turns/{turn}/items/{}/command-output",
-            fixture.item_id()
-        )))
-        .await;
-    assert_ne!(response.status(), 200);
-    assert!(!response.text().await.unwrap().contains(LATE_OUTPUT));
-}
-
-/// A backgrounded sub-agent's outcome row on a flat-layout thread: nothing is written, the open
-/// browser still gets the row, and an operator is told the turn on disk will not carry it.
-#[tokio::test]
-#[traced_test]
-async fn a_late_subagent_outcome_on_a_flat_layout_thread_is_unsupported_but_still_shown() {
-    let mut flat = flat_thread_with_a_persisted_turn(LateKind::SubagentOutcome).await;
-
-    flat.fixture.release();
-    expect_late_item_completion(&mut flat.socket).await;
-
-    flat.assert_nothing_written().await;
-    logs_assert(|lines: &[&str]| {
-        let warned = lines.iter().any(|line| {
-            line.contains("WARN")
-                && line.contains("action=\"amend_turn_item\"")
-                && line.contains("kind=\"subagent_outcome\"")
-                && line.contains("shown but not persisted")
-        });
-        if warned {
-            Ok(())
-        } else {
-            Err("no warn-level unsupported sub-agent outcome amendment was logged".into())
-        }
-    });
+    let settled = wait_for_settled_item(&fixture, turn).await;
+    let ItemPayload::Activity {
+        subagent: Some(link),
+        ..
+    } = &settled.payload
+    else {
+        panic!("expected a sub-agent outcome, got {:?}", settled.payload);
+    };
+    assert_eq!(link.harness_thread_id, "task:toolu_late");
 }
 
 // ---- H7: damaged record surfaced ----

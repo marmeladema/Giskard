@@ -205,6 +205,18 @@ async fn migrate_storage_converts_flat_threads_and_prune_legacy_removes_the_orig
         String::from_utf8(output.stdout).unwrap()
     };
 
+    // Before the migration the store refuses its turns, and `list-threads` says what to run.
+    assert!(matches!(
+        store.load_all_turns(project_id, thread_id).await,
+        Err(giskard_core::PersistError::NeedsMigration { .. })
+    ));
+    let listed = admin(&["list-threads", &project_id.to_string()]);
+    assert!(
+        listed.contains(&format!("{thread_id}  Flat thread"))
+            && listed.contains("(needs migrate-storage)"),
+        "{listed}"
+    );
+
     let dry_run = admin(&["migrate-storage", "--dry-run"]);
     assert!(dry_run.contains("would migrate (format 1)"), "{dry_run}");
     assert!(
@@ -286,6 +298,11 @@ async fn migrate_storage_converts_flat_threads_and_prune_legacy_removes_the_orig
     assert!(
         admin(&["migrate-storage", "--dry-run"]).contains("would migrate 0 thread(s)"),
         "the plan agrees with the run once there is nothing left to do"
+    );
+
+    assert!(
+        !admin(&["list-threads", &project_id.to_string()]).contains("needs migrate-storage"),
+        "nothing is left to migrate"
     );
 
     // Reading the migrated thread yields the same turn.

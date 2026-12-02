@@ -92,6 +92,43 @@ pub async fn persist_primary_thread_on(
     thread_id
 }
 
+/// A primary thread laid out the way a store wrote it before the per-turn payload split (format
+/// 1): its record at `threads/<id>.json`, and one whole `Turn` per line in `threads/<id>.jsonl`.
+/// The server lists such a thread and refuses its turns until `giskard-admin migrate-storage`.
+pub async fn persist_format1_thread(
+    store: &PersistStore,
+    project_id: ProjectId,
+    thread_id: ThreadId,
+    model: ModelRef,
+    turns: &[Turn],
+) -> ThreadId {
+    persist_primary_thread(store, project_id, thread_id, "native-format1", model).await;
+    let record = store
+        .load_thread(project_id, thread_id)
+        .await
+        .expect("read the record back")
+        .expect("the record exists");
+    let threads_dir = store.threads_dir(project_id);
+    tokio::fs::remove_dir_all(threads_dir.join(thread_id.to_string()))
+        .await
+        .expect("remove the current layout");
+    tokio::fs::write(
+        threads_dir.join(format!("{thread_id}.json")),
+        serde_json::to_vec_pretty(&record).expect("serialize the record"),
+    )
+    .await
+    .expect("write the format 1 record");
+    let mut history = String::new();
+    for turn in turns {
+        history.push_str(&serde_json::to_string(turn).expect("serialize a turn"));
+        history.push('\n');
+    }
+    tokio::fs::write(threads_dir.join(format!("{thread_id}.jsonl")), history)
+        .await
+        .expect("write the format 1 history");
+    thread_id
+}
+
 /// A persisted sub-agent of `parent`, as a harness discovery would have left it.
 pub async fn persist_subagent_thread(
     store: &PersistStore,

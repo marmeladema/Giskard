@@ -1,0 +1,24 @@
+[package]
+name = "giskard-admin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "giskard-admin"
+path = "src/main.rs"
+
+[dependencies]
+giskard-core = { workspace = true }
+giskard-persist = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+ulid = { workspace = true }
+argon2 = { workspace = true }
+rand = { workspace = true }
+rpassword = "7"
+
+[dev-dependencies]
+tempfile = { workspace = true }

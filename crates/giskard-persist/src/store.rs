@@ -20,8 +20,7 @@ use crate::PersistError;
 use crate::atomic::{atomic_write, atomic_write_json, read_json, read_json_or_quarantine};
 use crate::config::{Config, HarnessCatalog};
 use crate::history::{self, HistoryHeader, TurnRecord};
-use crate::layout::{ThreadLayout, ThreadPaths};
-use crate::migrate::{self, MigrationOutcome};
+use crate::layout::ThreadPaths;
 use giskard_core::diff::CapturedDiffRecord;
 use giskard_core::{CapturedDiffContent, DiffId};
 
@@ -201,16 +200,6 @@ pub struct OrphanSweep {
     pub refusal: Option<String>,
 }
 
-/// Whether a late item completion could be recorded durably for this thread.
-///
-/// `Unsupported` is not a failure: it is a thread whose layout has no per-turn payload file to
-/// amend, and the caller keeps the behaviour it had before amendments existed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AmendOutcome {
-    Amended,
-    Unsupported,
-}
-
 /// Result after a turn was appended to authoritative history.
 ///
 /// A metadata failure is distinct from an append failure because the history line remains durable
@@ -388,76 +377,6 @@ where
     }
 }
 
-pub(crate) fn parse_turn_history(path: &Path, data: &str) -> Result<Vec<Turn>, PersistError> {
-    let lines: Vec<&str> = data.lines().filter(|l| !l.trim().is_empty()).collect();
-    let mut turns = Vec::with_capacity(lines.len());
-    let mut seen_turn_ids = HashSet::new();
-    let last = lines.len().saturating_sub(1);
-    for (i, line) in lines.iter().enumerate() {
-        match serde_json::from_str::<Turn>(line) {
-            Ok(turn) => {
-                if !seen_turn_ids.insert(turn.id) {
-                    tracing::warn!(
-                        path = %path.display(),
-                        turn_id = %turn.id,
-                        line = i + 1,
-                        "skipping duplicate turn id in history"
-                    );
-                    continue;
-                }
-                for item in &turn.items {
-                    if crate::command_output::missing_command_output_sizes(&item.payload) {
-                        tracing::warn!(
-                            path = %path.display(),
-                            turn_id = %turn.id,
-                            item_id = %item.id,
-                            "truncated command output has no original size; using the size of \
-                             what was kept"
-                        );
-                    }
-                    let (ignored_bytes, ignored_lines) =
-                        crate::command_output::ignored_command_output_metadata(&item.payload);
-                    if ignored_bytes {
-                        tracing::warn!(
-                            path = %path.display(),
-                            turn_id = %turn.id,
-                            item_id = %item.id,
-                            field = "output_original_bytes",
-                            "ignoring command-output metadata field because output is not truncated"
-                        );
-                    }
-                    if ignored_lines {
-                        tracing::warn!(
-                            path = %path.display(),
-                            turn_id = %turn.id,
-                            item_id = %item.id,
-                            field = "output_original_lines",
-                            "ignoring command-output metadata field because output is not truncated"
-                        );
-                    }
-                }
-                turns.push(turn);
-            }
-            Err(e) if i == last => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "skipping torn final turn line in history"
-                );
-            }
-            Err(e) => {
-                return Err(PersistError::Corrupt(format!(
-                    "{}: line {}: {}",
-                    path.display(),
-                    i + 1,
-                    e
-                )));
-            }
-        }
-    }
-    Ok(turns)
-}
-
 /// Reassemble whole `Turn` values from a format 2 index plus one payload file per turn.
 ///
 /// A turn whose payload is missing, damaged, or written in a format this build does not understand
@@ -527,9 +446,10 @@ pub struct ValidationReport {
     /// Damage: a file that does not parse, a turn without its payload, a record this build could
     /// not read or had to read around. `giskard-admin validate` fails on any of these.
     pub errors: Vec<(PathBuf, String)>,
-    /// Worth knowing, never a failure: the torn lines a crash mid-append leaves in a payload.
-    /// They are tolerated by design and left in place as evidence, so a check that failed on
-    /// them could never pass again for that thread.
+    /// Worth knowing, never a failure: the torn lines a crash mid-append leaves in a payload,
+    /// tolerated by design and left in place as evidence, so a check that failed on them could
+    /// never pass again for that thread; and a thread whose turns are still format 1, which is
+    /// not damage but work for `giskard-admin migrate-storage`.
     pub notes: Vec<(PathBuf, String)>,
 }
 
@@ -581,19 +501,6 @@ pub struct PersistStore {
     /// histories when the user switches between already-opened threads.
     history_cache: RwLock<HashMap<(ProjectId, ThreadId), Arc<HistoryCacheEntry>>>,
     // ENTITY-AUTHORITY-EXCEPTION:
-    // Role: Remember failed per-thread legacy migration decisions for this store process.
-    // Source of truth: The durable layout determines migratability; this only suppresses retries.
-    // Structural reason: Migration belongs to the lower persistence crate and spans server owners.
-    // Synchronization: The RwLock protects membership checks and insertion.
-    // Invalidation/removal: The cache is process-scoped and disappears when PersistStore is dropped.
-    /// Threads whose migration to the current layout was attempted and could not proceed.
-    ///
-    /// Without this, a thread with an unparseable format 1 history re-reads and re-parses that
-    /// whole file, takes the per-thread lock, and logs an error on *every* store call — including
-    /// the read paths that previously took no lock at all. Nothing here changes what a caller sees;
-    /// it only stops the store from retrying a decision it has already made this process.
-    unmigratable: RwLock<HashSet<(ProjectId, ThreadId)>>,
-    // ENTITY-AUTHORITY-EXCEPTION:
     // Role: Hold each thread's open live turn file and say which live files a running turn owns.
     // Source of truth: The live file on disk is the durable record; this only tracks its writer.
     // Structural reason: The writer handle and ownership must live beside the store's file writes.
@@ -639,7 +546,6 @@ impl PersistStore {
             project_index_lock: Mutex::new(()),
             thread_locks: Mutex::new(HashMap::new()),
             history_cache: RwLock::new(HashMap::new()),
-            unmigratable: RwLock::new(HashSet::new()),
             live_turns: Mutex::new(HashMap::new()),
         }
     }
@@ -682,109 +588,59 @@ impl PersistStore {
         self.project_dir(id).join("project.json")
     }
 
-    fn threads_dir(&self, id: ProjectId) -> PathBuf {
+    /// `projects/<id>/threads/`, where every thread of the project is stored.
+    pub fn threads_dir(&self, id: ProjectId) -> PathBuf {
         self.project_dir(id).join("threads")
     }
 
     // ---- Layout resolution (§5.2) ----
     //
-    // The store holds a mix of format 1 and format 2 threads for as long as an unmigrated thread
-    // survives, and *every* thread file operation resolves differently between them. Resolution is
-    // centralized here so no call site can branch on only one of the two shapes.
+    // A thread's record (`ThreadFile`) has the same format in either place it can be, so it is
+    // found wherever it is. Its turns are read and written only in the directory: a thread whose
+    // turns are still format 1 is refused until `giskard-admin migrate-storage` moves them. The
+    // two concerns stay apart so a thread that cannot be opened is still listed, and can be
+    // renamed, archived or deleted.
 
-    /// Which layout this thread is actually stored in.
+    fn thread_paths(&self, project: ProjectId, thread: ThreadId) -> ThreadPaths {
+        ThreadPaths::new(self.threads_dir(project), thread)
+    }
+
+    /// Whether a format 1 original of this thread is still at the top of `threads/`.
     ///
-    /// Structural, not recorded anywhere: the directory either exists or it does not. A thread with
-    /// nothing on disk resolves to the current layout, so a first write creates format 2.
-    async fn thread_layout(&self, project: ProjectId, thread: ThreadId) -> ThreadLayout {
-        let threads_dir = self.threads_dir(project);
-        if is_dir(&threads_dir.join(thread.to_string())).await {
-            return ThreadLayout::Directory;
-        }
-        if path_exists(&threads_dir.join(format!("{thread}.json"))).await
-            || path_exists(&threads_dir.join(format!("{thread}.jsonl"))).await
-        {
-            return ThreadLayout::Flat;
-        }
-        ThreadLayout::Directory
+    /// Either a thread `giskard-admin` has not migrated, or one whose migration stopped between
+    /// committing the directory and moving the originals under `legacy/`. Running the migration
+    /// again finishes both.
+    async fn has_flat_files(&self, project: ProjectId, thread: ThreadId) -> bool {
+        let paths = self.thread_paths(project, thread);
+        path_exists(&paths.flat_metadata()).await || path_exists(&paths.flat_history()).await
     }
 
-    async fn thread_paths(&self, project: ProjectId, thread: ThreadId) -> ThreadPaths {
-        ThreadPaths::new(
-            self.threads_dir(project),
-            thread,
-            self.thread_layout(project, thread).await,
-        )
-    }
-
-    /// Paths for a thread already known to be in the current layout, without re-resolving.
-    fn current_thread_paths(&self, project: ProjectId, thread: ThreadId) -> ThreadPaths {
-        ThreadPaths::new(self.threads_dir(project), thread, ThreadLayout::Directory)
-    }
-
-    /// Migrate this thread to the current layout if it is not already there.
+    /// Refuse an operation on this thread's turns if they are still format 1.
     ///
-    /// Called at the top of every public thread entry point, *before* that entry point takes the
-    /// per-thread lock, because migration itself runs under that lock and the lock is not
-    /// reentrant. Migration is monotonic, so releasing the lock in between cannot un-migrate.
-    ///
-    /// Returns the layout the thread is actually in afterwards: a migration that cannot proceed
-    /// (an unparseable format 1 history, a failed rename) leaves the thread readable and writable
-    /// exactly as it is today rather than failing the caller's operation.
-    async fn ensure_migrated(&self, project: ProjectId, thread: ThreadId) -> ThreadLayout {
-        let threads_dir = self.threads_dir(project);
-        let has_flat = path_exists(&threads_dir.join(format!("{thread}.json"))).await
-            || path_exists(&threads_dir.join(format!("{thread}.jsonl"))).await;
-        if !has_flat {
-            // The overwhelmingly common case: a format 2 thread, or one with nothing on disk yet.
-            // One `stat` and no lock.
-            return ThreadLayout::Directory;
+    /// Called at the top of every public turn operation, and by the server before it opens a
+    /// thread, so the refusal comes before any harness starts. It checks for either original, not only
+    /// the format 1 history: a format 1 thread with no turns yet has only its record, and letting
+    /// a first turn create `threads/<id>/` would hide that record behind the directory.
+    pub async fn require_current_turns(
+        &self,
+        project: ProjectId,
+        thread: ThreadId,
+    ) -> Result<(), PersistError> {
+        if self.has_flat_files(project, thread).await {
+            return Err(PersistError::NeedsMigration { thread });
         }
-        if self.unmigratable.read().await.contains(&(project, thread)) {
-            return self.thread_layout(project, thread).await;
-        }
-
-        let lock = self.thread_lock(thread).await;
-        let _guard = lock.lock().await;
-        self.migrate_thread_unlocked(project, thread).await
+        Ok(())
     }
 
-    /// Migrate under an already-held thread lock, and report the layout that resulted.
-    ///
-    /// Never fails the caller: a migration that cannot proceed is logged, remembered, and left on
-    /// the layout it could not leave.
-    async fn migrate_thread_unlocked(&self, project: ProjectId, thread: ThreadId) -> ThreadLayout {
-        match migrate::migrate_thread(&self.threads_dir(project), thread).await {
-            Ok(MigrationOutcome::Migrated | MigrationOutcome::FinishedLegacyMove) => {
-                // History moved file; anything parsed from the old path is stale.
-                self.invalidate_history_cache(project, thread).await;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::error!(
-                    %project,
-                    %thread,
-                    %error,
-                    action = "migrate_thread",
-                    "thread storage migration failed; continuing on the existing layout"
-                );
-                self.unmigratable.write().await.insert((project, thread));
-            }
-        }
-        self.thread_layout(project, thread).await
-    }
-
-    /// Forget that a thread could not be migrated, so the next open tries again.
-    ///
-    /// Called wherever the reason might have changed: an explicit `giskard-admin` run, and deletion
-    /// (which frees the id for a thread that has nothing to do with the one that failed).
-    async fn clear_unmigratable(&self, project: ProjectId, thread: ThreadId) {
-        self.unmigratable.write().await.remove(&(project, thread));
-    }
-
-    /// The thread metadata record, wherever this thread keeps it.
+    /// The thread's record: `threads/<id>/thread.json`, or `threads/<id>.json` for a thread whose
+    /// turns were never migrated. The directory wins when both exist, since a migration commits
+    /// the directory before it moves the original away.
     async fn thread_json_path(&self, project: ProjectId, thread: ThreadId) -> PathBuf {
-        self.thread_paths(project, thread).await.metadata()
+        let paths = self.thread_paths(project, thread);
+        if !is_dir(&paths.dir()).await && path_exists(&paths.flat_metadata()).await {
+            return paths.flat_metadata();
+        }
+        paths.metadata()
     }
 
     async fn history_file_meta(
@@ -849,7 +705,7 @@ impl PersistStore {
         project: ProjectId,
         thread: ThreadId,
     ) -> Result<Option<Arc<HistoryCacheEntry>>, PersistError> {
-        let paths = self.thread_paths(project, thread).await;
+        let paths = self.thread_paths(project, thread);
         let Some(meta) = self.history_file_meta(&paths.history()).await? else {
             self.invalidate_history_cache(project, thread).await;
             return Ok(None);
@@ -881,10 +737,6 @@ impl PersistStore {
             .write()
             .await
             .retain(|(cached_project, _), _| *cached_project != project);
-        self.unmigratable
-            .write()
-            .await
-            .retain(|(cached_project, _)| *cached_project != project);
     }
 
     async fn update_history_cache_after_append(
@@ -1065,12 +917,10 @@ impl PersistStore {
         project: ProjectId,
         thread: ThreadId,
     ) -> Result<Option<ThreadFile>, PersistError> {
-        self.ensure_migrated(project, thread).await;
         self.load_thread_unlocked(project, thread).await
     }
 
-    /// Load a thread file without migrating first — for callers already holding the thread lock,
-    /// which migration itself takes.
+    /// Load a thread file, for callers already holding the thread lock.
     async fn load_thread_unlocked(
         &self,
         project: ProjectId,
@@ -1096,7 +946,6 @@ impl PersistStore {
         project: ProjectId,
         thread: &ThreadFile,
     ) -> Result<(), PersistError> {
-        self.ensure_migrated(project, thread.id).await;
         let lock = self.thread_lock(thread.id).await;
         let _guard = lock.lock().await;
         self.save_thread_unlocked(project, thread).await
@@ -1125,7 +974,6 @@ impl PersistStore {
                 thread.id, thread.project_id
             )));
         }
-        self.ensure_migrated(project, thread.id).await;
         let lock = self.thread_lock(thread.id).await;
         let _guard = lock.lock().await;
         if self
@@ -1192,7 +1040,6 @@ impl PersistStore {
     where
         F: FnOnce(&mut ThreadFile),
     {
-        self.ensure_migrated(project, thread).await;
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
         self.update_thread_with_recency_unlocked(project, thread, recency, f)
@@ -1306,7 +1153,7 @@ impl PersistStore {
         turn: &Turn,
         captured: &[CapturedDiffRecord],
     ) -> Result<(), PersistError> {
-        self.ensure_migrated(project, thread).await;
+        self.require_current_turns(project, thread).await?;
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
         self.append_turn_unlocked(project, thread, turn, captured, PayloadSource::Write)
@@ -1323,8 +1170,8 @@ impl PersistStore {
         thread: ThreadId,
         created_at: DateTime<Utc>,
     ) -> Result<(), PersistError> {
-        let paths = self.thread_paths(project, thread).await;
-        if paths.layout() == ThreadLayout::Flat || path_exists(&paths.history()).await {
+        let paths = self.thread_paths(project, thread);
+        if path_exists(&paths.history()).await {
             return Ok(());
         }
         atomic_write(
@@ -1344,77 +1191,62 @@ impl PersistStore {
         captured: &[CapturedDiffRecord],
         source: PayloadSource,
     ) -> Result<(), PersistError> {
-        let paths = self.thread_paths(project, thread).await;
+        let paths = self.thread_paths(project, thread);
         let path = paths.history();
 
-        // `Some` for a flat-layout thread, whose one line holds the whole turn. `linked` is whether
-        // the payload is the thread's live file under its committed name, given by this commit or
-        // by the recovery calling it; the file then still has its live name too.
-        let (flat_line, linked) = match paths.layout() {
-            // A thread whose format 1 history could not be migrated (an unparseable interior line)
-            // keeps behaving exactly as it does today rather than losing the append.
-            ThreadLayout::Flat => {
-                let persisted = history::turn_with_inline_diffs(turn, captured)?;
-                let mut line = serde_json::to_string(&persisted)
-                    .map_err(|e| PersistError::Serialize(e.to_string()))?;
-                line.push('\n');
-                (Some(line), false)
-            }
-            ThreadLayout::Directory => {
-                let payload_path = paths.turn_payload(turn.id);
-                // A turn with a live file is finished in place: its records are already on disk,
-                // so the commit appends what the file still lacks, the status and diffs and any
-                // item an append missed, and renames it to `payload_path`. A file that cannot
-                // be finished fails the commit and stays where it is: it is never replaced by
-                // a whole write, which would mean deleting the one copy already durable.
-                let linked = match source {
-                    PayloadSource::InPlace => true,
-                    PayloadSource::Write => match self
-                        .finish_live_turn_unlocked(project, thread, &paths, turn, captured)
-                        .await
-                    {
-                        live_turn::LiveFinish::Linked => true,
-                        live_turn::LiveFinish::NotLive => false,
-                        live_turn::LiveFinish::Blocked(error) => return Err(error),
-                    },
-                };
-                if linked {
-                    // The payload was just moved into place by this commit or by recovery; the
-                    // branch below is for a payload that was already there.
-                } else if path_exists(&payload_path).await {
-                    // A repeat of a turn whose payload is already durable. The index folds turn
-                    // records first-wins, so replacing the payload here would leave the winning
-                    // record describing bytes it never indexed. The other producer of a payload
-                    // that exists at this point, a live turn file linked into place, arrives
-                    // through `linked` instead and does not warn.
-                    //
-                    // The one case where the two diverge is a *retry* after the index append
-                    // failed: the second attempt skips the payload write and appends its own
-                    // record, so the record that wins was not the one whose write produced the
-                    // file. That is sound only because a retry re-serializes the same turn, making
-                    // the bytes identical — a caller that re-appended a *different* turn under an
-                    // id already on disk would be defeating the first-wins rule, not exercising
-                    // this path.
-                    tracing::warn!(
-                        %project,
-                        %thread,
-                        turn_id = %turn.id,
-                        action = "append_turn",
-                        "turn payload already exists; keeping the durable one"
-                    );
-                } else {
-                    atomic_write(
-                        &payload_path,
-                        &history::payload_file_bytes_with_diffs(turn, captured)?,
-                    )
-                    .await?;
-                }
-                (None, linked)
-            }
+        // `linked` is whether the payload is the thread's live file under its committed name, given
+        // by this commit or by the recovery calling it; the file then still has its live name too.
+        let payload_path = paths.turn_payload(turn.id);
+        // A turn with a live file is finished in place: its records are already on disk,
+        // so the commit appends what the file still lacks, the status and diffs and any
+        // item an append missed, and renames it to `payload_path`. A file that cannot
+        // be finished fails the commit and stays where it is: it is never replaced by
+        // a whole write, which would mean deleting the one copy already durable.
+        let linked = match source {
+            PayloadSource::InPlace => true,
+            PayloadSource::Write => match self
+                .finish_live_turn_unlocked(project, thread, &paths, turn, captured)
+                .await
+            {
+                live_turn::LiveFinish::Linked => true,
+                live_turn::LiveFinish::NotLive => false,
+                live_turn::LiveFinish::Blocked(error) => return Err(error),
+            },
         };
+        if linked {
+            // The payload was just moved into place by this commit or by recovery; the
+            // branch below is for a payload that was already there.
+        } else if path_exists(&payload_path).await {
+            // A repeat of a turn whose payload is already durable. The index folds turn
+            // records first-wins, so replacing the payload here would leave the winning
+            // record describing bytes it never indexed. The other producer of a payload
+            // that exists at this point, a live turn file linked into place, arrives
+            // through `linked` instead and does not warn.
+            //
+            // The one case where the two diverge is a *retry* after the index append
+            // failed: the second attempt skips the payload write and appends its own
+            // record, so the record that wins was not the one whose write produced the
+            // file. That is sound only because a retry re-serializes the same turn, making
+            // the bytes identical — a caller that re-appended a *different* turn under an
+            // id already on disk would be defeating the first-wins rule, not exercising
+            // this path.
+            tracing::warn!(
+                %project,
+                %thread,
+                turn_id = %turn.id,
+                action = "append_turn",
+                "turn payload already exists; keeping the durable one"
+            );
+        } else {
+            atomic_write(
+                &payload_path,
+                &history::payload_file_bytes_with_diffs(turn, captured)?,
+            )
+            .await?;
+        }
 
         let indexed = self
-            .append_index_line_unlocked(project, thread, turn, &path, flat_line)
+            .append_index_line_unlocked(project, thread, turn, &path)
             .await;
         if linked {
             // The live file has both names. Which one goes depends on the index record: the
@@ -1431,26 +1263,19 @@ impl PersistStore {
     }
 
     /// Append a turn's index record, with the header first when the index is new, and update the
-    /// parsed cache. `flat_line` is the whole line of a flat-layout thread, which has no index.
+    /// parsed cache.
     async fn append_index_line_unlocked(
         &self,
         project: ProjectId,
         thread: ThreadId,
         turn: &Turn,
         path: &Path,
-        flat_line: Option<String>,
     ) -> Result<(), PersistError> {
-        let line = match flat_line {
-            Some(line) => line,
-            None => {
-                let mut line = String::new();
-                if !path_exists(path).await {
-                    line.push_str(&HistoryHeader::new(thread, turn.started_at).line()?);
-                }
-                line.push_str(&TurnRecord::from_turn(turn).line()?);
-                line
-            }
-        };
+        let mut line = String::new();
+        if !path_exists(path).await {
+            line.push_str(&HistoryHeader::new(thread, turn.started_at).line()?);
+        }
+        line.push_str(&TurnRecord::from_turn(turn).line()?);
         let appended_len = line.len() as u64;
         let bytes = line.into_bytes();
 
@@ -1531,18 +1356,12 @@ impl PersistStore {
         thread: ThreadId,
         turn: TurnId,
         item: &Item,
-    ) -> Result<AmendOutcome, PersistError> {
-        self.ensure_migrated(project, thread).await;
+    ) -> Result<(), PersistError> {
+        self.require_current_turns(project, thread).await?;
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
 
-        let paths = self.thread_paths(project, thread).await;
-        // A flat thread keeps one line per turn with its items inline: there is no per-turn file to
-        // append to, and rewriting the shared append-only history to amend one turn is exactly what
-        // the directory layout exists to avoid.
-        if paths.layout() == ThreadLayout::Flat {
-            return Ok(AmendOutcome::Unsupported);
-        }
+        let paths = self.thread_paths(project, thread);
 
         // A crashed turn not yet committed is amended in its live file, which is where every
         // reader finds it until recovery renames it into `turns/`.
@@ -1604,7 +1423,7 @@ impl PersistStore {
             newline_inserted,
             "amended a persisted turn with a late item completion"
         );
-        Ok(AmendOutcome::Amended)
+        Ok(())
     }
 
     /// Append a completed turn and fold its usage into metadata under one per-thread lock.
@@ -1629,7 +1448,7 @@ impl PersistStore {
         turn: &Turn,
         captured: &[CapturedDiffRecord],
     ) -> Result<TurnCommitOutcome, PersistError> {
-        self.ensure_migrated(project, thread).await;
+        self.require_current_turns(project, thread).await?;
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
         self.append_turn_with_diffs_and_update_aggregates_unlocked(
@@ -1681,10 +1500,8 @@ impl PersistStore {
         })
     }
 
-    /// Read and parse the history from disk, retrying while the index file changes underneath.
-    ///
-    /// Format 1 parses whole turns from the one file; format 2 parses the index and then opens one
-    /// payload file per turn.
+    /// Read and parse the history from disk, retrying while the index file changes underneath: the
+    /// index, then one payload file per turn.
     async fn load_all_turns_uncached(
         &self,
         paths: &ThreadPaths,
@@ -1709,10 +1526,7 @@ impl PersistStore {
                     "history file changed while loading; retry limit exceeded".into(),
                 ));
             }
-            let turns = match paths.layout() {
-                ThreadLayout::Flat => parse_turn_history(&path, &data)?,
-                ThreadLayout::Directory => assemble_turns(paths, &path, &data).await?,
-            };
+            let turns = assemble_turns(paths, &path, &data).await?;
             return Ok(Some((turns, meta_after)));
         }
         Err(PersistError::Io(
@@ -1750,20 +1564,14 @@ impl PersistStore {
         thread: ThreadId,
     ) -> Result<Vec<TurnRecord>, PersistError> {
         let started_at = std::time::Instant::now();
-        let paths = self.thread_paths(project, thread).await;
+        let paths = self.thread_paths(project, thread);
         let path = paths.history();
         let data = match tokio::fs::read_to_string(&path).await {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
             Err(e) => return Err(PersistError::Io(e.to_string())),
         };
-        let records = match paths.layout() {
-            ThreadLayout::Directory => history::parse_history_index(&path, &data),
-            ThreadLayout::Flat => Ok(parse_turn_history(&path, &data)?
-                .iter()
-                .map(TurnRecord::from_turn)
-                .collect()),
-        }?;
+        let records = history::parse_history_index(&path, &data)?;
         tracing::debug!(
             %project,
             %thread,
@@ -1788,7 +1596,7 @@ impl PersistStore {
         project: ProjectId,
         thread: ThreadId,
     ) -> Result<Vec<TurnRecord>, PersistError> {
-        self.ensure_migrated(project, thread).await;
+        self.require_current_turns(project, thread).await?;
         self.load_turn_records_unlocked(project, thread).await
     }
 
@@ -1800,25 +1608,12 @@ impl PersistStore {
         turn: TurnId,
         diff_id: &DiffId,
     ) -> Result<Option<CapturedDiffContent>, PersistError> {
-        self.ensure_migrated(project, thread).await;
+        self.require_current_turns(project, thread).await?;
         let records = self.load_turn_records_unlocked(project, thread).await?;
         if !records.iter().any(|record| record.turn_id == turn) {
             return Ok(None);
         }
-        let paths = self.thread_paths(project, thread).await;
-        if paths.layout() == ThreadLayout::Flat {
-            let path = paths.history();
-            let data = match tokio::fs::read_to_string(&path).await {
-                Ok(data) => data,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(PersistError::Io(error.to_string())),
-            };
-            let turns = parse_turn_history(&path, &data)?;
-            let Some(turn) = turns.iter().find(|candidate| candidate.id == turn) else {
-                return Ok(None);
-            };
-            return Ok(history::captured_diff_contents(turn).remove(diff_id));
-        }
+        let paths = self.thread_paths(project, thread);
         let Some((_, payload)) = live_turn::read_turn_payload_of(&paths, turn).await? else {
             return Ok(None);
         };
@@ -1847,29 +1642,15 @@ impl PersistStore {
         thread: ThreadId,
         turn: TurnId,
     ) -> Result<Option<Vec<Item>>, PersistError> {
-        self.ensure_migrated(project, thread).await;
+        self.require_current_turns(project, thread).await?;
         let records = self.load_turn_records_unlocked(project, thread).await?;
         if !records.iter().any(|record| record.turn_id == turn) {
             return Ok(None);
         }
-        let paths = self.thread_paths(project, thread).await;
-        let loaded_items = if paths.layout() == ThreadLayout::Flat {
-            let path = paths.history();
-            let data = match tokio::fs::read_to_string(&path).await {
-                Ok(data) => data,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(PersistError::Io(error.to_string())),
-            };
-            parse_turn_history(&path, &data)?
-                .into_iter()
-                .find(|candidate| candidate.id == turn)
-                .map(|turn| turn.items)
-        } else {
-            live_turn::read_turn_payload_of(&paths, turn)
-                .await?
-                .map(|(_, payload)| payload.items)
-        };
-        Ok(loaded_items)
+        let paths = self.thread_paths(project, thread);
+        Ok(live_turn::read_turn_payload_of(&paths, turn)
+            .await?
+            .map(|(_, payload)| payload.items))
     }
 
     /// Load one terminal command's retained output from an indexed immutable turn payload.
@@ -1953,7 +1734,7 @@ impl PersistStore {
         end: usize,
         limit: usize,
     ) -> (Vec<Turn>, usize, bool) {
-        let paths = self.thread_paths(project, thread).await;
+        let paths = self.thread_paths(project, thread);
         let mut turns = Vec::with_capacity(limit.min(end));
         let mut cursor = end;
         let mut attempted_records = 0;
@@ -1976,7 +1757,7 @@ impl PersistStore {
     ) -> Vec<Turn> {
         let started_at = std::time::Instant::now();
         let selected_records = records.len();
-        let paths = self.thread_paths(project, thread).await;
+        let paths = self.thread_paths(project, thread);
         let turns = assemble_turn_records(&paths, records).await;
         tracing::debug!(
             %project,
@@ -1999,7 +1780,7 @@ impl PersistStore {
         project: ProjectId,
         thread: ThreadId,
     ) -> Result<Vec<Turn>, PersistError> {
-        self.ensure_migrated(project, thread).await;
+        self.require_current_turns(project, thread).await?;
         let mut turns = self.load_all_turns_unlocked(project, thread).await?;
         // The same crashed-turn view as the index reads (spec LF5). The cache behind
         // `load_all_turns_unlocked` stays index-only, so it never has to be told about the file.
@@ -2011,8 +1792,8 @@ impl PersistStore {
         Ok(turns)
     }
 
-    /// [`Self::load_all_turns`] without the migration check, for callers already holding the
-    /// thread lock — which migration itself takes, so calling the public one there would deadlock.
+    /// The indexed turns of [`Self::load_all_turns`], through the parsed cache: without the check
+    /// for format 1 turns, which the caller has made, and without a crashed live turn.
     async fn load_all_turns_unlocked(
         &self,
         project: ProjectId,
@@ -2034,44 +1815,31 @@ impl PersistStore {
         before: Option<TurnId>,
         limit: usize,
     ) -> Result<(Vec<Turn>, bool), PersistError> {
-        self.ensure_migrated(project, thread).await;
-        let paths = self.thread_paths(project, thread).await;
-        if paths.layout() == ThreadLayout::Directory {
-            let started_at = std::time::Instant::now();
-            let records = self.load_turn_records_unlocked(project, thread).await?;
-            let total_records = records.len();
-            let end = match before {
-                Some(cursor) => records
-                    .iter()
-                    .position(|record| record.turn_id == cursor)
-                    .unwrap_or(records.len()),
-                None => records.len(),
-            };
-            let (turns, attempted_records, has_more) = self
-                .load_history_page_records(project, thread, &records, end, limit)
-                .await;
-            tracing::debug!(
-                %project,
-                %thread,
-                action = "load_history_page",
-                total_records,
-                attempted_records,
-                returned_turns = turns.len(),
-                elapsed_ms = started_at.elapsed().as_millis(),
-                "loaded bounded history page"
-            );
-            return Ok((turns, has_more));
-        }
-        let Some(entry) = self.current_history_cache_entry(project, thread).await? else {
-            return Ok((vec![], false));
-        };
-        let all = entry.turns.read().await;
+        self.require_current_turns(project, thread).await?;
+        let started_at = std::time::Instant::now();
+        let records = self.load_turn_records_unlocked(project, thread).await?;
+        let total_records = records.len();
         let end = match before {
-            Some(cursor) => all.iter().position(|t| t.id == cursor).unwrap_or(all.len()),
-            None => all.len(),
+            Some(cursor) => records
+                .iter()
+                .position(|record| record.turn_id == cursor)
+                .unwrap_or(records.len()),
+            None => records.len(),
         };
-        let start = end.saturating_sub(limit);
-        Ok((all[start..end].to_vec(), start > 0))
+        let (turns, attempted_records, has_more) = self
+            .load_history_page_records(project, thread, &records, end, limit)
+            .await;
+        tracing::debug!(
+            %project,
+            %thread,
+            action = "load_history_page",
+            total_records,
+            attempted_records,
+            returned_turns = turns.len(),
+            elapsed_ms = started_at.elapsed().as_millis(),
+            "loaded bounded history page"
+        );
+        Ok((turns, has_more))
     }
 
     /// Load the turns persisted strictly after the `after` cursor (a `TurnId`), oldest-first — the
@@ -2084,50 +1852,39 @@ impl PersistStore {
         thread: ThreadId,
         after: TurnId,
     ) -> Result<Option<Vec<Turn>>, PersistError> {
-        self.ensure_migrated(project, thread).await;
-        let paths = self.thread_paths(project, thread).await;
-        if paths.layout() == ThreadLayout::Directory {
-            let started_at = std::time::Instant::now();
-            let records = self.load_turn_records_unlocked(project, thread).await?;
-            let total_records = records.len();
-            let Some(index) = records.iter().position(|record| record.turn_id == after) else {
-                tracing::debug!(
-                    %project,
-                    %thread,
-                    %after,
-                    action = "load_turns_after",
-                    total_records,
-                    elapsed_ms = started_at.elapsed().as_millis(),
-                    "history cursor was not found"
-                );
-                return Ok(None);
-            };
-            let selected = records[index + 1..].to_vec();
-            let selected_records = selected.len();
-            let turns = self
-                .load_selected_turn_records(project, thread, selected)
-                .await;
+        self.require_current_turns(project, thread).await?;
+        let started_at = std::time::Instant::now();
+        let records = self.load_turn_records_unlocked(project, thread).await?;
+        let total_records = records.len();
+        let Some(index) = records.iter().position(|record| record.turn_id == after) else {
             tracing::debug!(
                 %project,
                 %thread,
                 %after,
                 action = "load_turns_after",
                 total_records,
-                selected_records,
-                returned_turns = turns.len(),
                 elapsed_ms = started_at.elapsed().as_millis(),
-                "loaded selected history suffix"
+                "history cursor was not found"
             );
-            return Ok(Some(turns));
-        }
-        let Some(entry) = self.current_history_cache_entry(project, thread).await? else {
             return Ok(None);
         };
-        let all = entry.turns.read().await;
-        match all.iter().position(|t| t.id == after) {
-            Some(index) => Ok(Some(all[index + 1..].to_vec())),
-            None => Ok(None),
-        }
+        let selected = records[index + 1..].to_vec();
+        let selected_records = selected.len();
+        let turns = self
+            .load_selected_turn_records(project, thread, selected)
+            .await;
+        tracing::debug!(
+            %project,
+            %thread,
+            %after,
+            action = "load_turns_after",
+            total_records,
+            selected_records,
+            returned_turns = turns.len(),
+            elapsed_ms = started_at.elapsed().as_millis(),
+            "loaded selected history suffix"
+        );
+        Ok(Some(turns))
     }
 
     /// Rebuild the metadata token aggregates from the authoritative history (H3), for repair when a
@@ -2141,7 +1898,7 @@ impl PersistStore {
         project: ProjectId,
         thread: ThreadId,
     ) -> Result<ThreadMutation, PersistError> {
-        self.ensure_migrated(project, thread).await;
+        self.require_current_turns(project, thread).await?;
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
         let records = self.load_index_records_unlocked(project, thread).await?;
@@ -2228,7 +1985,7 @@ impl PersistStore {
     ) -> Result<(), PersistError> {
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
-        let paths = self.current_thread_paths(project, thread);
+        let paths = self.thread_paths(project, thread);
         let pending = paths.deleting_dir();
 
         if is_dir(&paths.dir()).await {
@@ -2255,7 +2012,6 @@ impl PersistStore {
         remove_dir_all_if_present(&pending).await?;
 
         self.invalidate_history_cache(project, thread).await;
-        self.clear_unmigratable(project, thread).await;
         Ok(())
     }
 
@@ -2300,68 +2056,6 @@ impl PersistStore {
 
     // ---- Storage-layout maintenance (`giskard-admin`, spec §5.5) ----
 
-    /// Whether this thread still holds pre-migration originals under `legacy/`.
-    pub async fn has_legacy_data(&self, project: ProjectId, thread: ThreadId) -> bool {
-        is_dir(&self.current_thread_paths(project, thread).legacy_dir()).await
-    }
-
-    /// What [`Self::migrate_thread_layout`] would do to this thread, without doing it.
-    ///
-    /// The same classifier the migration itself uses, so a dry run cannot disagree with the run it
-    /// is previewing. It cannot predict a *failure*: a thread whose format 1 history will not parse
-    /// plans as `Migrated` and reports as an error only when the work is actually attempted.
-    pub async fn planned_migration(
-        &self,
-        project: ProjectId,
-        thread: ThreadId,
-    ) -> MigrationOutcome {
-        migrate::planned_outcome(&self.threads_dir(project), thread).await
-    }
-
-    /// Migrate one thread to the current layout, reporting what it did.
-    ///
-    /// The same work `ensure_migrated` does on open, exposed so an operator can do it in bulk (and
-    /// see the failures) instead of discovering it one thread at a time.
-    pub async fn migrate_thread_layout(
-        &self,
-        project: ProjectId,
-        thread: ThreadId,
-    ) -> Result<MigrationOutcome, PersistError> {
-        self.clear_unmigratable(project, thread).await;
-        let lock = self.thread_lock(thread).await;
-        let _guard = lock.lock().await;
-        let outcome = migrate::migrate_thread(&self.threads_dir(project), thread).await?;
-        if matches!(
-            outcome,
-            MigrationOutcome::Migrated | MigrationOutcome::FinishedLegacyMove
-        ) {
-            self.invalidate_history_cache(project, thread).await;
-        }
-        Ok(outcome)
-    }
-
-    /// Delete one thread's retained format 1 originals.
-    ///
-    /// Separate and explicit because it is the only step in this layout change that can destroy
-    /// transcript history — the part of a user's data nothing else can reconstruct. Returns whether
-    /// anything was removed.
-    pub async fn prune_legacy_data(
-        &self,
-        project: ProjectId,
-        thread: ThreadId,
-    ) -> Result<bool, PersistError> {
-        let lock = self.thread_lock(thread).await;
-        let _guard = lock.lock().await;
-        let legacy = self.current_thread_paths(project, thread).legacy_dir();
-        if !is_dir(&legacy).await {
-            return Ok(false);
-        }
-        tokio::fs::remove_dir_all(&legacy)
-            .await
-            .map_err(|e| PersistError::Io(e.to_string()))?;
-        Ok(true)
-    }
-
     /// Remove payload files no turn record references.
     ///
     /// An orphan is a payload written by a turn commit that crashed before appending its index
@@ -2384,7 +2078,7 @@ impl PersistStore {
     ) -> Result<OrphanSweep, PersistError> {
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
-        let paths = self.current_thread_paths(project, thread);
+        let paths = self.thread_paths(project, thread);
         if !is_dir(&paths.dir()).await {
             return Ok(OrphanSweep::default());
         }
@@ -2532,10 +2226,7 @@ impl PersistStore {
             // thread rather than quarantining whole histories).
             if let Ok(thread_ids) = self.list_threads(entry.id).await {
                 for tid in thread_ids {
-                    // Deliberately the non-migrating read: `validate` reports what is on disk, and
-                    // migrating every format 1 thread as a side effect of inspecting it would make
-                    // the report describe a store the operator did not ask to change.
-                    if let Err(e) = self.load_thread_unlocked(entry.id, tid).await {
+                    if let Err(e) = self.load_thread(entry.id, tid).await {
                         errors.push((self.thread_json_path(entry.id, tid).await, e.to_string()));
                     }
                     let history = self.history_validation_report(entry.id, tid).await;
@@ -2564,7 +2255,23 @@ impl PersistStore {
             errors: vec![(path, error)],
             notes: vec![],
         };
-        let paths = self.thread_paths(project, thread).await;
+        let paths = self.thread_paths(project, thread);
+        // Its format 1 turns are not read: this build no longer parses them, and migration is
+        // what reports a history it cannot rebuild.
+        if let Err(error) = self.require_current_turns(project, thread).await {
+            return ValidationReport {
+                errors: vec![],
+                // Name a file that is there: a format 1 thread with no turns has only its record.
+                notes: vec![(
+                    if path_exists(&paths.flat_history()).await {
+                        paths.flat_history()
+                    } else {
+                        paths.flat_metadata()
+                    },
+                    error.to_string(),
+                )],
+            };
+        }
         let index_path = paths.history();
         let data = match tokio::fs::read_to_string(&index_path).await {
             Ok(data) => data,
@@ -2573,13 +2280,6 @@ impl PersistStore {
             }
             Err(e) => return failed(index_path, e.to_string()),
         };
-
-        if paths.layout() == ThreadLayout::Flat {
-            return match parse_turn_history(&index_path, &data) {
-                Ok(_) => ValidationReport::default(),
-                Err(e) => failed(index_path, e.to_string()),
-            };
-        }
 
         let records = match history::parse_history_index(&index_path, &data) {
             Ok(records) => records,
@@ -2903,11 +2603,9 @@ mod tests {
             .create_thread(project_id, test_thread(project_id, thread_id))
             .await
             .unwrap();
-        let paths = store.current_thread_paths(project_id, thread_id);
+        let paths = store.thread_paths(project_id, thread_id);
         let abandoned = ThreadId::new();
-        let abandoned_dir = store
-            .current_thread_paths(project_id, abandoned)
-            .deleting_dir();
+        let abandoned_dir = store.thread_paths(project_id, abandoned).deleting_dir();
         tokio::fs::create_dir_all(abandoned_dir.join("turns"))
             .await
             .unwrap();
@@ -2946,7 +2644,7 @@ mod tests {
             .append_turn(project_id, thread_id, &turn)
             .await
             .unwrap();
-        let paths = store.current_thread_paths(project_id, thread_id);
+        let paths = store.thread_paths(project_id, thread_id);
         assert!(paths.turn_payload(turn.id).exists());
 
         // A leftover from an earlier interrupted delete must not strand the retry.
@@ -3721,7 +3419,7 @@ mod tests {
         assert!(!more2);
 
         // A torn final line is tolerated, not fatal.
-        let path = store.thread_paths(pid, tid).await.history();
+        let path = store.thread_paths(pid, tid).history();
         tokio::fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -3793,7 +3491,7 @@ mod tests {
 
         // A reconnect suffix must select records before opening payloads just like a tail page.
         // Damage before the cursor is unrelated to the requested suffix and must remain untouched.
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let unselected_payload = paths.turn_payload(ids[0]);
         tokio::fs::write(&unselected_payload, "{ definitely not json")
             .await
@@ -3870,7 +3568,7 @@ mod tests {
             turns.push(turn);
         }
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let unselected_payload = paths.turn_payload(turns[0].id);
         tokio::fs::write(&unselected_payload, "{ definitely not json")
             .await
@@ -3935,7 +3633,7 @@ mod tests {
             turns.push(turn);
         }
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let older_payload = paths.turn_payload(turns[0].id);
         let newer_payload = paths.turn_payload(turns[7].id);
         tokio::fs::write(&older_payload, "{ corrupt older payload")
@@ -4017,7 +3715,7 @@ mod tests {
             vec![second.id, third.id]
         );
 
-        let path = store.thread_paths(pid, tid).await.history();
+        let path = store.thread_paths(pid, tid).history();
         tokio::fs::write(&path, history_index_of(tid, &[&first]))
             .await
             .unwrap();
@@ -4182,8 +3880,7 @@ mod tests {
 mod layout_tests {
     use super::tests::*;
     use super::*;
-    use giskard_core::diff::FileDiff;
-    use giskard_core::item::{FileChangeEntry, FileChangeKind, Item, ItemPayload};
+    use giskard_core::item::{Item, ItemPayload};
     use giskard_core::token::TokenUsage;
     use giskard_core::user_input::{AttachmentKind, UserAttachment, UserInput};
     use tempfile::TempDir;
@@ -4247,7 +3944,7 @@ mod layout_tests {
         );
         store.append_turn(pid, tid, &turn).await.unwrap();
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let index = tokio::fs::read_to_string(paths.history()).await.unwrap();
         assert!(
             index.len() < 2048,
@@ -4295,7 +3992,7 @@ mod layout_tests {
         let turn = turn_with_items(&prompt, vec![]);
         store.append_turn(pid, tid, &turn).await.unwrap();
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let data = tokio::fs::read_to_string(paths.history()).await.unwrap();
         let records = crate::history::parse_history_index(&paths.history(), &data).unwrap();
         assert_eq!(records.len(), 1);
@@ -4321,7 +4018,7 @@ mod layout_tests {
             .await
             .unwrap();
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let header_only = tokio::fs::read_to_string(paths.history()).await.unwrap();
         assert_eq!(header_only.lines().count(), 1);
         let header: serde_json::Value = serde_json::from_str(header_only.trim()).unwrap();
@@ -4413,7 +4110,7 @@ mod layout_tests {
             store.append_turn(pid, tid, turn).await.unwrap();
         }
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let payload = paths.turn_payload(damaged.id);
         tokio::fs::write(&payload, b"{\"kind\":\"item\",\"index\":0,\"it")
             .await
@@ -4459,7 +4156,7 @@ mod layout_tests {
             store.append_turn(pid, tid, turn).await.unwrap();
         }
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         tokio::fs::remove_file(paths.turn_payload(vanished.id))
             .await
             .unwrap();
@@ -4483,7 +4180,7 @@ mod layout_tests {
         let turn = turn_with_items("kept", vec![]);
         store.append_turn(pid, tid, &turn).await.unwrap();
 
-        let path = store.current_thread_paths(pid, tid).history();
+        let path = store.thread_paths(pid, tid).history();
         let mut data = tokio::fs::read_to_string(&path).await.unwrap();
         data.push_str("{\"kind\":\"turn_superseded\",\"turn_id\":\"x\"}\n");
         data.push_str("{\"no_kind_at_all\":true}\n");
@@ -4509,7 +4206,7 @@ mod layout_tests {
             store.append_turn(pid, tid, turn).await.unwrap();
         }
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let payload = paths.turn_payload(future.id);
         tokio::fs::write(
             &payload,
@@ -4544,7 +4241,7 @@ mod layout_tests {
             .await
             .unwrap();
 
-        let path = store.current_thread_paths(pid, tid).history();
+        let path = store.thread_paths(pid, tid).history();
         let data = tokio::fs::read_to_string(&path).await.unwrap();
         let bumped = data.replacen(
             &format!("\"format\":{}", crate::layout::HISTORY_FORMAT),
@@ -4571,7 +4268,7 @@ mod layout_tests {
         let committed = turn_with_items("committed", vec![]);
         store.append_turn(pid, tid, &committed).await.unwrap();
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let orphan = TurnId::new();
         tokio::fs::write(
             paths.turn_payload(orphan),
@@ -4671,217 +4368,152 @@ mod layout_tests {
             .append_turn(pid, tid, &turn_with_items("hi", vec![item("there")]))
             .await
             .unwrap();
-        assert!(store.current_thread_paths(pid, tid).turns_dir().exists());
+        assert!(store.thread_paths(pid, tid).turns_dir().exists());
 
         store.delete_project(pid).await.unwrap();
         assert!(!store.threads_dir(pid).exists());
         assert!(store.list_threads(pid).await.unwrap().is_empty());
     }
 
-    // ---- Migration ----
+    // ---- Format 1 threads ----
 
+    fn needs_migration<T>(result: Result<T, PersistError>, expected: ThreadId) -> bool {
+        matches!(result, Err(PersistError::NeedsMigration { thread }) if thread == expected)
+    }
+
+    /// A thread whose turns are still format 1 keeps its record, which is listed, read and renamed
+    /// where it is, while every operation on its turns is refused and leaves its files as they were.
     #[tokio::test]
-    async fn a_format1_thread_migrates_turn_for_turn_and_re_running_is_a_no_op() {
+    async fn a_format1_thread_keeps_its_record_and_refuses_its_turns() {
         let (_tmp, store) = make_store();
         let pid = ProjectId::new();
         let tid = ThreadId::new();
-        let source: Vec<Turn> = (0..3)
-            .map(|i| turn_with_items(&format!("prompt {i}"), vec![item(&format!("item {i}"))]))
-            .collect();
+        let source = vec![turn_with_items("prompt", vec![item("output")])];
         let metadata = test_thread(pid, tid);
         write_format1_thread(&store, pid, &metadata, &source).await;
-        assert_eq!(store.thread_layout(pid, tid).await.history_format(), 1);
+        let paths = store.thread_paths(pid, tid);
+        let history = std::fs::read(paths.flat_history()).unwrap();
 
-        // Any read is enough to migrate; nothing has to be run beforehand.
-        let loaded = store.load_all_turns(pid, tid).await.unwrap();
-        assert_eq!(
-            loaded.iter().map(|turn| turn.id).collect::<Vec<_>>(),
-            source.iter().map(|turn| turn.id).collect::<Vec<_>>()
-        );
-        assert_eq!(loaded[1].items, source[1].items);
-        assert_eq!(loaded[2].user_input, source[2].user_input);
-        assert_eq!(
-            store.thread_layout(pid, tid).await.history_format(),
-            crate::layout::HISTORY_FORMAT
-        );
-
-        // Metadata survives byte-for-byte, and the originals are relocated, never deleted.
-        let paths = store.current_thread_paths(pid, tid);
+        assert_eq!(store.list_threads(pid).await.unwrap(), vec![tid]);
         assert_eq!(
             store.load_thread(pid, tid).await.unwrap().unwrap(),
             metadata
         );
-        assert!(!paths.flat_metadata().exists());
-        assert!(!paths.flat_history().exists());
-        assert!(paths.legacy_dir().join("thread.json").exists());
-        assert!(paths.legacy_dir().join("history.jsonl").exists());
-        assert!(store.has_legacy_data(pid, tid).await);
+        assert!(matches!(
+            store
+                .update_thread(pid, tid, |thread| thread.title = "renamed".into())
+                .await
+                .unwrap(),
+            ThreadMutation::Changed { .. }
+        ));
+        let record: ThreadFile =
+            serde_json::from_slice(&std::fs::read(paths.flat_metadata()).unwrap()).unwrap();
+        assert_eq!(record.title, "renamed", "renamed in place");
 
-        // Re-running changes nothing.
-        let committed = tokio::fs::read_to_string(paths.history()).await.unwrap();
-        assert_eq!(
-            store.migrate_thread_layout(pid, tid).await.unwrap(),
-            MigrationOutcome::AlreadyCurrent
-        );
-        assert_eq!(
-            tokio::fs::read_to_string(paths.history()).await.unwrap(),
-            committed
-        );
+        let turn = source[0].id;
+        assert!(needs_migration(store.load_all_turns(pid, tid).await, tid));
+        assert!(needs_migration(
+            store.load_history(pid, tid, None, 10).await,
+            tid
+        ));
+        assert!(needs_migration(
+            store.load_turns_after(pid, tid, turn).await,
+            tid
+        ));
+        assert!(needs_migration(
+            store.load_turn_records(pid, tid).await,
+            tid
+        ));
+        assert!(needs_migration(
+            store.load_turn_items(pid, tid, turn).await,
+            tid
+        ));
+        assert!(needs_migration(
+            store.recompute_aggregates(pid, tid).await,
+            tid
+        ));
+        assert!(needs_migration(
+            store.amend_turn_item(pid, tid, turn, &item("late")).await,
+            tid
+        ));
+        assert!(needs_migration(
+            store.recover_live_turn(pid, tid).await,
+            tid
+        ));
+        let next = turn_with_items("next", vec![]);
+        assert!(needs_migration(
+            store.append_turn(pid, tid, &next).await,
+            tid
+        ));
 
-        // Pruning is separate and explicit, because it is the step that destroys transcript data.
-        assert!(store.prune_legacy_data(pid, tid).await.unwrap());
-        assert!(!store.has_legacy_data(pid, tid).await);
-        assert!(!store.prune_legacy_data(pid, tid).await.unwrap());
-        assert_eq!(store.load_all_turns(pid, tid).await.unwrap().len(), 3);
+        assert_eq!(std::fs::read(paths.flat_history()).unwrap(), history);
+        assert!(!paths.dir().exists(), "nothing was migrated or created");
     }
 
-    /// A dry run previews through the migration's own classifier, so it names every case the real
-    /// run acts on — including the thread caught between the commit rename and the legacy move,
-    /// which a bare format check reports as having nothing to do.
+    /// A format 1 thread with no turns yet has only its record. Its first turn is refused too: a
+    /// `threads/<id>/` directory created for it would hide that record.
     #[tokio::test]
-    async fn a_planned_migration_names_every_case_the_real_one_acts_on() {
-        let (_tmp, store) = make_store();
-        let pid = ProjectId::new();
-
-        let absent = ThreadId::new();
-        assert_eq!(
-            store.planned_migration(pid, absent).await,
-            MigrationOutcome::Absent
-        );
-
-        let current = ThreadId::new();
-        store
-            .create_thread(pid, test_thread(pid, current))
-            .await
-            .unwrap();
-        assert_eq!(
-            store.planned_migration(pid, current).await,
-            MigrationOutcome::AlreadyCurrent
-        );
-
-        let flat = ThreadId::new();
-        write_format1_thread(&store, pid, &test_thread(pid, flat), &[]).await;
-        assert_eq!(
-            store.planned_migration(pid, flat).await,
-            MigrationOutcome::Migrated
-        );
-
-        // Both shapes on disk: the rebuild is committed, the relocation is not.
-        let interrupted = ThreadId::new();
-        let paths = store.current_thread_paths(pid, interrupted);
-        tokio::fs::create_dir_all(paths.dir()).await.unwrap();
-        tokio::fs::write(paths.flat_metadata(), b"{}")
-            .await
-            .unwrap();
-        assert_eq!(
-            store.planned_migration(pid, interrupted).await,
-            MigrationOutcome::FinishedLegacyMove
-        );
-
-        // Every plan matches what the run actually does.
-        for thread in [absent, current, flat, interrupted] {
-            let planned = store.planned_migration(pid, thread).await;
-            assert_eq!(
-                store.migrate_thread_layout(pid, thread).await.unwrap(),
-                planned,
-                "the plan and the act disagreed about {thread}"
-            );
-        }
-    }
-
-    /// The one thing a plan cannot know is whether the work will succeed.
-    #[tokio::test]
-    async fn a_plan_cannot_predict_a_migration_that_will_fail() {
+    async fn a_format1_thread_with_only_its_record_refuses_its_first_turn() {
         let (_tmp, store) = make_store();
         let pid = ProjectId::new();
         let tid = ThreadId::new();
         write_format1_thread(&store, pid, &test_thread(pid, tid), &[]).await;
-        let good = serde_json::to_string(&make_turn(TokenUsage::new(1, 1))).unwrap();
+        let paths = store.thread_paths(pid, tid);
+        std::fs::remove_file(paths.flat_history()).unwrap();
+
+        let turn = turn_with_items("first", vec![]);
+        assert!(needs_migration(
+            store.append_turn(pid, tid, &turn).await,
+            tid
+        ));
+        assert!(!paths.dir().exists());
+        assert!(store.load_thread(pid, tid).await.unwrap().is_some());
+    }
+
+    /// A migration stopped between committing the directory and moving the originals aside is
+    /// refused the same way: running `migrate-storage` again finishes it. The record reads from the
+    /// committed directory meanwhile.
+    #[tokio::test]
+    async fn a_thread_with_originals_beside_its_directory_refuses_its_turns() {
+        let (_tmp, store) = make_store();
+        let pid = ProjectId::new();
+        let tid = ThreadId::new();
+        let mut metadata = test_thread(pid, tid);
+        store.create_thread(pid, metadata.clone()).await.unwrap();
+        let paths = store.thread_paths(pid, tid);
+        metadata.title = "the original".into();
         tokio::fs::write(
-            store.current_thread_paths(pid, tid).flat_history(),
-            format!("torn interior line\n{good}\n"),
+            paths.flat_metadata(),
+            serde_json::to_vec_pretty(&metadata).unwrap(),
         )
         .await
         .unwrap();
 
+        assert!(needs_migration(store.load_all_turns(pid, tid).await, tid));
         assert_eq!(
-            store.planned_migration(pid, tid).await,
-            MigrationOutcome::Migrated,
-            "the plan reads the layout, not the history"
+            store.load_thread(pid, tid).await.unwrap().unwrap().title,
+            "Thread",
+            "the directory's record wins"
         );
-        assert!(store.migrate_thread_layout(pid, tid).await.is_err());
     }
 
-    /// A crash between the commit rename and the legacy move leaves both shapes on disk. Readers
-    /// prefer the directory, and the next open finishes the move.
+    /// Deleting a format 1 thread needs no migration first.
     #[tokio::test]
-    async fn a_migration_interrupted_after_the_commit_rename_is_finished_on_the_next_open() {
+    async fn a_format1_thread_is_deleted_without_migrating() {
         let (_tmp, store) = make_store();
         let pid = ProjectId::new();
         let tid = ThreadId::new();
-        let source = vec![turn_with_items("prompt", vec![item("output")])];
+        let source = vec![turn_with_items("prompt", vec![])];
         write_format1_thread(&store, pid, &test_thread(pid, tid), &source).await;
 
-        // Migrate, then put the originals back where the crash would have left them.
-        let paths = store.current_thread_paths(pid, tid);
-        store.migrate_thread_layout(pid, tid).await.unwrap();
-        for (from, to) in [
-            (
-                paths.legacy_dir().join("thread.json"),
-                paths.flat_metadata(),
-            ),
-            (
-                paths.legacy_dir().join("history.jsonl"),
-                paths.flat_history(),
-            ),
-        ] {
-            tokio::fs::rename(from, to).await.unwrap();
-        }
-        tokio::fs::remove_dir_all(paths.legacy_dir()).await.unwrap();
-        assert!(paths.flat_metadata().exists() && paths.dir().exists());
-
-        // The directory wins, and the move finishes.
-        let loaded = store.load_all_turns(pid, tid).await.unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].id, source[0].id);
+        store.delete_thread(pid, tid).await.unwrap();
+        let paths = store.thread_paths(pid, tid);
         assert!(!paths.flat_metadata().exists());
         assert!(!paths.flat_history().exists());
-        assert!(paths.legacy_dir().join("history.jsonl").exists());
+        assert!(store.list_threads(pid).await.unwrap().is_empty());
     }
 
-    /// A staged migration that never committed is discarded and rebuilt, not adopted.
-    #[tokio::test]
-    async fn a_staged_migration_left_by_a_crash_is_discarded_and_rebuilt() {
-        let (_tmp, store) = make_store();
-        let pid = ProjectId::new();
-        let tid = ThreadId::new();
-        let source = vec![turn_with_items("prompt", vec![item("output")])];
-        write_format1_thread(&store, pid, &test_thread(pid, tid), &source).await;
-
-        let paths = store.current_thread_paths(pid, tid);
-        tokio::fs::create_dir_all(paths.migrating_dir().join("turns"))
-            .await
-            .unwrap();
-        tokio::fs::write(paths.migrating_dir().join("history.jsonl"), b"garbage\n")
-            .await
-            .unwrap();
-
-        assert_eq!(
-            store.migrate_thread_layout(pid, tid).await.unwrap(),
-            MigrationOutcome::Migrated
-        );
-        assert!(!paths.migrating_dir().exists());
-        assert_eq!(
-            store
-                .load_all_turns(pid, tid)
-                .await
-                .unwrap()
-                .iter()
-                .map(|turn| turn.id)
-                .collect::<Vec<_>>(),
-            vec![source[0].id]
-        );
-    }
+    // ---- Orphan sweep ----
 
     /// The index is the less durable of the two files, so an empty or missing one beside intact
     /// payloads is a recoverable transcript — never a thread whose every payload is unreferenced.
@@ -4896,7 +4528,7 @@ mod layout_tests {
         for turn in &turns {
             store.append_turn(pid, tid, turn).await.unwrap();
         }
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
 
         // A power loss can leave a zero-length index (page-cached `O_APPEND`) beside payloads that
         // were fsynced before their rename.
@@ -4943,7 +4575,7 @@ mod layout_tests {
         for turn in &turns {
             store.append_turn(pid, tid, turn).await.unwrap();
         }
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
 
         // Keep the header and the first two records; the rest of the appends never reached disk.
         let index = tokio::fs::read_to_string(paths.history()).await.unwrap();
@@ -4985,7 +4617,7 @@ mod layout_tests {
             .append_turn(pid, few, &turn_with_items("kept", vec![]))
             .await
             .unwrap();
-        let few_paths = store.current_thread_paths(pid, few);
+        let few_paths = store.thread_paths(pid, few);
         let mut orphans = vec![];
         for _ in 0..MAX_PLAUSIBLE_ORPHANS {
             let orphan = TurnId::new();
@@ -5027,7 +4659,7 @@ mod layout_tests {
         // Well-formed lines, one required record missing. Now that an unreadable record is skipped
         // rather than failing the file, reaching this state means the prompt was lost — damage, not
         // an incomplete-but-intact file — so the bytes are quarantined for inspection.
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let payload = paths.turn_payload(incomplete.id);
         let data = tokio::fs::read_to_string(&payload).await.unwrap();
         let stripped: String = data
@@ -5142,7 +4774,7 @@ mod layout_tests {
         };
         store.append_turn(pid, tid, &turn).await.unwrap();
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let index = tokio::fs::read_to_string(paths.history()).await.unwrap();
         assert!(
             index.len() < 2048,
@@ -5201,7 +4833,7 @@ mod layout_tests {
     /// `validate` reports what is on disk. Migrating every format 1 thread as a side effect of
     /// inspecting it would make the report describe a store the operator did not ask to change.
     #[tokio::test]
-    async fn validate_all_inspects_without_migrating_or_quarantining() {
+    async fn validate_all_inspects_without_quarantining_and_notes_format1_threads() {
         let (_tmp, store) = make_store();
         let pid = ProjectId::new();
         store
@@ -5221,17 +4853,25 @@ mod layout_tests {
         let damaged = ThreadId::new();
         let turn = turn_with_items("damaged", vec![item("one")]);
         store.append_turn(pid, damaged, &turn).await.unwrap();
-        let payload = store
-            .current_thread_paths(pid, damaged)
-            .turn_payload(turn.id);
+        let payload = store.thread_paths(pid, damaged).turn_payload(turn.id);
         tokio::fs::write(&payload, b"{not json").await.unwrap();
 
-        let errors = store.validate_report().await.errors;
+        let report = store.validate_report().await;
+        let errors = report.errors;
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].0, payload);
-        assert_eq!(
-            store.thread_layout(pid, flat).await.history_format(),
-            1,
+        let flat_paths = store.thread_paths(pid, flat);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|(path, note)| *path == flat_paths.flat_history()
+                    && note.contains("giskard-admin migrate-storage")),
+            "a format 1 thread is work for migrate-storage, not damage: {:?}",
+            report.notes
+        );
+        assert!(
+            flat_paths.flat_history().exists() && !flat_paths.dir().exists(),
             "validate must not migrate the store it is inspecting"
         );
         assert!(
@@ -5243,103 +4883,6 @@ mod layout_tests {
         let again = store.validate_report().await.errors;
         assert_eq!(again.len(), 1);
         assert_eq!(again[0], errors[0]);
-    }
-
-    /// A format 1 history with a bad interior line cannot be rebuilt without losing turns, so the
-    /// migration aborts and the thread keeps behaving exactly as it does today.
-    #[tokio::test]
-    async fn an_unmigratable_history_leaves_the_thread_on_format_1_rather_than_losing_turns() {
-        let (_tmp, store) = make_store();
-        let pid = ProjectId::new();
-        let tid = ThreadId::new();
-        write_format1_thread(&store, pid, &test_thread(pid, tid), &[]).await;
-        let flat_history = store.current_thread_paths(pid, tid).flat_history();
-        let good = serde_json::to_string(&make_turn(TokenUsage::new(1, 1))).unwrap();
-        tokio::fs::write(&flat_history, format!("torn interior line\n{good}\n"))
-            .await
-            .unwrap();
-
-        assert!(matches!(
-            store.load_all_turns(pid, tid).await.unwrap_err(),
-            PersistError::Corrupt(_)
-        ));
-        assert_eq!(store.thread_layout(pid, tid).await.history_format(), 1);
-        // Metadata still reads and writes, exactly as before this change.
-        assert!(store.load_thread(pid, tid).await.unwrap().is_some());
-        assert!(matches!(
-            store
-                .update_thread(pid, tid, |thread| thread.title = "renamed".into())
-                .await
-                .unwrap(),
-            ThreadMutation::Changed { .. }
-        ));
-        // The decision is remembered so every later call does not re-parse the whole flat file,
-        // take the lock, and log again — but it is a memo, not a verdict: repairing the file and
-        // asking explicitly migrates.
-        assert!(store.unmigratable.read().await.contains(&(pid, tid)));
-        tokio::fs::write(&flat_history, format!("{good}\n"))
-            .await
-            .unwrap();
-        assert_eq!(
-            store.migrate_thread_layout(pid, tid).await.unwrap(),
-            MigrationOutcome::Migrated
-        );
-        assert_eq!(store.load_all_turns(pid, tid).await.unwrap().len(), 1);
-    }
-
-    /// A format 1 thread holding a command marked truncated without its original sizes is read
-    /// and migrated like any other: the sizes are optional (spec BR1). The check that refused
-    /// such an item used to fail the whole history, which also kept the thread from migrating.
-    #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn a_flat_thread_with_a_command_without_its_sizes_reads_and_migrates() {
-        let (_tmp, store) = make_store();
-        let pid = ProjectId::new();
-        let tid = ThreadId::new();
-        let mut command = settled_command_item(giskard_core::ItemId::new());
-        if let ItemPayload::CommandExecution {
-            output_truncated, ..
-        } = &mut command.payload
-        {
-            *output_truncated = true;
-        }
-        let turn = turn_with_items("go", vec![command.clone()]);
-        write_format1_thread(
-            &store,
-            pid,
-            &test_thread(pid, tid),
-            std::slice::from_ref(&turn),
-        )
-        .await;
-
-        // The reader this thread is on before it migrates.
-        let flat = store.threads_dir(pid).join(format!("{tid}.jsonl"));
-        let read = parse_turn_history(&flat, &std::fs::read_to_string(&flat).unwrap()).unwrap();
-        assert_eq!(read[0].items, vec![command.clone()]);
-        assert!(logs_contain(
-            "truncated command output has no original size"
-        ));
-
-        let turns = store.load_all_turns(pid, tid).await.unwrap();
-        assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].items, vec![command.clone()]);
-        assert_eq!(
-            store.thread_layout(pid, tid).await,
-            ThreadLayout::Directory,
-            "the thread migrated on that read"
-        );
-        let output = store
-            .load_command_output(pid, tid, turn.id, command.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(output.output, "all tests passed");
-        assert!(output.output_truncated);
-        assert_eq!(
-            output.original_bytes,
-            "all tests passed".len() as u64,
-            "the size of what was kept"
-        );
     }
 
     // ---- Late item completion (durable amendments) ----
@@ -5413,15 +4956,14 @@ mod layout_tests {
         );
         store.append_turn(pid, tid, &turn).await.unwrap();
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let before = tokio::fs::read_to_string(paths.turn_payload(turn.id))
             .await
             .unwrap();
-        let outcome = store
+        store
             .amend_turn_item(pid, tid, turn.id, &settled_command_item(command))
             .await
             .unwrap();
-        assert_eq!(outcome, AmendOutcome::Amended);
         let after = tokio::fs::read_to_string(paths.turn_payload(turn.id))
             .await
             .unwrap();
@@ -5514,11 +5056,10 @@ mod layout_tests {
             vec![running_command_item(command), middle.clone(), last.clone()],
         );
         store.append_turn(pid, tid, &turn).await.unwrap();
-        let outcome = store
+        store
             .amend_turn_item(pid, tid, turn.id, &settled_command_item(command))
             .await
             .unwrap();
-        assert_eq!(outcome, AmendOutcome::Amended);
 
         let items = store
             .load_turn_items(pid, tid, turn.id)
@@ -5540,25 +5081,6 @@ mod layout_tests {
         );
     }
 
-    #[tokio::test]
-    async fn load_turn_items_reads_a_flat_layout_turn() {
-        let (_tmp, store) = make_store();
-        let pid = ProjectId::new();
-        let tid = ThreadId::new();
-        write_format1_thread(&store, pid, &test_thread(pid, tid), &[]).await;
-        store.unmigratable.write().await.insert((pid, tid));
-
-        let items = vec![item("first"), item("second")];
-        let turn = turn_with_items("prompt", items.clone());
-        store.append_turn(pid, tid, &turn).await.unwrap();
-        assert_eq!(store.thread_layout(pid, tid).await, ThreadLayout::Flat);
-
-        assert_eq!(
-            store.load_turn_items(pid, tid, turn.id).await.unwrap(),
-            Some(items)
-        );
-    }
-
     /// The amend path only ever appends. A payload whose last append was torn gets a newline first,
     /// so the damaged tail stays its own line and the amendment is read.
     #[tokio::test]
@@ -5574,7 +5096,7 @@ mod layout_tests {
         );
         store.append_turn(pid, tid, &turn).await.unwrap();
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let payload_path = paths.turn_payload(turn.id);
         let whole = tokio::fs::read_to_string(&payload_path).await.unwrap();
         let torn = whole[..whole.len() - 20].to_string();
@@ -5617,7 +5139,7 @@ mod layout_tests {
         let turn = turn_with_items("run both", vec![]);
         store.append_turn(pid, tid, &turn).await.unwrap();
 
-        let paths = store.current_thread_paths(pid, tid);
+        let paths = store.thread_paths(pid, tid);
         let before = tokio::fs::read_to_string(paths.turn_payload(turn.id))
             .await
             .unwrap();
@@ -5648,147 +5170,5 @@ mod layout_tests {
         let records = store.load_turn_records(pid, tid).await.unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].item_count, 0);
-    }
-
-    /// A flat thread has no per-turn payload to amend. It is not an error: the caller keeps the
-    /// behaviour it had before amendments existed, and nothing on disk moves.
-    #[tokio::test]
-    async fn amending_a_flat_layout_thread_is_unsupported_and_writes_nothing() {
-        let (_tmp, store) = make_store();
-        let pid = ProjectId::new();
-        let tid = ThreadId::new();
-        write_format1_thread(&store, pid, &test_thread(pid, tid), &[]).await;
-        store.unmigratable.write().await.insert((pid, tid));
-
-        let command = giskard_core::ItemId::new();
-        let turn = turn_with_items("run the tests", vec![running_command_item(command)]);
-        store.append_turn(pid, tid, &turn).await.unwrap();
-        assert_eq!(store.thread_layout(pid, tid).await, ThreadLayout::Flat);
-
-        let flat_history = store.thread_paths(pid, tid).await.history();
-        let before = tokio::fs::read_to_string(&flat_history).await.unwrap();
-        let outcome = store
-            .amend_turn_item(pid, tid, turn.id, &settled_command_item(command))
-            .await
-            .unwrap();
-        assert_eq!(outcome, AmendOutcome::Unsupported);
-        assert_eq!(
-            tokio::fs::read_to_string(&flat_history).await.unwrap(),
-            before,
-            "an unsupported amendment writes nothing"
-        );
-
-        let loaded = store
-            .load_turn_item(pid, tid, turn.id, command)
-            .await
-            .unwrap()
-            .expect("the unamended item");
-        assert_eq!(command_status(&loaded), (Some("running"), None, ""));
-    }
-
-    /// A migration failure leaves a readable flat thread in service. Its writes and lazy reads
-    /// must retain the same inline format-1 bodies as an ordinary migrated payload.
-    #[tokio::test]
-    async fn degraded_flat_layout_preserves_and_loads_captured_diff_bodies() {
-        let (_tmp, store) = make_store();
-        let pid = ProjectId::new();
-        let tid = ThreadId::new();
-        write_format1_thread(&store, pid, &test_thread(pid, tid), &[]).await;
-        store.unmigratable.write().await.insert((pid, tid));
-
-        let item_id = giskard_core::ItemId::new();
-        let unified_text = "@@ -1 +1 @@\n-old\n+new\n".to_string();
-        let (unified_descriptor, unified_record) = giskard_core::capture_unified_diff(
-            "src/inline.rs".into(),
-            FileChangeKind::Modified,
-            Some(item_id),
-            unified_text.clone(),
-        );
-        let structured_body = FileDiff {
-            path: "src/structured.rs".into(),
-            change: FileChangeKind::Modified,
-            old_text: Some("before\n".into()),
-            new_text: Some("after\n".into()),
-            hunks: Vec::new(),
-            binary: false,
-            captured: None,
-        };
-        let (structured_projection, structured_record) =
-            giskard_core::capture_structured_diff(structured_body.clone());
-        let mut turn = make_turn(TokenUsage::new(1, 1));
-        turn.items = vec![Item {
-            id: item_id,
-            harness_item_id: "native-file-change".into(),
-            payload: ItemPayload::FileChange {
-                path: "src/inline.rs".into(),
-                change: FileChangeKind::Modified,
-                changes: vec![FileChangeEntry {
-                    path: "src/inline.rs".into(),
-                    change: FileChangeKind::Modified,
-                    diff: None,
-                    captured_diff: Some(unified_descriptor.clone()),
-                }],
-                status: None,
-            },
-            created_at: Utc::now(),
-        }];
-        turn.diffs = vec![structured_projection];
-
-        store
-            .append_turn_with_diffs(
-                pid,
-                tid,
-                &turn,
-                &[unified_record, structured_record.clone()],
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(store.thread_layout(pid, tid).await, ThreadLayout::Flat);
-        let flat_history = store.thread_paths(pid, tid).await.history();
-        let persisted = parse_turn_history(
-            &flat_history,
-            &tokio::fs::read_to_string(&flat_history).await.unwrap(),
-        )
-        .unwrap();
-        let persisted_turn = persisted
-            .iter()
-            .find(|candidate| candidate.id == turn.id)
-            .unwrap();
-        let persisted_change = match &persisted_turn.items[0].payload {
-            ItemPayload::FileChange { changes, .. } => &changes[0],
-            _ => panic!("expected file change"),
-        };
-        assert_eq!(
-            persisted_change.diff.as_deref(),
-            Some(unified_text.as_str())
-        );
-        assert!(persisted_change.captured_diff.is_none());
-        assert_eq!(persisted_turn.diffs, vec![structured_body.clone()]);
-        assert_eq!(
-            store
-                .load_turn_item(pid, tid, turn.id, item_id)
-                .await
-                .unwrap()
-                .map(|item| item.id),
-            Some(item_id)
-        );
-
-        assert_eq!(
-            store
-                .load_captured_diff(pid, tid, turn.id, &unified_descriptor.id)
-                .await
-                .unwrap(),
-            Some(giskard_core::CapturedDiffContent::Unified { text: unified_text })
-        );
-        assert_eq!(
-            store
-                .load_captured_diff(pid, tid, turn.id, &structured_record.id)
-                .await
-                .unwrap(),
-            Some(giskard_core::CapturedDiffContent::Structured {
-                diff: structured_body
-            })
-        );
     }
 }

@@ -1,9 +1,10 @@
-//! Where a thread's files live, and which on-disk format they are in.
+//! Where a thread's files live.
 //!
-//! Two layouts coexist while a store still holds unmigrated threads, and *every* thread file
-//! operation resolves differently between them — metadata, history, deletion, enumeration. Path
-//! resolution therefore lives here rather than being branched at each call site, so a new caller
-//! cannot forget one of the two shapes.
+//! A thread is the `threads/<id>/` directory. A thread written before that layout existed is a
+//! `threads/<id>.json` record beside a `threads/<id>.jsonl` holding whole turns (format 1). This
+//! build reads no format 1 turns: `giskard-admin migrate-storage` moves them into the directory.
+//! The format 1 file names are still named here, because the store has to find such a thread's
+//! record, refuse its turns, and delete it.
 
 use std::path::{Path, PathBuf};
 
@@ -28,52 +29,26 @@ pub const MIGRATING_SUFFIX: &str = ".migrating";
 /// Suffix of a thread directory renamed out of enumeration by `delete_thread`, pending removal.
 pub const DELETING_SUFFIX: &str = ".deleting";
 
-/// The on-disk shape of one thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreadLayout {
-    /// format 1: `threads/<id>.json` beside `threads/<id>.jsonl`.
-    Flat,
-    /// format 2: the `threads/<id>/` directory.
-    Directory,
-}
-
-impl ThreadLayout {
-    /// The `format` a `history.jsonl` header claims for this layout. Format 1 has no header; the
-    /// number exists so operator-facing output can name both layouts in one vocabulary.
-    pub fn history_format(self) -> u32 {
-        match self {
-            Self::Flat => 1,
-            Self::Directory => HISTORY_FORMAT,
-        }
-    }
-}
-
-/// Resolved paths for one thread, in whichever layout that thread is actually stored.
+/// Paths for one thread.
 #[derive(Debug, Clone)]
 pub struct ThreadPaths {
     threads_dir: PathBuf,
     thread: ThreadId,
-    layout: ThreadLayout,
 }
 
 impl ThreadPaths {
-    pub fn new(threads_dir: PathBuf, thread: ThreadId, layout: ThreadLayout) -> Self {
+    pub fn new(threads_dir: PathBuf, thread: ThreadId) -> Self {
         Self {
             threads_dir,
             thread,
-            layout,
         }
-    }
-
-    pub fn layout(&self) -> ThreadLayout {
-        self.layout
     }
 
     pub fn threads_dir(&self) -> &Path {
         &self.threads_dir
     }
 
-    /// `threads/<id>/` — the format 2 thread directory.
+    /// `threads/<id>/` — the thread directory.
     pub fn dir(&self) -> PathBuf {
         self.threads_dir.join(self.thread.to_string())
     }
@@ -95,20 +70,15 @@ impl ThreadPaths {
         self.dir().join("legacy")
     }
 
-    /// The thread metadata record (`ThreadFile`).
+    /// The thread metadata record (`ThreadFile`) inside the directory. A thread whose turns were
+    /// never migrated keeps its record at [`Self::flat_metadata`] instead.
     pub fn metadata(&self) -> PathBuf {
-        match self.layout {
-            ThreadLayout::Flat => self.flat_metadata(),
-            ThreadLayout::Directory => self.dir().join("thread.json"),
-        }
+        self.dir().join("thread.json")
     }
 
-    /// The turn history index. Format 1 stores whole turns here; format 2 stores bounded records.
+    /// The turn history index: bounded records, one per turn.
     pub fn history(&self) -> PathBuf {
-        match self.layout {
-            ThreadLayout::Flat => self.flat_history(),
-            ThreadLayout::Directory => self.dir().join("history.jsonl"),
-        }
+        self.dir().join("history.jsonl")
     }
 
     pub fn turns_dir(&self) -> PathBuf {
@@ -130,13 +100,14 @@ impl ThreadPaths {
         self.dir().join("live.jsonl")
     }
 
-    /// `threads/<id>.json`, wherever the thread currently is: migration reads it, deletion removes
-    /// it, and both have to name it while a directory already exists beside it.
+    /// `threads/<id>.json`, the record of a thread whose turns are still format 1: the store reads
+    /// it, migration moves it, deletion removes it.
     pub fn flat_metadata(&self) -> PathBuf {
         self.threads_dir.join(format!("{}.json", self.thread))
     }
 
-    /// `threads/<id>.jsonl`, same reasoning as [`Self::flat_metadata`].
+    /// `threads/<id>.jsonl`, the format 1 turns. Only migration reads it; the store only checks that
+    /// it exists, and deletion removes it.
     pub fn flat_history(&self) -> PathBuf {
         self.threads_dir.join(format!("{}.jsonl", self.thread))
     }

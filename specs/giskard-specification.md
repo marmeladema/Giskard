@@ -9,7 +9,16 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.114
+**Version:** 1.115
+
+> **Amendment — the server no longer reads the flat layout (1.115).** A thread written before the
+> per-turn payload split, a `<thread_id>.json` beside a `<thread_id>.jsonl` of whole turns, was
+> migrated the first time it was opened, and one whose migration failed kept running on that layout,
+> which every turn read and write had to handle. The server now reads and writes no format 1 turns.
+> Such a thread is still listed from its record, and can be renamed, archived or deleted, but
+> opening it, or anything else that touches its turns, is refused with instructions to run
+> `giskard-admin migrate-storage`, now the only code that reads format 1 turns. See the changelog
+> (FL1–FL3).
 
 > **Amendment — Claude Code threads steer (1.114).** The Claude Code adapter advertises
 > `turn_steering`. Claude Code takes a steer in at the running turn's next tool boundary; one that
@@ -427,6 +436,29 @@
 > the intended frontend for the foreseeable future; treat every Dioxus/WASM/`giskard-ui` reference
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
+
+**Changelog (1.114 → 1.115), the server no longer reads the flat layout:**
+- **FL1:** A thread's record and its turns are separate concerns. The record (`ThreadFile`) has one
+  format in both layouts and is found where it is: `<thread_id>/thread.json`, or `<thread_id>.json`
+  for a thread whose turns were never migrated, the directory winning when both exist. Listing,
+  loading, renaming, archiving and deleting work on either, and none of them migrates anything.
+- **FL2:** The server neither reads nor writes format 1 turns. Every operation on a thread's turns
+  (history reads and pages, items, diffs and outputs, commits, amendments, the live turn file,
+  aggregate repair) refuses a thread with `<thread_id>.json` or `<thread_id>.jsonl` still at the top
+  of `threads/` with `NeedsMigration`, whose message says to stop the server, run `giskard-admin
+  migrate-storage` and start it again. That covers a thread with only its record, whose first turn
+  would otherwise create a directory hiding the record, and a migration stopped before it moved the
+  originals aside. Opening such a thread is a `409` before any harness starts, any other route that
+  touches its turns answers the same `409`, and the WebSocket refuses it with
+  `thread_needs_migration`, a subscribe included, rather than offering a read-only view. The
+  server logs at startup how many threads need migrating, and starts anyway. This retires L6's
+  migration on open, and the flat-layout behaviour of LA4, LO3, LF1 and LF4: no turn of a flat
+  thread gets that far.
+- **FL3:** Migration moves from `giskard-persist` into the `giskard-admin` crate, the CLI's own,
+  with the format 1 turn reader. It runs only from `migrate-storage`, under the data-directory lock,
+  with the same staging, verification, single commit rename and relocation to `legacy/` as before.
+  `list-threads` marks a thread that still needs it, and `validate` lists it as information rather
+  than parsing its turns.
 
 **Changelog (1.113 → 1.114), Claude Code threads steer:**
 - **CS1:** The Claude Code adapter advertises `turn_steering`. `steer_turn` writes the steer as a
@@ -2318,6 +2350,7 @@ A single Cargo workspace with focused crates. Names are prefixed `giskard-`.
 | `giskard-harness-codex` | `CodexHarness`: spawns/manages `codex app-server`, speaks JSON-RPC, maps Codex protocol ⇄ `giskard-core` types. |
 | `giskard-harness-replay` | `ReplayHarness`: reads a recorded transcript, emits the same `AgentEvent` stream deterministically. Used by integration tests and for a "demo mode". |
 | `giskard-persist` | Flat-file persistence: load/save projects, threads, token ledgers; atomic writes; a small maintenance/debug API (list/inspect/delete). |
+| `giskard-admin` | The `giskard-admin` maintenance CLI (§5.5), and the only reader of the format 1 flat layout, which it migrates. |
 | `giskard-server` | Axum app: routes, auth/session, WebSocket hub, application services orchestrating harness + persistence, syntax highlighting, filesystem browser. |
 | `giskard-ui` | Dioxus frontend (compiled to WASM). Components, client-side state, WS client. |
 | `giskard-proto` | Shared client↔server **wire vocabulary** (serde), used by both `giskard-server` and `giskard-ui` so the wire protocol is defined once. Owns `Wire*` mirror types for any payload that carries a `PathBuf` (§3.5) and re-exports the path-free `giskard-core` domain types. This is the **only** crate `giskard-ui` depends on. |
@@ -3365,14 +3398,18 @@ there is one source of truth to correct if needed.
   `<ulid>.migrating/`, `<ulid>.deleting/` and `*.corrupt-*` never parse as a bare ULID and so are
   never enumerated.
 - **Migration (format 1 → format 2).** Threads written as a flat `<thread_id>.json` beside a
-  `<thread_id>.jsonl` are migrated per thread, on open, idempotently, under the per-thread lock —
-  self-hosted users do not run a migration before starting the binary. The rebuild is staged in
+  `<thread_id>.jsonl` are migrated by `giskard-admin migrate-storage`, per thread and idempotently,
+  with the server stopped (the data-directory lock). The server reads no format 1 turns: it lists
+  such a thread from its record, which it can also rename, archive and delete, and refuses anything
+  that touches its turns, opening it included, with instructions to run the migration (FL1, FL2).
+  The rebuild is staged in
   `<id>.migrating/`, verified against the source (turn ids, order, count) before committing, and
   committed with one rename; the originals are then *relocated* to `<id>/legacy/`, never deleted.
   A crash before the rename leaves a staging directory the next run discards and rebuilds; a crash
-  between the rename and the relocation leaves both shapes on disk, and readers prefer the
-  directory while a later pass finishes the move. A format 1 history that cannot be parsed aborts
-  its migration and leaves that thread on format 1 rather than rebuilding it minus the lost turns.
+  between the rename and the relocation leaves both shapes on disk, which the server refuses like
+  an unmigrated thread until the next run finishes the move. A format 1 history that cannot be
+  parsed aborts its migration and leaves that thread on format 1 rather than rebuilding it minus
+  the lost turns.
 - **Crash consistency:** because writes are atomic renames, a crash leaves either the old or
   the new complete file, never a partial one. On startup the server validates each JSON file;
   a corrupt file is moved aside to `<file>.corrupt-<ts>` and logged, and the app continues
@@ -3382,18 +3419,22 @@ there is one source of truth to correct if needed.
 
 Because the store is plain files, the primary debugging tool is the filesystem itself
 (inspect with `jq`, delete a thread by removing its file). In addition, `giskard-persist`
-exposes a small maintenance API used by a `giskard-admin` binary (or hidden UI panel):
+exposes a small maintenance API used by the `giskard-admin` binary (its own crate, which also holds
+the format 1 migration, FL3):
 
-- `list_projects`, `list_threads(project)` (including active/archived status),
+- `list_projects`, `list_threads(project)` (including active/archived status, and whether the
+  thread still needs `migrate-storage`),
   `dump_thread(id)` (pretty JSON to stdout),
 - `delete_thread(id)`, `delete_project(id)` (with confirmation),
 - `validate_report` (parse every file, report corruption — per turn for an unreadable payload, and
   per record for damage inside a readable one, BR3). The `validate` command also lists,
   as information without failing, the torn lines a crash left in a payload and every live turn
   file: under a
-  running server it is a turn in flight, otherwise one that opening the thread will commit,
+  running server it is a turn in flight, otherwise one that opening the thread will commit; and
+  every thread that still needs `migrate-storage`, whose format 1 turns it does not parse,
 - `compact_thread(id)` (rewrite/prune the jsonl log),
-- `migrate-storage` (bulk format 1 → format 2, with `--dry-run`),
+- `migrate-storage` (format 1 → format 2, with `--dry-run`; required before the server opens such
+  a thread),
 - `prune-legacy` (delete the retained pre-migration originals — the one command here that can
   destroy transcript history, hence separate and explicit),
 - `sweep-orphan-payloads` (delete payload files no turn record references). Deliberately not

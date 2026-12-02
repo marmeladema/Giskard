@@ -274,13 +274,6 @@ fn is_subagent_outcome(event: &AgentEvent) -> bool {
     )
 }
 
-fn completed_tool_has_terminal_output(item: &Item) -> bool {
-    let ItemPayload::ToolCall { output, status, .. } = &item.payload else {
-        return false;
-    };
-    output.is_some() && !status.as_deref().is_some_and(tool_status_is_running)
-}
-
 /// The durable command output of a late completion, for the hub to attach to the wire item.
 fn late_command_output(item: &Item) -> Option<WireCommandOutput> {
     let ItemPayload::CommandExecution {
@@ -684,8 +677,8 @@ fn external_turn_defaults(
 /// A live file that is let go of has no writer, exactly like one a process crash leaves, so a turn
 /// a forwarder stopped inside and a turn the process died inside are one case: it reads as
 /// interrupted, and it is committed when a forwarder next starts on the thread (spec LF5, LO1,
-/// LO3). That holds for a turn with a live file; one without, on a flat-layout thread or after a
-/// failed birth, leaves nothing behind.
+/// LO3). That holds for a turn with a live file; one without, after a failed birth, leaves nothing
+/// behind.
 ///
 /// What follows an exit is decided by `ThreadCoordinator::owner_exited` (`registry/thread.rs`) from
 /// this reason and the owner's phase: a requested detach clears the owner and wakes its waiters,
@@ -1635,7 +1628,7 @@ impl ThreadEventForwarder {
                     .amend_turn_item(project_id, thread_id, *turn, item)
                     .await
                 {
-                    Ok(AmendOutcome::Amended) => {
+                    Ok(()) => {
                         self.services.runtime.remove_command_output(
                             &self.authority,
                             *turn,
@@ -1657,22 +1650,6 @@ impl ThreadEventForwarder {
                             action = "amend_turn_item",
                             kind = "command",
                             "amended a persisted turn with a late command completion"
-                        );
-                    }
-                    Ok(AmendOutcome::Unsupported) => {
-                        self.services.runtime.remove_command_output(
-                            &self.authority,
-                            *turn,
-                            item.id,
-                        );
-                        warn!(
-                            %project_id,
-                            %thread_id,
-                            %turn,
-                            item_id = %item.id,
-                            harness_item_id = %item.harness_item_id,
-                            action = "amend_turn_item",
-                            "deferred durable command-output update for already-persisted turn"
                         );
                     }
                     Err(error) => {
@@ -1741,7 +1718,7 @@ impl ThreadEventForwarder {
                 .amend_turn_item(project_id, thread_id, *turn, item)
                 .await
             {
-                Ok(AmendOutcome::Amended) => {
+                Ok(()) => {
                     self.services
                         .runtime
                         .remove_tool_output(&self.authority, *turn, item.id);
@@ -1757,24 +1734,6 @@ impl ThreadEventForwarder {
                         kind = "tool",
                         "amended a persisted turn with a late tool completion"
                     );
-                }
-                Ok(AmendOutcome::Unsupported) => {
-                    self.services
-                        .runtime
-                        .remove_tool_output(&self.authority, *turn, item.id);
-                    if completed_tool_has_terminal_output(item) {
-                        warn!(
-                            %project_id,
-                            %thread_id,
-                            %turn,
-                            item_id = %item.id,
-                            harness_item_id = %item.harness_item_id,
-                            tool_name = %name,
-                            tool_server = server.as_deref(),
-                            action = "amend_turn_item",
-                            "ignoring completed tool output for an already-persisted turn"
-                        );
-                    }
                 }
                 Err(error) => {
                     error!(
@@ -1838,7 +1797,7 @@ impl ThreadEventForwarder {
             .amend_turn_item(project_id, thread_id, turn, item)
             .await
         {
-            Ok(AmendOutcome::Amended) => info!(
+            Ok(()) => info!(
                 %project_id,
                 %thread_id,
                 %turn,
@@ -1848,16 +1807,6 @@ impl ThreadEventForwarder {
                 action = "amend_turn_item",
                 kind = "steer_outcome",
                 "amended a persisted turn with a steer's outcome"
-            ),
-            Ok(AmendOutcome::Unsupported) => warn!(
-                %project_id,
-                %thread_id,
-                %turn,
-                %item_id,
-                %input_id,
-                action = "amend_turn_item",
-                kind = "steer_outcome",
-                "a steer's outcome is shown but not persisted: the thread has no per-turn payload"
             ),
             Err(error) => error!(
                 %project_id,
@@ -1917,7 +1866,7 @@ impl ThreadEventForwarder {
             .amend_turn_item(project_id, thread_id, turn, item)
             .await
         {
-            Ok(AmendOutcome::Amended) => {
+            Ok(()) => {
                 info!(
                     %project_id,
                     %thread_id,
@@ -1929,19 +1878,6 @@ impl ThreadEventForwarder {
                     action = "amend_turn_item",
                     kind = "subagent_outcome",
                     "amended a persisted turn with a late sub-agent outcome"
-                );
-            }
-            Ok(AmendOutcome::Unsupported) => {
-                warn!(
-                    %project_id,
-                    %thread_id,
-                    %turn,
-                    %item_id,
-                    harness_item_id = %item.harness_item_id,
-                    subagent_harness_thread_id = %link.harness_thread_id,
-                    action = "amend_turn_item",
-                    kind = "subagent_outcome",
-                    "a late sub-agent outcome is shown but not persisted: the thread has no per-turn payload"
                 );
             }
             Err(error) => {
@@ -3619,38 +3555,6 @@ mod tests {
         logs_assert(a_line_with(&expected));
         logs_assert(no_line_with("foreign sensitive text"));
         logs_assert(no_line_with("Some("));
-    }
-
-    #[test]
-    fn late_tool_warning_requires_terminal_output() {
-        let item = |status: Option<&str>, output: Option<serde_json::Value>| Item {
-            id: ItemId::new(),
-            harness_item_id: "tool-1".into(),
-            payload: ItemPayload::ToolCall {
-                description: None,
-                name: "lookup".into(),
-                input: serde_json::Value::Null,
-                output,
-                server: None,
-                status: status.map(str::to_owned),
-                metadata: None,
-                subagent: None,
-                error: None,
-            },
-            created_at: Utc::now(),
-        };
-        assert!(!completed_tool_has_terminal_output(&item(
-            Some("completed"),
-            None,
-        )));
-        assert!(!completed_tool_has_terminal_output(&item(
-            Some("running"),
-            Some(serde_json::json!({"partial": true})),
-        )));
-        assert!(completed_tool_has_terminal_output(&item(
-            Some("completed"),
-            Some(serde_json::Value::Null),
-        )));
     }
 
     #[test]
@@ -5874,7 +5778,6 @@ mod tests {
                 .join(fixture.project_id.to_string())
                 .join("threads"),
             fixture.thread_id,
-            giskard_persist::ThreadLayout::Directory,
         )
         .turn_payload(fixture.turn);
         tokio::fs::remove_file(&payload).await.unwrap();

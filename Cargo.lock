@@ -711,6 +711,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "giskard-admin"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "chrono",
+ "giskard-core",
+ "giskard-persist",
+ "rand 0.10.4",
+ "rpassword",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
 name = "giskard-core"
 version = "0.1.0"
 dependencies = [
@@ -801,13 +817,10 @@ dependencies = [
 name = "giskard-persist"
 version = "0.1.0"
 dependencies = [
- "argon2",
  "chrono",
  "fastrand",
  "giskard-core",
  "indexmap",
- "rand 0.10.4",
- "rpassword",
  "rustix",
  "serde",
  "serde_json",

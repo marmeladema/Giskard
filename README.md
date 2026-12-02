@@ -90,7 +90,7 @@ the two binaries from their package manifests instead:
 
 ```bash
 cargo install --locked --path crates/giskard-server --bin giskard-server
-cargo install --locked --path crates/giskard-persist --bin giskard-admin
+cargo install --locked --path crates/giskard-admin
 ```
 
 Cargo installs binaries into `~/.cargo/bin` by default; make sure that directory is on `PATH`.
@@ -126,7 +126,7 @@ giskard-server
 From the checkout without installing, use the package binaries explicitly:
 
 ```bash
-cargo run -p giskard-persist --bin giskard-admin -- set-password
+cargo run -p giskard-admin -- set-password
 cargo run --release -p giskard-server --bin giskard-server
 ```
 
@@ -636,11 +636,12 @@ once, when the thread is created) and each payload file carries its own, so one 
 while the index and every other turn stay readable.
 
 **Upgrading.** Threads written by an earlier version — a flat `threads/<thread_id>.json` beside a
-`threads/<thread_id>.jsonl` — are migrated to the directory above automatically, one thread at a
-time, the first time each is opened. Migration stages the rebuild, verifies it before committing,
-and never deletes: the originals are moved to `legacy/`. `giskard-admin migrate-storage` does the
-same thing in bulk, and `giskard-admin prune-legacy` removes the retained originals once you trust
-the new layout.
+`threads/<thread_id>.jsonl` — have to be migrated to the directory above before the server will open
+them. They are still listed, and can be renamed, archived or deleted, but opening one is refused
+with a message saying what to run, and the server logs how many there are when it starts. Stop the
+server, run `giskard-admin migrate-storage`, then start it again. Migration stages the rebuild,
+verifies it before committing, and never deletes: the originals are moved to `legacy/`.
+`giskard-admin prune-legacy` removes the retained originals once you trust the new layout.
 
 ---
 
@@ -651,7 +652,7 @@ giskard-admin <command>
 ```
 
 From the checkout without installing, use
-`cargo run -p giskard-persist --bin giskard-admin -- <command>`.
+`cargo run -p giskard-admin -- <command>`.
 
 **Stop the server before running a command that changes the store.** `giskard-admin` is a separate
 binary, so the store's in-process locks order nothing between it and a running `giskard-server`.
@@ -670,12 +671,12 @@ dies, so a crash leaves nothing to clean up and the file is never deleted.
 | `set-password` | Prompt for a password and print its Argon2 hash. |
 | `revoke-sessions` | Rotate the session signing key (`session.key`), invalidating **all** logged-in sessions. Restart `giskard-server` afterwards. |
 | `list-projects` | List projects in the data dir. |
-| `list-threads <project_id>` | List a project's threads. |
+| `list-threads <project_id>` | List a project's threads, marking any that still need `migrate-storage`. |
 | `dump-thread <project_id> <thread_id>` | Pretty-print a thread's metadata JSON. |
 | `delete-thread <project_id> <thread_id>` | Delete a thread (metadata + history). |
 | `delete-project <project_id>` | Delete a project and its threads. |
-| `validate` | Parse every stored file and report corruption (history is checked line-by-line, an unreadable turn payload is reported per turn, and damage inside a readable one by its line or item). Torn lines left by a crash, and live turn files, are listed without failing. |
-| `migrate-storage [--dry-run]` | Migrate every thread to the current storage layout. Happens automatically per thread on open; this only does it in bulk. Non-destructive — the originals are retained under `legacy/`. |
+| `validate` | Parse every stored file and report corruption (history is checked line-by-line, an unreadable turn payload is reported per turn, and damage inside a readable one by its line or item). Torn lines left by a crash, live turn files, and threads that still need `migrate-storage` are listed without failing. |
+| `migrate-storage [--dry-run]` | Migrate every thread still in the flat layout of an earlier version to the current one. The server refuses to open such a thread until this has run. Non-destructive — the originals are retained under `legacy/`. |
 | `prune-legacy [--dry-run]` | Delete the retained pre-migration originals. **This destroys transcript history** — run it only once the new layout is trusted. |
 | `sweep-orphan-payloads [--dry-run]` | Delete turn payload files that no history record references. Such files are invisible to every read path, so this only reclaims space. Skips (and exits non-zero for) any thread whose index is missing, references no turns, or would have more than a handful swept at once — a large sweep set is evidence of a truncated index beside recoverable payloads, not of orphaned commits. `--dry-run` reports those refusals too, and lists the files each one is about. |
 
@@ -705,7 +706,8 @@ Cargo workspace under `crates/`:
 | `giskard-harness-codex` | Codex CLI adapter (spawns/speaks to `codex app-server`). |
 | `giskard-harness-claude` | Claude Code CLI adapter (one `claude` process per thread, spoken to over stream-json). |
 | `giskard-harness-replay` | Deterministic replay harness for tests. |
-| `giskard-persist` | Flat-file storage + the `giskard-admin` binary. |
+| `giskard-persist` | Flat-file storage. |
+| `giskard-admin` | The `giskard-admin` maintenance CLI, and the migration of threads from the flat layout of earlier versions. |
 | `giskard-proto` | Shared client↔server wire types (path-mirrored `Wire*` types). |
 | `giskard-server` | Axum backend: auth, WS hub, services, syntax highlighting, and the web UI. |
 
