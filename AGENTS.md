@@ -48,6 +48,12 @@ test services.
 Integration tests build their server through `giskard-testenv`'s `TestServer`, which binds port 0
 for them.
 
+`giskard-server`'s integration tests are a single binary, `tests/integration.rs`, and each file in
+`tests/` is one of its modules: a binary per file relinked the whole server for each, which made
+test builds disk-bound. A new test file needs a `mod` line there, and a guard test fails without
+it. Select a file's tests by module path, e.g.
+`cargo test -p giskard-server --test integration e2e_smoke::`. All of them share one process.
+
 ```bash
 # Build all crates
 cargo build
@@ -198,7 +204,8 @@ Cargo workspace with 9 crates under `crates/`:
 - Tests never install a scoped tracing subscriber (`tracing::subscriber::set_default` /
   `with_default`): tracing-core caches each callsite's interest process-wide, so a scoped
   subscriber can silently lose lines, failing positive assertions and passing negative ones.
-  Log assertions use `#[traced_test]` from `tracing-test` (after `#[tokio::test]`) with
+  Nor do they install a global one (`set_global_default`): `#[traced_test]` installs the only one,
+  and a second makes whichever runs later fail. Log assertions use `#[traced_test]` from `tracing-test` (after `#[tokio::test]`) with
   `logs_contain` and `logs_assert`; a `logs_assert` check returns `Err`, never panics, since it runs
   under the global log buffer's lock. Every spawned task that logs is instrumented with
   `.in_current_span()` (`tracing::Instrument`), so its lines carry the span of the code that
