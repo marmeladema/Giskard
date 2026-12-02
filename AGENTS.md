@@ -10,10 +10,12 @@ for the foreseeable future; an earlier Dioxus/WASM plan was dropped.
 `specs/giskard-specification.md` is the authoritative spec. Read it before making changes.
 
 ## Documentation
-`README.md` is the practical setup/usage guide and MUST be kept in sync with the code. Update it
-(and `config.example.toml`) in the same change whenever you touch config keys/defaults, the
-`giskard-admin` commands, HTTP/WS endpoints, the run/quick-start steps, the storage layout, or the
-crate list. The spec stays the authoritative design source; the README must never contradict it or
+`README.md` is the practical setup/usage guide and MUST be kept in sync with the code. Update it in
+the same change whenever you touch the `giskard-admin` commands, HTTP/WS endpoints, the
+run/quick-start steps, the storage layout, or the crate list. Config keys, their defaults and their
+rules are documented in `config.example.toml`, not in the README, which links to it: update the
+example in the same change whenever you add, remove or change a key or a default, and do not
+reintroduce a list of settings in the README. The spec stays the authoritative design source; the README must never contradict it or
 the code.
 
 When modifying `giskard-harness-codex`, read

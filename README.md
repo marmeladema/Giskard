@@ -267,39 +267,11 @@ waiting for an approval request.
 
 ## Configuration
 
-Config lives at `${GISKARD_DATA_DIR:-~/.local/share/giskard}/config.toml`. A fully annotated,
-copy-pasteable template is in [`config.example.toml`](config.example.toml). Every section is
-optional and falls back to the defaults below, but the `config.toml` file itself must exist:
-`giskard-server` refuses to start when it is missing, unreadable, or invalid so a mis-pointed
-service does not silently run with an empty provider list.
-
-| Section | Key | Default | Purpose |
-|---------|-----|---------|---------|
-| `[server]` | `bind` | `127.0.0.1:8787` | HTTP/WS listen address. |
-| | `secure_cookies` | `true` | `Secure` flag on the session cookie. **Set `false` for plain-HTTP local dev.** |
-| `[logging.file]` | `enabled` | `false` | Write the console-filtered events to daily rolling files as well. |
-| | `path` | `logs/giskard-server.log` | Absolute rolling filename prefix, or one relative to `GISKARD_DATA_DIR`. |
-| `[disk_usage]` | `enabled` | `true` | Monitor available capacity on the data-directory filesystem. |
-| | `check_interval_seconds` | `60` | Sampling interval in seconds; must be positive and fit a monotonic deadline. |
-| | `min_available_gib` | `10` | Warn below this available capacity, in GiB (1,073,741,824 bytes); must be positive and fit in `u64` bytes. |
-| `[disk_usage.paths."<path>"]` | `min_available_gib` | inherited | Extra absolute paths to monitor independently, keyed by path, each with an optional threshold; an empty table inherits the global one. |
-| `[auth]` | `password_hash` | — | Argon2 hash of the shared password (or env `GISKARD_PASSWORD_HASH`). Generate with `giskard-admin set-password`. |
-| | `session_days` | `30` | Session lifetime, sliding: requests in the second half of the window re-issue the cookie for a full window. |
-| `[browse]` | `roots` | `[]` (whole FS) | Confine the filesystem picker **and project creation** to these absolute subtrees (see [Security](#security)). |
-| `[plan]` | `default_dir` / `filename_template` | `docs` / `plan-{slug}-{ts}.md` | Where "Save plan to project" writes. |
-| `[tokens]` | `cost_estimation` | `false` | Show an estimated € cost from `[tokens.rates."provider/model"]`. |
-| `[viz]` | `max_highlight_size` | `10485760` (10 MiB) | Files larger than this aren't syntax-highlighted. |
-| `[history]` | `initial` / `page` | `5` / `5` | Turns fetched on open (topped up client-side to ~2 screens) / per scroll-up page. |
-| | `turn_items` | `100` | Newest items of a running turn sent when a browser (re)connects; older settled items load on scroll-up or from the "Load earlier items" row, this many per page. Items still running or waiting on you are always sent. |
-| `[retention]` | `max_command_output_bytes` | `134217728` (128 MiB) | Maximum durable completed-command output. Must be at least `32768` (32 KiB); larger output retains a UTF-8-safe head and tail. |
-| `[harnesses.<name>]` | `kind` | — | **Optional.** A named harness declaration; the whole table defaults to one harness named `codex` of kind `codex`. `kind` is the adapter: `codex` or `claude-code`. Required, except on a declaration named after its kind (`[harnesses.codex]`, `[harnesses.claude-code]`), where it defaults to that name. |
-| | `default` | first declared | At most one declaration may be `true`; new projects use it when no harness is chosen, and a project's declaration is what a new thread preselects. |
-| | `command` | `codex` or `claude` on `PATH`, by kind | Program to spawn. A bare name is resolved on Giskard's own `PATH`, not a `PATH` set in `env`, so use an absolute path for a binary that is not on Giskard's `PATH`; otherwise the one on Giskard's `PATH` runs instead, silently. |
-| | `args` | `[]` | Extra arguments, appended after `app-server --listen stdio://` (Codex) or after the stream-json protocol flags (Claude Code). |
-| | `env` | `{}` | `[harnesses.<name>.env]`: variables applied over Giskard's environment for the instance's processes and for discovery on its behalf. Values are templates rendered per project (see [Harness environment templates](#harness-environment-templates)). Values are never logged. |
-| | `profile` | Codex's own | **Codex only.** Passed as `-c profile=<name>`. Any other Codex key is a startup error. |
-| | `idle_shutdown_secs` | `600` | **Claude Code only.** Seconds a thread's `claude` process may sit idle (no turn, no pending approval or question, no running sub-agent or background command) before it is stopped; the thread stays open and its next message resumes the session. `0` keeps every process until its thread is archived, deleted or the server stops. Any other kind-specific key is a startup error. |
-| `[providers.<id>]` | `model_listing`, `[[providers.<id>.models]]` | — | **Optional.** Models are found without it: every provider Codex has a `base_url` for is discovered from `GET {base_url}/models` with the key Codex holds for it, and the provider Codex routes to also contributes its `model/list` catalog. A built-in Codex has no endpoint for and does not route to — `ollama` or `lmstudio` when you use neither — has nothing to contribute and is not offered; declare models for it if you want it in the picker. Declare a provider only to turn discovery off (`model_listing = false`), to add models by hand for an endpoint with no `/models` route, to override metadata, or to pin picker order — declared providers come first in the order written, the rest by id. Keyed by routing id, the same way Codex keys `[model_providers.<id>]`; the id must name a provider Codex knows (see below). |
+Config lives at `${GISKARD_DATA_DIR:-~/.local/share/giskard}/config.toml`. Every setting, its
+default and its rules are documented in [`config.example.toml`](config.example.toml), a fully
+annotated, copy-pasteable template. The `config.toml` file itself must exist: `giskard-server`
+refuses to start when it is missing, unreadable, or invalid so a mis-pointed service does not
+silently run with an empty provider list.
 
 Disk usage monitoring is enabled for existing configurations without any edits. It checks at
 startup and every 60 seconds by default, measuring the capacity available to an ordinary user
