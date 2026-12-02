@@ -65,3 +65,10 @@ two-face = { version = "0.5.1", default-features = false, features = ["syntect-f
 regex = "1"
 indexmap = { version = "2", features = ["serde"] }
 ignore = "0.4"
+
+# Dev and test builds keep only line tables: backtraces still show each frame's file and line, and
+# debuggers can still break and step by line, but cannot show variables. Full debug info made every
+# linked binary several times larger, and writing them is what made builds disk-bound. For a session
+# that needs a debugger, override it for that build: `CARGO_PROFILE_DEV_DEBUG=true cargo build`.
+[profile.dev]
+debug = "line-tables-only"
