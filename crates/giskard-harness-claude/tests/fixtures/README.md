@@ -5,7 +5,7 @@ Stream-json transcripts recorded against **Claude Code 2.1.286** (the two `subag
 `prompt-not-replayed` and the `mcp-status` scenarios against **2.1.287**, the two `forked-skill*`
 against **2.1.289**, the three `delegation-background*`, the six sub-agent resume scenarios
 `subagent-resume*` and `subagent-message-running` against **2.1.306**, the two `lifecycle-*`
-and the twelve `steer-*` against **2.1.332**) by driving a real
+and the fourteen `steer-*` against **2.1.332**) by driving a real
 `claude -p` child over a stdio pipe, for the mapper tests of
 [`specs/claude-code-harness-plan.md`](../../../../specs/claude-code-harness-plan.md) (§11). They
 live in `crates/giskard-harness-claude/tests/fixtures/`, where the mapper tests read them.
@@ -79,6 +79,8 @@ scenario's policy below and closed stdin when the scenario's stop condition was 
 | `steer-withdrawn-cancel` | manual, `--include-partial-messages` | a steer queued while a `touch` ask (16) waits, then `cancel_async_message` and the ask answered deny with `interrupt: true`: `cancelled` (21), `{"cancelled": true, …}` (22), an `aborted_tools` result (25); nothing runs after | withdraw + deny; 1 result |
 | `steer-folded-interrupted` | manual, `--include-partial-messages` | a steer taken in after a first call (`started` 25), then `interrupt` during a second `sleep 20` call (answer 50): the steer `cancelled` (53) before the `aborted_tools` result (54), which lists `[P, S]` | interrupt; 1 result |
 | `steer-stop-late` | manual, `--include-partial-messages` | a steer queued after a call's `tool_result` (23), then `cancel_async_message` and `interrupt` sent at the final `message_delta`: the turn ends `completed` (54), the steer `started` as the next turn (56), the withdrawal answers `{"cancelled": false}` (59), and the `interrupt` aborts the steer's turn at once (`aborted_streaming` result 62, steer `cancelled` 63) | withdraw + interrupt at `end_turn`; 2 results |
+| `steer-continuation` | manual, `--include-partial-messages` | a turn Claude Code starts on its own, steered: a background `sleep 4` (`task_started` 21), the turn's `result` (31); the task's `task_notification` (34) and the CLI's continuation (`init` 36) running a foreground `sleep 5` (48), during which a steer is written (`queued` 52); **`started` at that call's boundary** (56), `completed` (74), and the continuation's `result` (75, `origin.kind: "task-notification"`) lists `[S]` and answers it | auto-allowed; 2 results |
+| `steer-next-turn-steered` | manual, `--include-partial-messages` | the turn a steer starts, steered in turn: S1 written while a no-tool answer streams (`queued` 9) starts the next turn (`started` 99, `init` 100), which runs a `sleep 5` call (111); S2 written during it (`queued` 115) is **`started` at its boundary** (119), and that turn's `result` (130) lists `[S1, S2]` and answers both | auto-allowed; 2 results |
 | `autocompact-state` | — | the two top-level frames `active_goal` and `autocompact_state` a session emits before its first turn in some environments; two frames only, recorded separately with an environment that sets autocompact overrides | — |
 
 ## Sanitization

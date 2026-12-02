@@ -9,7 +9,14 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.113
+**Version:** 1.114
+
+> **Amendment — Claude Code threads steer (1.114).** The Claude Code adapter advertises
+> `turn_steering`. Claude Code takes a steer in at the running turn's next tool boundary; one that
+> misses the turn's last runs as the next turn, which no browser started and whose prompt is the
+> steer's echo. So a steer goes into the exact turn it names when the harness can, and otherwise may
+> begin the next one; Codex never does that. Stop withdraws what has not been taken in. See the
+> changelog (CS1–CS3).
 
 >  **Amendment — a steer's outcome is a row of its turn (1.113).** A steer that reached the agent
 > was recorded as its echo, but one that did not was only a `steer_failed` frame to the tabs
@@ -259,6 +266,7 @@
 > the harness's same-turn steering operation. Steering never reserves another turn, applies new
 > overrides, or queues a later turn. The expected turn ID is mandatory at the browser, server, and
 > provider boundaries, so completion races fail instead of redirecting input into a successor.
+> (Since 1.114 a harness may run a steer its turn could not take as the next turn, CS2.)
 > Steered messages are ordinary same-turn user-message items in live state and history. This first
 > slice is text-only; attachments remain disabled while a turn is active.
 
@@ -419,6 +427,32 @@
 > the intended frontend for the foreseeable future; treat every Dioxus/WASM/`giskard-ui` reference
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
+
+**Changelog (1.113 → 1.114), Claude Code threads steer:**
+- **CS1:** The Claude Code adapter advertises `turn_steering`. `steer_turn` writes the steer as a
+  stdin `user` line whose `uuid` is its input id (IN4), into the exact acknowledged active turn.
+  Claude Code takes it in at that turn's next tool boundary and reports it with a
+  `command_lifecycle` `started`; `steer_turn` answers `Ok` then, after the echo (SO2). The adapter
+  needs Claude Code 2.1.330 or later, which the handshake already requires.
+- **CS2:** A steer that misses its turn's last tool boundary (written while the final answer
+  streams, or into a turn that makes no tool call) is not dropped: Claude Code runs it as the next
+  turn, an external turn whose prompt is the steer's echo, with the mode and model the previous
+  turn set; several such steers merge into one next turn. The steered turn completes without a row
+  for it, and the steer stays pending (SP1, SO4) until its echo opens that turn. That turn, like
+  any turn Claude Code starts on its own (a background task's continuation), can itself be
+  steered: the server holds it as an acknowledged user turn, and the adapter writes a steer into
+  it as into any other. TS1 and the 1.91 amendment are relaxed
+  accordingly: Giskard still reserves no turn and applies no overrides for a steer, and the
+  expected turn ID stays mandatory at every boundary, but what the harness does with input its
+  turn could not take is the harness's; Codex never runs it as a later turn.
+- **CS3:** Before every interrupt, a `Cancel` answer to an ask, and a stop, the adapter withdraws
+  the steers not yet taken in (`cancel_async_message`), so Stop leaves nothing to run afterwards.
+  A withdrawal Claude Code confirms ends as a failed row, `interrupted`; one it reports as
+  `cancelled` without confirming ends `not_taken_in` at the next `result`, and one the child exits
+  before settling, `lost`. The withdrawal can lose in two windows: at the very end of a turn that
+  made a tool call, and between a turn's `result` and the steer's `started` (a stop with no turn
+  running). The steer then starts the next turn and the interrupt aborts it before it runs
+  anything, so that turn shows the steer as its prompt and completes interrupted.
 
 **Changelog (1.112 → 1.113), a steer's outcome is a row of its turn:**
 - **SO1:** `UserMessage` gains `failure: Option<SteerFailure>`, `{ reason, detail? }`. Absent, the
@@ -849,7 +883,8 @@
 **Changelog (1.90 → 1.91), active-turn steering:**
 - **TS1:** `SteerInput { thread_id, turn_id, text }` appends text only to the exact acknowledged
   active user turn. It is not a second `SendInput`, a new turn, or a queued follow-up. (Since 1.110
-  it also carries a `request_id`, and the steer has an input id, IN2.)
+  it also carries a `request_id`, and the steer has an input id, IN2. Since 1.114 Claude Code runs
+  a steer its turn could not take as the next turn, CS2.)
 - **TS2:** `AgentHarness::steer_turn` is capability-gated. Codex maps it to `turn/steer` with the
   exact native `expectedTurnId` and verifies the response returns that same turn. (Since 1.113 the
   reply follows the steer's outcome row, SO2.)
@@ -2505,7 +2540,8 @@ pub trait AgentHarness: Send + Sync {
         overrides: TurnOverrides,
     ) -> Result<TurnId, HarnessError>;
 
-    /// Append text to the exact acknowledged active turn without starting another turn.
+    /// Append text to the exact acknowledged active turn; Giskard starts no other turn for it.
+    /// A harness that cannot take it into that turn may run it as the next one (CS2).
     /// `input_id` names the steer; its echoed `UserMessage` carries it (IN4).
     async fn steer_turn(
         &self,
@@ -3011,8 +3047,10 @@ verified protocol is recorded in [`claude-code-harness-plan.md`](claude-code-har
 | `mcp_status` control request | `list_mcp_servers` |
 
 Plan maps to the CLI's `plan` permission mode and wins over the preset; in Build the preset maps to
-`default` / `acceptEdits` / `bypassPermissions` (§9.1). There is no steering (`steer_turn`), no
-structured diff (`DiffUpdated`), and no `item/tool/call` analogue.
+`default` / `acceptEdits` / `bypassPermissions` (§9.1). Steering (`steer_turn`, since 1.114) writes a
+stdin `user` line whose `uuid` is the steer's input id; Claude Code takes it in at the turn's next
+tool boundary, or runs it as the next turn (CS1–CS3). There is no structured diff
+(`DiffUpdated`), and no `item/tool/call` analogue.
 
 ### 4.7 Harness instances and processes
 
@@ -3547,8 +3585,9 @@ project's harness is not running yet, so there is no catalog to choose from (§8
   A turn begins.
 - **Steer:** after a normal user turn has an acknowledged ID, text submitted while it remains
   active calls `steer_turn` with that exact ID. The harness appends the input as another user
-  message in the same turn. Steering does not snapshot settings again, reserve another lease,
-  create another persisted turn, or fall back to a queued follow-up when it is rejected.
+  message in the same turn, or, when it cannot (Claude Code past the turn's last tool boundary),
+  runs it as the next turn, whose prompt is the steer's echo (CS2). Steering does not snapshot
+  settings again, reserve another lease, or fall back to a queued follow-up when it is rejected.
 - **Stream:** `AgentEvent`s flow to the UI (§13.6) and update persisted state.
 - **Complete:** on `TurnCompleted`, token usage is folded into the ledgers (§10) and the
   thread file is rewritten atomically.
@@ -4619,7 +4658,7 @@ unsupported harness without calling `start_turn`. Steering calls the harness dir
 does not admit a turn or reserve a lease; both the server runtime and provider re-check the exact
 turn ID across the race. A successful provider `UserMessage` item carrying the steer's input id
 (IN4) is the ordered acceptance evidence and enters the existing live buffer and completed
-payload. A steering failure is a direct
+payload, in the steered turn or, for a steer the harness ran as the next turn, in that one (CS2). A steering failure is a direct
 error for the initiating browser and never clears active-turn ownership.
 
 The long-lived event owner serializes primary turn admission with externally observed native turns.

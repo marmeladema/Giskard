@@ -1,7 +1,7 @@
 #!/bin/sh
 # A stand-in for `claude -p --input-format stream-json --output-format stream-json`, for the
 # adapter's real-process tests. It replays the recorded fixtures next to it and needs only `sh`,
-# `sed`, `grep`, `cut` and `cat`. Behaviour by argv and environment:
+# `sed`, `grep`, `cut`, `head`, `wc` and `cat`. Behaviour by argv and environment:
 #
 # - `--resume <id>`: the missing-transcript failure (stderr sentence, the recorded result, exit 1);
 #   with `FAKE_CLAUDE_RESUME_OK=1`, a successful resume that behaves as a fresh child.
@@ -24,6 +24,18 @@
 #   A user message carrying a `uuid` gets `command_lifecycle` `queued` and `started` before its
 #   frames and `completed` after its turn's `result`, as Claude Code 2.1.330 reports them.
 #   EOF exits 0 (`FAKE_CLAUDE_IGNORE_EOF=1`: sleeps 30 s instead).
+# - `FAKE_CLAUDE_STEER_FIXTURE=<scenario>`: the first user message instead replays the recorded
+#   `<scenario>.out.jsonl`, driven by the inputs of `<scenario>.in.jsonl`: user messages,
+#   `cancel_async_message` and `interrupt` requests are taken as that recording's inputs, in its
+#   order. Each recorded output line is held back until the input it first names has arrived (a
+#   user message's `command_lifecycle`, a withdrawal's `cancelled` frame or answer, a request's
+#   answer), so a steer lands where it did in the recording, and every recorded id is replaced by
+#   the one the adapter sent. Once the last input has arrived the rest is replayed, and the child
+#   behaves as without the variable. An input of another kind than the recording's next exits 4.
+#   It suits a scenario whose inputs are only user messages, withdrawals and interrupts, each
+#   written just before the first frame naming it (`steer-folded`, `steer-next-turn`,
+#   `steer-withdrawn-interrupt`), not one with ask answers or a Stop written long before its frames
+#   (`steer-stop-late`).
 # - `initialize` reports `claude_code_version` 2.1.332, or `FAKE_CLAUDE_VERSION` (`none`: no field).
 
 fixtures="$(dirname "$0")/fixtures"
@@ -102,8 +114,96 @@ lifecycle() {
 # The stamped user message whose turn waits for an ask's answer before it completes.
 asked_uuid=""
 
+# The recorded steering scenario being replayed: the next of its inputs to arrive (1-based), how
+# many it has, the next output line to write, and the `sed` expressions mapping its ids.
+steer_fixture="$FAKE_CLAUDE_STEER_FIXTURE"
+if [ -n "$steer_fixture" ]; then
+    fixture_in="$fixtures/$steer_fixture.in.jsonl"
+    if [ ! -f "$fixture_in" ]; then
+        echo "fake-claude: no recorded scenario $steer_fixture" >&2
+        exit 4
+    fi
+    fixture_out="$fixtures/$steer_fixture.out.jsonl"
+    fixture_next=1
+    fixture_inputs=$(wc -l < "$fixture_in")
+    fixture_lines=$(wc -l < "$fixture_out")
+    fixture_cursor=1
+    fixture_ids=""
+fi
+
+# The value of one string field of a recorded (pretty-spaced) line: recorded <line> <key>.
+recorded() {
+    printf '%s\n' "$1" | sed -n 's/.*"'"$2"'": "\([^"]*\)".*/\1/p'
+}
+
+# The first output line that names the recording's input <n>.
+fixture_effect() {
+    input=$(sed -n "${1}p" "$fixture_in")
+    case "$input" in
+        *'"type": "user"'*)
+            grep -n '"command_uuid": "'"$(recorded "$input" uuid)"'"' "$fixture_out"
+            ;;
+        *'"subtype": "cancel_async_message"'*)
+            grep -n -e '"command_uuid": "'"$(recorded "$input" message_uuid)"'", "state": "cancelled"' \
+                -e '"request_id": "'"$(recorded "$input" request_id)"'"' "$fixture_out"
+            ;;
+        *)
+            grep -n '"request_id": "'"$(recorded "$input" request_id)"'"' "$fixture_out"
+            ;;
+    esac | head -n 1 | cut -d: -f1
+}
+
+# One input of the recording arrived: map its id, then write the output up to the next input's.
+fixture_input() {
+    input=$(sed -n "${fixture_next}p" "$fixture_in")
+    case "$input" in
+        *'"type": "user"'*)
+            from=$(recorded "$input" uuid)
+            to=$(field uuid)
+            ;;
+        *)
+            from=$(recorded "$input" request_id)
+            to="$request_id"
+            ;;
+    esac
+    case "$input" in
+        *'"type": "user"'*) expected='"type":"user"' ;;
+        *) expected='"subtype":"'"$(recorded "$input" subtype)"'"' ;;
+    esac
+    case "$line" in
+        *"$expected"*) ;;
+        *)
+            echo "fake-claude: $steer_fixture input $fixture_next is not $expected: $line" >&2
+            exit 4
+            ;;
+    esac
+    if [ -n "$from" ] && [ -n "$to" ]; then
+        fixture_ids="$fixture_ids -e s/$from/$to/g"
+    fi
+    fixture_next=$((fixture_next + 1))
+    if [ "$fixture_next" -le "$fixture_inputs" ]; then
+        stop=$(($(fixture_effect "$fixture_next") - 1))
+    else
+        stop=$fixture_lines
+        steer_fixture=""
+    fi
+    if [ "$stop" -ge "$fixture_cursor" ]; then
+        # shellcheck disable=SC2086 # one `-e` expression per mapped id
+        sed -n "${fixture_cursor},${stop}p" "$fixture_out" | sed -e 's/^//' $fixture_ids
+        fixture_cursor=$((stop + 1))
+    fi
+}
+
 while IFS= read -r line; do
     request_id=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    if [ -n "$steer_fixture" ]; then
+        case "$line" in
+            *'"type":"user"'* | *'"subtype":"cancel_async_message"'* | *'"subtype":"interrupt"'*)
+                fixture_input
+                continue
+                ;;
+        esac
+    fi
     case "$line" in
         *'"subtype":"initialize"'*)
             # The recording (2.1.286) predates `claude_code_version`; the adapter requires it.

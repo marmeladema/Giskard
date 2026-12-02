@@ -46,11 +46,11 @@ pub fn capabilities() -> HarnessCapabilities {
         mcp_status: true,
         // `compact_thread` writes `/compact` as a compaction turn.
         context_compaction: true,
+        // `steer_turn` writes a uuid-stamped stdin message, taken in at the next tool boundary or
+        // run as the next turn (`specs/claude-code-harness-plan/turn-steering-plan.md`).
+        turn_steering: true,
         // `structured_diffs`, `mcp_reload` and `mcp_oauth_login` are false per plan §4: Claude Code
-        // offers no path behind them. `turn_steering` is implemented (`steer_turn`) but stays
-        // false until the browser shows a steer that runs as the next turn as that turn's prompt
-        // (step 4 of `specs/claude-code-harness-plan/turn-steering-plan.md`): advertised now, such
-        // a steer would read as failed though it ran.
+        // offers no path behind them.
         ..HarnessCapabilities::default()
     }
 }
@@ -75,6 +75,6 @@ mod tests {
         assert!(!capabilities.structured_diffs);
         assert!(!capabilities.mcp_reload);
         assert!(!capabilities.mcp_oauth_login);
-        assert!(!capabilities.turn_steering);
+        assert!(capabilities.turn_steering);
     }
 }

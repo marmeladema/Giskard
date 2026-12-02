@@ -4026,8 +4026,10 @@ impl ClaudeMapper {
     }
 
     /// Why a steer for `expected` cannot be written now, if it cannot (§4.2 of the
-    /// turn-steering plan): the active turn must be that turn, a user turn the adapter started,
-    /// whose prompt the CLI has taken in.
+    /// turn-steering plan): the active turn must be that turn, a user turn whose prompt the CLI
+    /// has taken in. A turn Claude Code started on its own (a background task's continuation, the
+    /// turn a steer that missed its turn started) has no prompt of ours and takes a steer like
+    /// any other: recorded in `steer-continuation` and `steer-next-turn-steered`.
     pub fn steer_refusal(&self, expected: TurnId) -> Option<String> {
         let Some(turn) = self.turn.as_ref() else {
             return Some(format!("cannot steer turn {expected}: no active turn"));
@@ -4039,9 +4041,7 @@ impl ClaudeMapper {
             ));
         } else if turn.kind != TurnKind::User {
             "it is a compaction"
-        } else if turn.external {
-            "Claude Code started it on its own"
-        } else if !turn.prompt_acknowledged {
+        } else if !turn.external && !turn.prompt_acknowledged {
             "its prompt is not taken in yet"
         } else if turn.interrupt_sent {
             // Written after the Stop's withdrawals, it would run as the next turn.
@@ -10063,6 +10063,11 @@ mod tests {
                     let turn = mapper
                         .active_turn()
                         .expect("a steer is written into a turn");
+                    assert_eq!(
+                        mapper.steer_refusal(turn),
+                        None,
+                        "the adapter writes the recorded steer {uuid}"
+                    );
                     let input_id = recorded_input_id(&uuid);
                     mapper.note_steer(uuid.clone(), turn, input_id, texts[&uuid].clone());
                 }
@@ -10356,6 +10361,76 @@ mod tests {
                 r#"frame_type="command_lifecycle""#,
             ],
         ));
+        logs_assert(lines_with(0, &[" WARN "]));
+    }
+
+    /// A turn Claude Code starts on its own is steerable like any other: a background command's
+    /// continuation takes a steer at its own tool boundary.
+    #[test]
+    #[traced_test]
+    fn a_steer_into_a_background_continuation_is_taken_in_there() {
+        let run = drive_steers("steer-continuation", StopAt::Never);
+        let (started, completed) = turn_sequence(&run.outputs);
+        assert_eq!(started.len(), 2);
+        let continuation = started[1];
+        assert_eq!(
+            completed,
+            vec![
+                (run.prompt_turn, TurnStatusKind::Completed),
+                (continuation, TurnStatusKind::Completed)
+            ]
+        );
+        assert_eq!(
+            steer_messages(&run.outputs),
+            vec![(continuation, "Also say the word KIWI.".to_owned())]
+        );
+        assert_eq!(
+            settled(&run.outputs),
+            vec![(
+                run.steers[0].clone(),
+                SteerOutcome::TakenIn { turn: continuation }
+            )]
+        );
+        // The only warning: the replayed background command's output file is gone.
+        logs_assert(lines_with(1, &[" WARN "]));
+        logs_assert(lines_with(1, &[" WARN ", r#"action="background_output""#]));
+    }
+
+    /// The turn a steer starts is steerable in turn: a second steer written during its tool call
+    /// is taken in at that call's boundary.
+    #[test]
+    #[traced_test]
+    fn the_turn_a_steer_starts_takes_another_steer() {
+        let run = drive_steers("steer-next-turn-steered", StopAt::Never);
+        let (started, completed) = turn_sequence(&run.outputs);
+        assert_eq!(started.len(), 2);
+        let next = started[1];
+        assert_eq!(
+            completed,
+            vec![
+                (run.prompt_turn, TurnStatusKind::Completed),
+                (next, TurnStatusKind::Completed)
+            ]
+        );
+        assert_eq!(
+            steer_messages(&run.outputs),
+            vec![
+                (
+                    next,
+                    "Now run this exact Bash command: `sleep 5 && echo second`, then reply only \
+                     FINISHED."
+                        .to_owned()
+                ),
+                (next, "Also say the word KIWI.".to_owned())
+            ]
+        );
+        assert_eq!(
+            settled(&run.outputs),
+            vec![
+                (run.steers[0].clone(), SteerOutcome::NextTurn { turn: next }),
+                (run.steers[1].clone(), SteerOutcome::TakenIn { turn: next })
+            ]
+        );
         logs_assert(lines_with(0, &[" WARN "]));
     }
 

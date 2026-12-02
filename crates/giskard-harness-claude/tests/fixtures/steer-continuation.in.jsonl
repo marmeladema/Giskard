@@ -1,0 +1,2 @@
+{"type": "user", "uuid": "951c0153-4111-439e-95a5-ec2c8caeb8bf", "message": {"role": "user", "content": [{"type": "text", "text": "Run this exact Bash command with run_in_background set to true: `sleep 4 && echo bgdone`. Then reply only STARTED. Later, when you are told that background command finished, run this exact Bash command in the foreground: `sleep 5 && echo second`, then reply only FINISHED."}]}}
+{"type": "user", "uuid": "ca0f4769-bc63-4d25-ae38-21e727da6f81", "message": {"role": "user", "content": [{"type": "text", "text": "Also say the word KIWI."}]}}
