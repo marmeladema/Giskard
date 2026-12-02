@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+# The files in `tests/` are modules of one test binary, `tests/integration.rs`, rather than one
+# binary each. Every test binary links the whole server and its dependencies with full debug info,
+# so one per file made each test build link and write the same large executable over and over,
+# saturating the disk.
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 giskard-core = { workspace = true }

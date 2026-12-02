@@ -1,6 +1,6 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use futures_util::{SinkExt, StreamExt};
 use giskard_core::approval::{ApprovalDecision, ApprovalKind, ApprovalRequest};
@@ -28,103 +28,9 @@ use giskard_testenv::driver::{self, DriverProbe};
 use giskard_testenv::fake::{self, Call, FakeCore, FakeHarness, Gate, Script, TurnCall, caps};
 use giskard_testenv::server::wait_for_thread_deletion;
 use giskard_testenv::{TestServer, auth, factory, fixtures, ws};
-use tracing::Subscriber;
-use tracing_subscriber::Layer;
-use tracing_subscriber::layer::Context;
-use tracing_subscriber::prelude::*;
+use tracing_test::traced_test;
 
 use fixtures::fake_native_model;
-
-#[derive(Clone, Debug)]
-struct CapturedRegistryEvent {
-    level: tracing::Level,
-    message: String,
-    project_id: String,
-}
-
-#[derive(Default)]
-struct RegistryEventVisitor {
-    message: String,
-    project_id: String,
-}
-
-impl tracing::field::Visit for RegistryEventVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        let value = format!("{value:?}");
-        match field.name() {
-            "message" => self.message = value.trim_matches('"').to_owned(),
-            "project_id" => self.project_id = value.trim_matches('"').to_owned(),
-            _ => {}
-        }
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        match field.name() {
-            "message" => self.message = value.to_owned(),
-            "project_id" => self.project_id = value.to_owned(),
-            _ => {}
-        }
-    }
-}
-
-struct RegistryEventCapture;
-
-static REGISTRY_EVENTS: OnceLock<StdMutex<Vec<CapturedRegistryEvent>>> = OnceLock::new();
-static REGISTRY_CAPTURE_INSTALLED: OnceLock<()> = OnceLock::new();
-
-impl<S> Layer<S> for RegistryEventCapture
-where
-    S: Subscriber,
-{
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-        if !event
-            .metadata()
-            .target()
-            .starts_with("giskard_server::registry")
-        {
-            return;
-        }
-        let mut visitor = RegistryEventVisitor::default();
-        event.record(&mut visitor);
-        if !matches!(
-            visitor.message.as_str(),
-            "recognized reverse sub-agent activity targeting the existing parent"
-                | "ignoring sub-agent materialization for an existing thread with incompatible ownership"
-        ) {
-            return;
-        }
-        REGISTRY_EVENTS
-            .get_or_init(|| StdMutex::new(Vec::new()))
-            .lock()
-            .unwrap()
-            .push(CapturedRegistryEvent {
-                level: *event.metadata().level(),
-                message: visitor.message,
-                project_id: visitor.project_id,
-            });
-    }
-}
-
-fn install_registry_event_capture() {
-    REGISTRY_CAPTURE_INSTALLED.get_or_init(|| {
-        tracing::subscriber::set_global_default(
-            tracing_subscriber::registry().with(RegistryEventCapture),
-        )
-        .expect("registry event capture should be the only global test subscriber");
-    });
-}
-
-fn captured_registry_events(project_id: ProjectId) -> Vec<CapturedRegistryEvent> {
-    let project_id = project_id.to_string();
-    REGISTRY_EVENTS
-        .get_or_init(|| StdMutex::new(Vec::new()))
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|event| event.project_id == project_id)
-        .cloned()
-        .collect()
-}
 
 struct NoMcpScript;
 
@@ -5065,8 +4971,8 @@ async fn persisted_or_interrupted_subagent_keeps_one_event_owner() {
 }
 
 #[tokio::test]
+#[traced_test]
 async fn reverse_subagent_activity_preserves_parent_and_uses_one_forwarder() {
-    install_registry_event_capture();
     let harness = FakeHarness::new(ActivityScript::default());
     let (server, mut probe) = start_activity_server_with_probe(harness.clone()).await;
     let state = &server.state;
@@ -5184,28 +5090,29 @@ async fn reverse_subagent_activity_preserves_parent_and_uses_one_forwarder() {
     assert_eq!(completions, 1, "child completion should be broadcast once");
 
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
-    let registry_events = loop {
-        let events = captured_registry_events(project_id);
-        if events.iter().any(|event| {
-            event.message == "recognized reverse sub-agent activity targeting the existing parent"
-        }) {
-            break events;
-        }
+    while !logs_contain("recognized reverse sub-agent activity targeting the existing parent") {
         assert!(
             tokio::time::Instant::now() < deadline,
             "reverse activity was not classified as targeting the existing parent"
         );
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    };
-    assert!(registry_events.iter().any(|event| {
-        event.level == tracing::Level::DEBUG
-            && event.message
-                == "recognized reverse sub-agent activity targeting the existing parent"
-    }));
-    assert!(registry_events.iter().all(|event| {
-        event.message
-            != "ignoring sub-agent materialization for an existing thread with incompatible ownership"
-    }));
+    }
+    logs_assert(|lines: &[&str]| {
+        if !lines.iter().any(|line| {
+            line.contains(" DEBUG ")
+                && line
+                    .contains("recognized reverse sub-agent activity targeting the existing parent")
+        }) {
+            return Err("the reverse activity was not recognized at DEBUG".into());
+        }
+        if lines
+            .iter()
+            .any(|line| line.contains("incompatible ownership"))
+        {
+            return Err("the existing parent was treated as an incompatible owner".into());
+        }
+        Ok(())
+    });
 
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
     loop {
