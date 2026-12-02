@@ -178,13 +178,13 @@ impl WsError {
     }
 
     fn from_persist(error: PersistError, action: &str, thread_id: Option<ThreadId>) -> Self {
-        let mut ws_error = Self::new(
-            "persistence_error",
-            ErrorSeverity::Error,
-            "Persistence failed.",
-        )
-        .detail(error.to_string())
-        .action(action);
+        let (code, message) = match &error {
+            PersistError::NeedsMigration { .. } => ("thread_needs_migration", error.to_string()),
+            _ => ("persistence_error", "Persistence failed.".to_string()),
+        };
+        let mut ws_error = Self::new(code, ErrorSeverity::Error, message)
+            .detail(error.to_string())
+            .action(action);
         if let Some(thread_id) = thread_id {
             ws_error = ws_error.thread(thread_id);
         }
@@ -1418,9 +1418,15 @@ async fn run_subscribe_bootstrap(
     // thread remains a hard error.
     let (project_id, notice) = match ensure_thread_open(state, thread_id, "subscribe").await {
         Ok(access) => (access.project_id, access.warning),
-        // Not an orphan to read: its files are going as this runs, and a read-only view of them
-        // would fail half way through for a less honest reason.
-        Err(attach_error) if attach_error.info.code == "thread_deleting" => {
+        // Not an orphan to read: its files are going as this runs, or its turns are in a format
+        // this build does not read, so a read-only view of them would fail half way through for
+        // a less honest reason.
+        Err(attach_error)
+            if matches!(
+                attach_error.info.code.as_str(),
+                "thread_deleting" | "thread_needs_migration"
+            ) =>
+        {
             return Err(attach_error);
         }
         Err(attach_error) => {
@@ -1776,6 +1782,14 @@ async fn ensure_thread_open(
         .thread(thread_id)
         .action(action));
     };
+    // Before anything starts a harness for it, as the HTTP open does: a thread whose turns are
+    // still format 1 is listed from its record, but cannot be opened until `giskard-admin
+    // migrate-storage` has run.
+    state
+        .store
+        .require_current_turns(project_config.id, thread_id)
+        .await
+        .map_err(|e| WsError::from_persist(e, action, Some(thread_id)))?;
 
     // Resume must land in the worktree the thread works in — its own, or its parent's for a
     // sub-agent. Falling back to the project's checkout here would silently un-isolate the thread

@@ -4,7 +4,7 @@
 #   ${GISKARD_DATA_DIR:-~/.local/share/giskard}/config.toml
 #
 # Every section is optional; omitted keys fall back to the defaults shown here. Generate the
-# password hash with:  cargo run -p giskard-persist --bin giskard-admin -- set-password
+# password hash with:  cargo run -p giskard-admin -- set-password
 
 [server]
 # Address the HTTP/WebSocket server binds to.

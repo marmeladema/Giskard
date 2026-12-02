@@ -9,8 +9,8 @@ use giskard_core::thread::ThreadKind;
 use giskard_core::turn::{Turn, TurnMode, TurnModel};
 use giskard_persist::PersistError;
 use giskard_persist::store::{
-    AmendOutcome, LiveTurnOutcome, PersistStore, RecoveredTurn, ThreadFile, ThreadGitWorkspace,
-    ThreadMutation, ThreadRecency, TurnCommitOutcome,
+    LiveTurnOutcome, PersistStore, RecoveredTurn, ThreadFile, ThreadGitWorkspace, ThreadMutation,
+    ThreadRecency, TurnCommitOutcome,
 };
 use giskard_proto::{ThreadMetadata, ThreadState};
 
@@ -197,7 +197,7 @@ impl ThreadMetadataService {
         thread_id: ThreadId,
         turn: TurnId,
         item: &giskard_core::item::Item,
-    ) -> Result<AmendOutcome, PersistError> {
+    ) -> Result<(), PersistError> {
         self.store
             .amend_turn_item(project_id, thread_id, turn, item)
             .await

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/giskard-admin",
     "crates/giskard-core",
     "crates/giskard-git-parser",
     "crates/giskard-harness",

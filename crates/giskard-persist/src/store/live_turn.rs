@@ -19,7 +19,7 @@
 //! it. A commit that cannot finish or move the file fails and leaves it in place, and one whose
 //! index record cannot be appended moves the payload back; either way a restart finds a crashed
 //! turn to recover. The whole-file write is only for a turn that has no live file of its own (a
-//! flat-layout thread, a failed birth). Recovering a crashed file is required: a new live file
+//! failed birth). Recovering a crashed file is required: a new live file
 //! cannot be born over it, so a failed recovery refuses the turn (the caller's decision).
 
 use std::io::Write;
@@ -39,7 +39,7 @@ use giskard_core::user_input::UserInput;
 use super::{PayloadSource, PersistStore, ThreadRecency, TurnCommitOutcome, path_exists};
 use crate::PersistError;
 use crate::history::{self, TurnPayload, TurnRecord};
-use crate::layout::{ThreadLayout, ThreadPaths};
+use crate::layout::ThreadPaths;
 
 /// One thread's live turn file, as its writer holds it.
 ///
@@ -84,10 +84,8 @@ pub(super) enum LiveFinish {
 pub enum LiveTurnOutcome {
     /// The live file exists and holds the prologue; appends and commit go through it.
     Begun,
-    /// A flat-layout thread has no per-turn files, so it gets no live file (as LA4 for
-    /// amendments). The turn commits whole, as before.
-    Unsupported,
-    /// The file could not be created or written, already logged. The turn commits whole.
+    /// The file could not be created or written, or the thread's turns are still format 1, already
+    /// logged. The turn commits whole.
     Failed,
 }
 
@@ -134,20 +132,20 @@ impl PersistStore {
         mode: TurnMode,
         started_at: DateTime<Utc>,
     ) -> LiveTurnOutcome {
-        self.ensure_migrated(project, thread).await;
-        let lock = self.thread_lock(thread).await;
-        let _guard = lock.lock().await;
-        let paths = self.thread_paths(project, thread).await;
-        if paths.layout() == ThreadLayout::Flat {
-            tracing::debug!(
+        if let Err(error) = self.require_current_turns(project, thread).await {
+            tracing::warn!(
                 %project,
                 %thread,
                 %turn_id,
+                %error,
                 action = "begin_live_turn",
-                "flat-layout thread has no per-turn files; no live turn file"
+                "no live turn file for a thread whose turns are still format 1"
             );
-            return LiveTurnOutcome::Unsupported;
+            return LiveTurnOutcome::Failed;
         }
+        let lock = self.thread_lock(thread).await;
+        let _guard = lock.lock().await;
+        let paths = self.thread_paths(project, thread);
 
         let key = (project, thread);
         let replaced = self.live_turns.lock().await.insert(
@@ -282,14 +280,13 @@ impl PersistStore {
         line: Result<String, PersistError>,
         slot: Option<(usize, ItemId)>,
     ) {
-        self.ensure_migrated(project, thread).await;
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
         let key = (project, thread);
         let (file, torn) = {
             let registry = self.live_turns.lock().await;
             let Some(entry) = registry.get(&key) else {
-                // No live file for this turn: a flat-layout thread, or a project being deleted.
+                // No live file for this turn: its birth failed, or a project is being deleted.
                 return;
             };
             if entry.turn_id != turn_id {
@@ -595,11 +592,7 @@ impl PersistStore {
         project: ProjectId,
         thread: ThreadId,
     ) -> Option<Turn> {
-        let paths = self.thread_paths(project, thread).await;
-        if paths.layout() == ThreadLayout::Flat {
-            return None;
-        }
-        let path = paths.live_turn();
+        let path = self.thread_paths(project, thread).live_turn();
         let file = {
             let registry = self.live_turns.lock().await;
             if registry.contains_key(&(project, thread)) {
@@ -682,13 +675,10 @@ impl PersistStore {
         project: ProjectId,
         thread: ThreadId,
     ) -> Result<Option<RecoveredTurn>, PersistError> {
-        self.ensure_migrated(project, thread).await;
+        self.require_current_turns(project, thread).await?;
         let lock = self.thread_lock(thread).await;
         let _guard = lock.lock().await;
-        let paths = self.thread_paths(project, thread).await;
-        if paths.layout() == ThreadLayout::Flat {
-            return Ok(None);
-        }
+        let paths = self.thread_paths(project, thread);
         let path = paths.live_turn();
 
         if let Some(stale) = self.live_turns.lock().await.remove(&(project, thread)) {
@@ -886,7 +876,7 @@ impl PersistStore {
     }
 
     /// Every live turn file on disk, for `giskard-admin validate` to list as information (D8).
-    /// Reads through the same non-migrating paths `validate_report` uses and writes nothing.
+    /// Writes nothing.
     pub async fn live_turn_files(&self) -> Vec<LiveTurnFileReport> {
         let Ok(index) = self.load_project_index().await else {
             return Vec::new();
@@ -897,11 +887,7 @@ impl PersistStore {
                 continue;
             };
             for thread in threads {
-                let paths = self.thread_paths(project.id, thread).await;
-                if paths.layout() == ThreadLayout::Flat {
-                    continue;
-                }
-                let path = paths.live_turn();
+                let path = self.thread_paths(project.id, thread).live_turn();
                 let data = match tokio::fs::read_to_string(&path).await {
                     Ok(data) => data,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1337,7 +1323,7 @@ mod tests {
         }
 
         async fn paths(&self) -> ThreadPaths {
-            self.store.thread_paths(self.project, self.thread).await
+            self.store.thread_paths(self.project, self.thread)
         }
 
         async fn begin(&self, turn: &Turn) -> LiveTurnOutcome {
@@ -1649,13 +1635,14 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// A thread whose turns are still format 1 gets no live file, and nothing is created for it:
+    /// a `threads/<id>/` directory beside its record would hide that record.
     #[tokio::test]
     async fn a_flat_layout_thread_gets_no_live_file() {
         let tmp = TempDir::new().unwrap();
         let store = PersistStore::new(tmp.path().to_path_buf());
         let (project, thread) = (ProjectId::new(), ThreadId::new());
         write_format1_thread(&store, project, &test_thread(project, thread), &[]).await;
-        store.unmigratable.write().await.insert((project, thread));
         let turn = turn(vec![]);
         let outcome = store
             .begin_live_turn(
@@ -1668,8 +1655,9 @@ mod tests {
                 turn.started_at,
             )
             .await;
-        assert_eq!(outcome, LiveTurnOutcome::Unsupported);
+        assert_eq!(outcome, LiveTurnOutcome::Failed);
         assert!(store.live_turns.lock().await.is_empty());
+        assert!(!store.thread_paths(project, thread).dir().exists());
     }
 
     // ---- Commit ----
@@ -2524,12 +2512,11 @@ mod tests {
         settled.payload = ItemPayload::AgentMessage {
             text: "one, settled".into(),
         };
-        let outcome = fixture
+        fixture
             .store
             .amend_turn_item(fixture.project, fixture.thread, turn.id, &settled)
             .await
             .unwrap();
-        assert_eq!(outcome, crate::store::AmendOutcome::Amended);
         let items = fixture
             .store
             .load_turn_items(fixture.project, fixture.thread, turn.id)

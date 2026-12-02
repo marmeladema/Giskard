@@ -526,11 +526,10 @@ fn diff_lines(diffs: &[FileDiff]) -> Result<String, PersistError> {
     Ok(out)
 }
 
-/// Reconstruct the unchanged format-1 representation from a bounded runtime projection.
+/// Put full diff bodies back inline into a bounded runtime projection of a turn.
 ///
-/// Both supported storage layouts persist full diff bodies inline. Keeping the reconstruction in
-/// one place prevents the degraded flat-layout append path from accidentally persisting only the
-/// descriptors that are meant for runtime and browser delivery.
+/// Payload files persist full diff bodies inline. Keeping the reconstruction in one place prevents
+/// a commit from persisting only the descriptors that are meant for runtime and browser delivery.
 pub(crate) fn turn_with_inline_diffs(
     turn: &Turn,
     captured: &[CapturedDiffRecord],
@@ -601,34 +600,6 @@ fn inline_turn_diff(
         *diff = content.clone();
     }
     Ok(())
-}
-
-/// Derive lazy content records from a format-1 turn whose full bodies are inline.
-pub(crate) fn captured_diff_contents(turn: &Turn) -> HashMap<DiffId, CapturedDiffContent> {
-    let mut contents = HashMap::new();
-    for item in &turn.items {
-        if let ItemPayload::FileChange { changes, .. } = &item.payload {
-            for change in changes {
-                let Some(text) = &change.diff else {
-                    continue;
-                };
-                let (_, record) = giskard_core::capture_unified_diff(
-                    change.path.clone(),
-                    change.change,
-                    Some(item.id),
-                    text.clone(),
-                );
-                contents.entry(record.id).or_insert(record.content);
-            }
-        }
-    }
-    for diff in &turn.diffs {
-        if diff.captured.is_none() {
-            let (_, record) = giskard_core::capture_structured_diff(diff.clone());
-            contents.entry(record.id).or_insert(record.content);
-        }
-    }
-    contents
 }
 
 /// The `kind` of a JSONL record, or `None` when the line is not a tagged object.

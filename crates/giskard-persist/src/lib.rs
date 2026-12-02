@@ -8,7 +8,6 @@ pub mod env_template;
 pub mod history;
 pub mod layout;
 pub mod lock;
-mod migrate;
 pub mod preview;
 pub mod store;
 
@@ -25,12 +24,10 @@ pub use env_template::{
     UnsetVariable,
 };
 pub use giskard_core::PersistError;
-pub use layout::ThreadLayout;
 pub use lock::{DataDirLock, LOCK_FILE_NAME};
-pub use migrate::MigrationOutcome;
 pub use preview::{
     COMMAND_OUTPUT_PREVIEW_MAX_BYTES, PROMPT_PREVIEW_MAX_BYTES, STATUS_MESSAGE_MAX_BYTES,
     bounded_head_tail, bounded_preview, bounded_tail_preview, bounded_tail_preview_for_original,
     logical_line_count,
 };
-pub use store::{AmendOutcome, OrphanSweep, PersistStore, ProjectEntry, ProjectIndex};
+pub use store::{OrphanSweep, PersistStore, ProjectEntry, ProjectIndex};

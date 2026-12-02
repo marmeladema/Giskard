@@ -87,7 +87,8 @@ becomes its own crate, `crates/giskard-admin`, depending on `giskard-persist` an
 - `src/main.rs`: today's `giskard_admin.rs`, unchanged apart from the migration calls.
 - `src/migrate.rs`: today's `giskard-persist/src/migrate.rs`, plus `parse_turn_history` (the format
   1 turn reader, from `store.rs`), `MigrationOutcome`, and free functions replacing the four store
-  methods: `planned_migration`, `migrate_thread_layout`, `has_legacy_data`, `prune_legacy_data`.
+  methods (`planned_migration`, `migrate_thread_layout`, `has_legacy_data`, `prune_legacy_data`):
+  `planned_outcome`, `migrate_thread`, `has_legacy_data`, `prune_legacy_data`.
   They take the data directory or a threads directory and do no in-process locking; the
   data-directory lock the command already takes is what excludes other writers.
 - It writes the current format through what `giskard-persist` already exports publicly:
@@ -135,7 +136,7 @@ After taking the data-directory lock, `giskard-server` walks the project index o
 
 - `migrate-storage`, `prune-legacy`, `delete-thread`, `delete-project`: unchanged.
 - `list-threads`: lists a flat thread like any other, marked `needs migration`.
-- `dump-thread` on a flat thread: prints its record, then the `NeedsMigration` error for its turns.
+- `dump-thread`: unchanged. It prints only the record, which reads on either layout.
 - `validate`: a flat thread is reported as a note ("needs `migrate-storage`"), not an error, and its
   history is not parsed.
 
@@ -146,23 +147,22 @@ After taking the data-directory lock, `giskard-server` walks the project index o
   `NeedsMigration`, and the turn files are byte-identical afterwards (nothing migrated). Record
   operations work: `load_thread` returns the record, `update_thread` renames it in place at
   `<id>.json`, `delete_thread` removes it. A flat thread with only `<id>.json` (no turns) refuses
-  `append_turn` and creates no `threads/<id>/`. After `migrate_thread_layout`, the turn operations
+  `append_turn` and creates no `threads/<id>/`. After `migrate_thread`, the turn operations
   succeed (seeded by moving the files into place, since persist no longer migrates).
 - **Migration, moved to `giskard-admin`:** `a_flat_thread_with_a_command_without_its_sizes_reads_and_migrates` loses its
-  "reads on format 1" half and keeps the migration half through `migrate_thread_layout`.
+  "reads on format 1" half and keeps the migration half through `migrate_thread`.
   `an_unmigratable_history_leaves_the_thread_on_format_1_rather_than_losing_turns` becomes: the
   migration fails and the thread is still refused. `load_turn_items_reads_a_flat_layout_turn` goes.
   The migration tests (`a_format1_thread_migrates_turn_for_turn…`, interrupted/staged/planned) stay
-  but call `migrate_thread_layout` explicitly instead of relying on "any read migrates".
+  but call `migrate_thread` explicitly instead of relying on "any read migrates".
 - **Server:** `late_item_completion.rs` G6 (flat amendment) is deleted. A new test seeds a flat
-  thread by writing `<id>.json` and a one-line `<id>.jsonl` by hand (a `giskard-testenv` helper),
+  thread through a `giskard-testenv` helper, `persist_format1_thread`,
   checks it appears in `GET /threads`, and checks that `POST /threads` returns 409 with the
   migration message.
 - **Admin:** `giskard-admin/tests/giskard_admin.rs` "Flat thread": `list-threads` shows the marker,
   `migrate-storage` still migrates it, and the thread then opens normally.
-- **E2E:** check what the browser shows for a failed `open_thread`. If it already shows the response
-  body, there is nothing to change. If not, show it, and add a Playwright case seeded through the
-  replay binary.
+- **E2E:** none needed. The browser already shows a failed `open_thread`'s response body
+  ("Open thread failed: …"), so the message reaches the user unchanged.
 
 ## Docs to update in the same change
 

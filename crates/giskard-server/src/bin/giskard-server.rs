@@ -180,6 +180,45 @@ async fn load_required_config(
     })
 }
 
+/// Say once, at startup, how many threads still store their turns in the format 1 flat layout.
+///
+/// Such a thread is listed but refused when opened, with the same instructions; this is for an
+/// operator who reads the log before anyone clicks one. It never refuses to start: every other
+/// thread works.
+async fn unmigrated_thread_count(store: &giskard_persist::PersistStore) -> usize {
+    let Ok(index) = store.load_project_index().await else {
+        return 0;
+    };
+    let mut count = 0;
+    for project in &index.projects {
+        let Ok(threads) = store.list_threads(project.id).await else {
+            continue;
+        };
+        for thread in threads {
+            if store
+                .require_current_turns(project.id, thread)
+                .await
+                .is_err()
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+async fn warn_about_unmigrated_threads(store: &giskard_persist::PersistStore) {
+    let count = unmigrated_thread_count(store).await;
+    if count > 0 {
+        warn!(
+            threads = count,
+            action = "check_storage_layout",
+            "{count} thread(s) still store their turns in the old flat format and cannot be \
+             opened. Stop giskard-server, run `giskard-admin migrate-storage`, then start it again."
+        );
+    }
+}
+
 /// Take the data-directory lock, or refuse to start.
 ///
 /// Two servers on one data directory would interleave writes that each believes are serialized by
@@ -424,6 +463,7 @@ async fn run(
 
     // Before any request can start a deletion: the sweep assumes none is in flight.
     giskard_server::thread_deletion::sweep_abandoned_deletions(&startup.store).await;
+    warn_about_unmigrated_threads(&startup.store).await;
     let mut state = AppState::new_with_config(
         startup.store,
         factory,
@@ -678,6 +718,35 @@ CLAUDE_CONFIG_DIR = "/home/you/.claude"
             acquire_data_dir_lock(tmp.path()).is_ok(),
             "the directory is takeable once the first server is gone"
         );
+    }
+
+    /// Only threads whose turns are still format 1 are counted, in every project.
+    #[tokio::test]
+    async fn startup_counts_threads_whose_turns_are_still_format_1() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let store = giskard_persist::PersistStore::new(tmp.path().to_path_buf());
+        assert_eq!(unmigrated_thread_count(&store).await, 0);
+
+        for name in ["one", "two"] {
+            let project = giskard_core::ProjectId::new();
+            store
+                .create_project(project, name, "/tmp/proj", "codex")
+                .await
+                .expect("create project");
+            let threads_dir = store.threads_dir(project);
+            tokio::fs::create_dir_all(&threads_dir)
+                .await
+                .expect("threads dir");
+            let flat = giskard_core::ThreadId::new();
+            tokio::fs::write(threads_dir.join(format!("{flat}.json")), b"{}")
+                .await
+                .expect("write a format 1 record");
+            tokio::fs::create_dir_all(threads_dir.join(giskard_core::ThreadId::new().to_string()))
+                .await
+                .expect("a current thread directory");
+        }
+
+        assert_eq!(unmigrated_thread_count(&store).await, 2);
     }
 
     #[tokio::test]

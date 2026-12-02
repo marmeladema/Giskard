@@ -93,7 +93,8 @@ Cargo workspace with 9 crates under `crates/`:
 - `giskard-harness-codex` — Codex CLI adapter
 - `giskard-harness-claude` — Claude Code CLI adapter (one `claude` process per thread)
 - `giskard-harness-replay` — deterministic replay harness for tests
-- `giskard-persist` — flat-file storage + `giskard-admin` binary
+- `giskard-persist` — flat-file storage
+- `giskard-admin` — the `giskard-admin` CLI, and the migration from the old flat thread layout
 - `giskard-proto` — shared client↔server wire types
 - `giskard-server` — Axum backend + the embedded vanilla static web UI (`static/`)
 

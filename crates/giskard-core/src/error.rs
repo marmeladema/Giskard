@@ -53,6 +53,13 @@ pub enum PersistError {
     Corrupt(String),
     #[error("invalid data: {0}")]
     Invalid(String),
+    /// The thread's turns are still in the format 1 flat layout, which this build no longer reads
+    /// or writes. Its record stays readable; only `giskard-admin` can migrate its turns.
+    #[error(
+        "thread {thread} stores its turns in the old flat format. Stop giskard-server, run \
+         `giskard-admin migrate-storage`, then start it again."
+    )]
+    NeedsMigration { thread: ThreadId },
 }
 
 /// Top-level error type for the application.

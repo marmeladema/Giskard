@@ -11,7 +11,8 @@
 //!   giskard-admin validate                  Validate all files, report corruption, and list torn
 //!                                           payload lines and live turn files (information,
 //!                                           not corruption).
-//!   giskard-admin migrate-storage           Migrate every thread to the current storage layout.
+//!   giskard-admin migrate-storage           Migrate every thread's format 1 turns to the current
+//!                                           layout. Required before the server opens such a thread.
 //!   giskard-admin prune-legacy              Delete retained pre-migration originals.
 //!   giskard-admin sweep-orphan-payloads     Delete payload files no turn record references.
 //!
@@ -20,6 +21,10 @@
 //! run — holds it. `--dry-run` and read-only inspection take no lock and warn instead.
 
 use argon2::PasswordHasher;
+
+mod migrate;
+
+use migrate::MigrationOutcome;
 
 #[tokio::main]
 async fn main() {
@@ -85,8 +90,12 @@ async fn run() -> Result<(), String> {
                         .await
                         .map_err(|e| format!("failed to load thread {tid}: {e}"))?
                     {
+                        let needs_migration = matches!(
+                            migrate::planned_outcome(&store.threads_dir(pid), tid).await,
+                            MigrationOutcome::Migrated | MigrationOutcome::FinishedLegacyMove
+                        );
                         println!(
-                            "{}  {}  [{}]  {}",
+                            "{}  {}  [{}]  {}{}",
                             tid,
                             thread.title,
                             match thread.mode.as_known() {
@@ -94,7 +103,12 @@ async fn run() -> Result<(), String> {
                                 Some(giskard_core::turn::Mode::Build) => "Build",
                                 None => "Unknown",
                             },
-                            thread_archive_status(thread.archived)
+                            thread_archive_status(thread.archived),
+                            if needs_migration {
+                                "  (needs migrate-storage)"
+                            } else {
+                                ""
+                            }
                         );
                     }
                 }
@@ -161,20 +175,21 @@ async fn run() -> Result<(), String> {
             for (pid, tid) in all_threads(&store).await? {
                 // A dry run previews through the migration's own classifier rather than a
                 // reimplementation of it, so the two cannot disagree about what a thread needs.
+                let threads_dir = store.threads_dir(pid);
                 let outcome = if dry_run {
-                    Ok(store.planned_migration(pid, tid).await)
+                    Ok(migrate::planned_outcome(&threads_dir, tid).await)
                 } else {
-                    store.migrate_thread_layout(pid, tid).await
+                    migrate::migrate_thread(&threads_dir, tid).await
                 };
                 match outcome {
-                    Ok(giskard_persist::MigrationOutcome::Migrated) => {
+                    Ok(MigrationOutcome::Migrated) => {
                         println!(
                             "{pid}  {tid}  {} (format 1)",
                             verb(dry_run, "migrate", "migrated")
                         );
                         migrated += 1;
                     }
-                    Ok(giskard_persist::MigrationOutcome::FinishedLegacyMove) => {
+                    Ok(MigrationOutcome::FinishedLegacyMove) => {
                         println!(
                             "{pid}  {tid}  {} an interrupted migration",
                             verb(dry_run, "finish", "finished")
@@ -208,7 +223,8 @@ async fn run() -> Result<(), String> {
             let mut pruned = 0usize;
             let mut failed = 0usize;
             for (pid, tid) in all_threads(&store).await? {
-                if !store.has_legacy_data(pid, tid).await {
+                let threads_dir = store.threads_dir(pid);
+                if !migrate::has_legacy_data(&threads_dir, tid).await {
                     continue;
                 }
                 if dry_run {
@@ -219,7 +235,7 @@ async fn run() -> Result<(), String> {
                 // Per-thread, like the other two bulk commands: one thread whose `legacy/` cannot
                 // be removed must not leave every later thread unprocessed and its retained data
                 // silently still there.
-                match store.prune_legacy_data(pid, tid).await {
+                match migrate::prune_legacy_data(&threads_dir, tid).await {
                     Ok(true) => {
                         println!("{pid}  {tid}  deleted legacy/");
                         pruned += 1;
@@ -484,7 +500,7 @@ Commands:
   validate                  Validate all files, report corruption, list torn lines and live turn files
   migrate-storage [--dry-run]      Migrate every thread from the flat <id>.json/<id>.jsonl pair
                             to the <id>/ directory layout (index + per-turn payload files).
-                            Runs automatically per thread on open; this only does it in bulk.
+                            giskard-server refuses to open a thread until this has run.
                             Never deletes: the originals are retained under <id>/legacy/.
   prune-legacy [--dry-run]  Delete the retained pre-migration originals under <id>/legacy/.
                             This destroys transcript history — run it only once the new layout
