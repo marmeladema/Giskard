@@ -6327,8 +6327,11 @@ async fn websocket_serializes_harness_error_events() {
                 }
                 other => panic!("expected error event, got {other:?}"),
             },
+            // The rest of the bootstrap is still being sent when the event is published, so
+            // any of it may arrive before the event.
             ServerMessage::HistoryDelta { .. }
             | ServerMessage::LiveTurnSnapshot(_)
+            | ServerMessage::BootstrapComplete { .. }
             | ServerMessage::RunningTasks { .. } => continue,
             other => panic!("expected event, got {other:?}"),
         }
