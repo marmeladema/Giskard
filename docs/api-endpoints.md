@@ -72,6 +72,12 @@ usage is never sent over the WebSocket.
 
 `GET /api/ws-ticket` returns only the short-lived `ticket`.
 
+`GET /api/ws` sends a WebSocket protocol ping every `[websocket] keepalive_seconds` (25 by default;
+`0` sends none), which browsers answer with a pong on their own. An idle thread otherwise leaves the socket silent, and the proxies, tunnels and NATs
+on the way (Cloudflare after about 100 seconds) drop silent connections, which the browser reports
+as close code 1006. The JSON `ping`/`pong` messages are separate: the browser's own liveness check
+when a tab comes back to the foreground or the network returns.
+
 `POST /api/projects` takes a name, a directory, an optional `workspace_root`, and an optional
 `harness`: the name of a `[harnesses.<name>]` declaration in `config.toml`. Omitted, the project is
 stamped with the declaration marked `default` (the first declared one when none is marked; `codex`

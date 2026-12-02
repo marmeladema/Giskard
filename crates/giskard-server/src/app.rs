@@ -60,6 +60,8 @@ pub struct AppState {
     pub disk_usage: crate::disk_usage::DiskUsageMonitor,
     /// Background thread deletions in flight, and the last failed one per root thread.
     pub thread_deletions: Arc<crate::thread_deletion::ThreadDeletionService>,
+    /// The browser WebSocket's settings (`[websocket]`).
+    pub websocket: giskard_persist::config::WebSocketConfig,
 }
 
 impl AppState {
@@ -120,6 +122,7 @@ impl AppState {
             shutdown: AppShutdown::default(),
             disk_usage: crate::disk_usage::DiskUsageMonitor::default(),
             thread_deletions: Arc::new(crate::thread_deletion::ThreadDeletionService::new()),
+            websocket: giskard_persist::config::WebSocketConfig::default(),
         }
     }
 }

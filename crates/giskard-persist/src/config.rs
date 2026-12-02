@@ -19,6 +19,7 @@ pub struct Config {
     pub history: HistoryConfig,
     pub retention: RetentionConfig,
     pub disk_usage: DiskUsageConfig,
+    pub websocket: WebSocketConfig,
     /// Declared providers, keyed by routing id — the same shape Codex uses for
     /// `[model_providers.<id>]`. An `IndexMap` rather than a `HashMap` because the declaration
     /// order is the model picker's order (§8.3): a hashed order would reshuffle the picker on
@@ -498,6 +499,48 @@ pub struct ServerConfig {
     pub secure_cookies: bool,
 }
 
+/// The browser WebSocket (`GET /api/ws`). Unknown keys are rejected so a misspelt setting fails
+/// at startup instead of silently keeping its default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebSocketConfig {
+    /// Seconds between the protocol pings sent to each browser; `0` sends none.
+    #[serde(deserialize_with = "deserialize_keepalive_seconds")]
+    pub keepalive_seconds: u64,
+}
+
+fn deserialize_keepalive_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    let value = u64::deserialize(deserializer)?;
+    if std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(value))
+        .is_none()
+    {
+        return Err(serde::de::Error::custom(
+            "keepalive_seconds must fit a monotonic deadline",
+        ));
+    }
+    Ok(value)
+}
+
+impl WebSocketConfig {
+    pub const DEFAULT_KEEPALIVE_SECONDS: u64 = 25;
+
+    /// The ping interval, or `None` when keepalive is turned off.
+    pub fn keepalive_interval(&self) -> Option<std::time::Duration> {
+        (self.keepalive_seconds > 0).then(|| std::time::Duration::from_secs(self.keepalive_seconds))
+    }
+}
+
+impl Default for WebSocketConfig {
+    fn default() -> Self {
+        Self {
+            keepalive_seconds: Self::DEFAULT_KEEPALIVE_SECONDS,
+        }
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -824,12 +867,36 @@ model_listing = true
         let config = Config::default();
         assert_eq!(config.server.bind, "127.0.0.1:8787");
         assert!(config.server.secure_cookies);
+        assert_eq!(
+            config.websocket.keepalive_interval(),
+            Some(std::time::Duration::from_secs(25))
+        );
         assert_eq!(config.auth.session_days, 30);
         assert_eq!(
             config.retention.max_command_output_bytes,
             RetentionConfig::DEFAULT_MAX_COMMAND_OUTPUT_BYTES
         );
         assert!(config.providers.is_empty());
+    }
+
+    #[test]
+    fn websocket_keepalive_is_configurable_and_zero_turns_it_off() {
+        let config: Config = toml::from_str("[websocket]\nkeepalive_seconds = 40\n").unwrap();
+        assert_eq!(
+            config.websocket.keepalive_interval(),
+            Some(std::time::Duration::from_secs(40))
+        );
+        let config: Config = toml::from_str("[websocket]\nkeepalive_seconds = 0\n").unwrap();
+        assert_eq!(config.websocket.keepalive_interval(), None);
+        for src in [
+            "[websocket]\nkeepalive_seconds = 18446744073709551615\n",
+            "[websocket]\nkeepalive_second = 10\n",
+        ] {
+            assert!(
+                toml::from_str::<Config>(src).is_err(),
+                "{src:?} must not parse"
+            );
+        }
     }
 
     /// A `config.toml` written before the `[harness]` section was removed keeps parsing: `Config`
@@ -923,6 +990,10 @@ roots = []
         assert_eq!(config.server.bind, "127.0.0.1:8787");
         // Example intentionally documents plain-HTTP local dev.
         assert!(!config.server.secure_cookies);
+        assert_eq!(
+            config.websocket.keepalive_seconds,
+            WebSocketConfig::DEFAULT_KEEPALIVE_SECONDS
+        );
         assert_eq!(
             config.retention.max_command_output_bytes,
             RetentionConfig::DEFAULT_MAX_COMMAND_OUTPUT_BYTES
