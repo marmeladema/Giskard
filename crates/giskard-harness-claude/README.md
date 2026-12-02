@@ -145,6 +145,8 @@ so a block's index matches the `content_block_*.index` of the stream events for 
 | any other `tool_use` | `ToolCall { name, input }` | `input_json_delta` is ignored; the `assistant` frame has the final input | `ToolCall`, with `error` = the result text when `is_error` |
 | `user` frame with a text block and no `tool_result` | `Activity` started and completed together, `title` = the text (the `[Request interrupted by user for tool use]` marker) | | |
 | `system/compact_boundary` | | | `Activity { title: "Context compacted", detail: "<pre> → <post> tokens (<trigger>)", metadata: compact_metadata }` |
+| `command_lifecycle` `started` of a steer | `UserMessage` started and completed together, `text` = the steer, `input_id` = its id, key `user:<turn_id>:steer:<command_uuid>`: on the steered turn while it runs, else on the next turn, opened at that frame | | |
+| a steer's settled failure (a Stop withdrawal, the backstop, a drop, the child exiting, a refusal) | | | `UserMessage` (completed only) on the steered turn, `failure` = the reason, key `user:<turn_id>:steer:<command_uuid>:failed` |
 
 A tool item completes with `status` `declined` when the result's `tool_result_meta` gives a
 `non_execution_kind` or the ask was denied (the mapper's own plan-mode denial, or a
@@ -161,8 +163,8 @@ Asks and other control traffic:
 | `control_cancel_request` | `MapperOutput::CancelRequest { request_id }`, logged at `info` (`action = "control_cancel_request"`); the adapter looks the ask up |
 | `control_response` | `MapperOutput::ControlResponse { request_id, payload }` for the adapter's own waiter |
 
-`command_lifecycle` produces no event: it is tracked and cross-checked (*Process control*,
-**Command lifecycle**).
+`command_lifecycle` produces no event of its own except a steer's rows above: it is tracked and
+cross-checked (*Process control*, **Command lifecycle**).
 
 Session-level frames: `system/init` stores the model and emits a `Notice` once per non-`none`
 `apiKeySource` (usage is billed to that credential); a `system/init` or `system/status` whose
@@ -426,8 +428,12 @@ deduplicated away), since the server reads no handle.
   Recorded in `lifecycle-prompt` and `lifecycle-interrupted`. The frame and `cancel_async_message`
   are `@internal` in the CLI's schema; the plan for steering on top of them is
   `specs/claude-code-harness-plan/turn-steering-plan.md`. `steer_turn` writes a steer into the
-  acknowledged active user turn and resolves once its fate is known (that plan's §4); it is not
-  advertised yet (`turn_steering` is false until the browser change of its step 4). The supervisor
+  acknowledged active user turn and resolves once its fate is known (that plan's §4), and
+  `turn_steering` is advertised (spec 1.114, CS1–CS3). Claude Code takes a steer in at the running
+  turn's next tool boundary; one that misses the last (written while the final answer streams, or
+  into a turn with no tool call) runs as the next turn, which Giskard did not start. A turn Claude
+  Code starts on its own (that one, or a background task's continuation) takes a steer like any
+  other (`steer-continuation`, `steer-next-turn-steered`). The supervisor
   refuses a steer into a turn being stopped, withdraws unstarted steers (`cancel_async_message`)
   before every interrupt, a `Cancel` answer and a stop (which, with a steer pending and no turn
   running, still interrupts: the CLI aborts the turn the steer starts), withdraws one the CLI never
@@ -484,7 +490,7 @@ deduplicated away), since the server reads no handle.
   be writing to it.
 - **Idle reaping.** A child is idle when it has no turn hand-off in flight, no ask awaiting the
   user, no live sub-agent route (a backgrounded sub-agent's outlives its delegating turn), no open
-  task (a `local_bash` or background `local_agent` task outlives its turn and can still ask), no control request awaiting its answer and no active turn. Once it has been idle, and has
+  task (a `local_bash` or background `local_agent` task outlives its turn and can still ask), no control request awaiting its answer, no unsettled steer and no active turn. Once it has been idle, and has
   written no stdout line, for `idle_shutdown_secs` (a key on the `claude-code` declaration; 600 s by
   default, `0` never; a value too large for the clock never reaps), the supervisor reaps it. The
   quiet-stdout condition makes the closed list fail safe: a frame the mapper does not model (a
@@ -1030,4 +1036,9 @@ An entry that does not parse is skipped with a `warn` naming its index; each ser
   `stop_task`, and with
   `FAKE_CLAUDE_REFUSE_BYPASS=1` refuses a bypass launch with the root sentence. A user line
   carrying a `uuid` gets `command_lifecycle` `queued` and `started` before its frames and
-  `completed` after its turn's `result`.
+  `completed` after its turn's `result`. With `FAKE_CLAUDE_STEER_FIXTURE=<scenario>` the first
+  user message instead replays a recorded steering scenario, holding each recorded frame back until
+  the input it first names (a steer, a withdrawal, an interrupt) has arrived and mapping the
+  recording's ids to the adapter's; `giskard-server`'s `tests/claude_steering.rs` drives a Claude
+  thread through the server with it (a steer taken in, one run as the next turn, one withdrawn by
+  Stop).

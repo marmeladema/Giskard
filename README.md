@@ -151,9 +151,10 @@ Then open **http://127.0.0.1:8787**, log in, and:
    focused composer
    to include images, PDFs, or other files with the message. A message accepts up to eight files
    and 25 MiB total. The first send creates the harness thread with the selected
-   provider/model and starts the turn. While an ordinary turn is running on a Codex thread, type
-   text to reveal **Send** beside **Stop** and append that message to the same turn; an empty composer keeps the
-   single Stop control. Active-turn steering is text-only, so attachments become available again
+   provider/model and starts the turn. While an ordinary turn is running, type text to reveal
+   **Send** beside **Stop** and append that message to the same turn (on a Claude Code thread it
+   lands at the next tool call, or, if the turn finishes first, runs as the next turn); an empty
+   composer keeps the single Stop control. Active-turn steering is text-only, so attachments become available again
    after the turn completes. Existing threads show the **Tasks** menu for running
    commands/tools, **Sub-agents** monitor, **MCP** status menu, and **Context** usage button;
    scrolling the transcript to the top lazy-loads older history, and the earlier items of a long turn. Completed command rows carry only

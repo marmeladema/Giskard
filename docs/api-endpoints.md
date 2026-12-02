@@ -266,9 +266,11 @@ The WebSocket distinguishes starting work from steering it. `SendInput { thread_
 text, attachments? }` starts a new turn and remains rejected with `thread_turn_active` if one
 already owns the thread. `SteerInput { thread_id, request_id, turn_id, text }` appends text to
 that exact acknowledged
-active user turn; it never creates a new turn or queues a follow-up. Steering rejects stale or
-unacknowledged IDs, manual compaction, persistence-blocked and read-only threads, and unsupported
-harnesses. Success appears through the ordinary same-turn `UserMessage` item. A direct steering
+active user turn; Giskard never creates a new turn or queues a follow-up for it, though Claude Code
+runs a steer that missed its turn's last tool boundary as the next turn (spec CS2). Steering
+rejects stale or unacknowledged IDs, manual compaction, persistence-blocked and read-only threads,
+and unsupported harnesses. Success appears through the ordinary `UserMessage` item carrying the
+steer's input id, in the steered turn or that next one. A direct steering
 error is sent only to the initiating client and does not clear the real active turn. Attachments
 are disabled while a turn is active because steering is text-only.
 

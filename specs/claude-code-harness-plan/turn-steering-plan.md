@@ -290,10 +290,14 @@ Refuse with `HarnessError::Protocol` (reported as `turn_steer_failed`) unless, i
 
 1. the mapper's active turn is `expected_turn` (else "cannot steer turn X: the active turn is Y"
    or "…: no active turn", Codex's wording, `harness-codex/src/instance.rs:695`);
-2. it is a `TurnKind::User` turn the adapter started (not external, not a compaction) and its
-   prompt is acknowledged. A steer written before the prompt is taken in could be batched with it
-   and its `UserMessage` would precede the prompt's, which the browser's ordered matching
-   (`browser_reconciles_identical_delayed_initial_echo_before_steering_echo`) does not expect;
+2. it is a `TurnKind::User` turn (not a compaction) and, if the adapter started it, its prompt is
+   acknowledged. A turn Claude Code started on its own (a background task's continuation, the turn
+   a steer that missed its turn started) has no prompt of the adapter's and takes a steer like any
+   other: probed on 2.1.332 and recorded in `steer-continuation` and `steer-next-turn-steered`; the
+   adapter refused such turns until then. A steer written before the prompt is taken in could be
+   batched with it and its `UserMessage` would precede the prompt's, which the browser's ordered
+   matching (`browser_reconciles_identical_delayed_initial_echo_before_steering_echo`) does not
+   expect;
 3. the turn is not being stopped: a Stop or a `Cancel` answer has not been sent for it. Written
    after the Stop's withdrawals, a steer would run as the next turn; the server can still route
    one there, since its steerable-turn check does not see an interrupt in flight.
@@ -434,17 +438,16 @@ version (§1) means no open thread runs on a CLI without the lifecycle.
 
 ## 5. What the browser sees
 
-| Situation | Behaviour, after step 4 |
+| Situation | Behaviour, after step 4 (rows per spec 1.113, SO1–SO4) |
 | --- | --- |
-| Steer taken at the next tool boundary | row pending until the `UserMessage` carrying the steer's input id, then confirmed in place |
-| Steer that runs as the next turn | at the steered turn's `turn_completed` the row stays pending ("will run next"); the next turn's `UserMessage` carrying the steer's input id confirms it as that turn's prompt |
-| Stop or `Cancel` while a steer waits | the `steer_input` error fails the row; nothing runs afterwards |
+| Steer taken at the next tool boundary | pending in the dock until its echo, the `UserMessage` carrying its input id, in the steered turn |
+| Steer that runs as the next turn | stays pending past the steered turn's `turn_completed`; its echo opens the next turn as that turn's prompt |
+| Stop or `Cancel` while a steer waits | a failed row (`interrupted`) in the steered turn; nothing runs afterwards |
 | Stop just as the turn ends, after a tool call | the steer appears as the next turn's prompt, and that turn shows as interrupted |
 
 Limitations: one pending steer per tab (TS3); a steer lands only at a tool boundary, so it can wait
 for a long `Bash` or sub-agent, and in a turn that answers without another tool call it runs as
-the next turn; the steer the next turn receives is not itself steerable, since it is a turn
-Giskard did not start (the server steers only an acknowledged user turn); on Haiku, a steer taken
+the next turn, which can itself be steered; on Haiku, a steer taken
 in together with a background task's notification may be ignored (§2).
 
 ## 6. Steps
@@ -531,52 +534,43 @@ mapper's own outcomes (a lost withdrawal at Stop, unpaired frames, the backstop'
 are step 2's tests. Log assertions for `steer_written`, `steer_settled`, `steer_withdrawing`,
 `steer_lifecycle_missing`, `steer_outcome_unknown`; the text never logged.
 
-### Step 4: browser, a steer that runs as the next turn, and the capability
+### Step 4: the capability
 
-**Superseded** by `docs/steer-outcome-plan.md` (spec 1.113, SO1–SO4): the browser no longer fails a
-pending steer at `turn_completed`, so a steer that runs as the next turn simply stays pending in the
-dock until its echo, and every steer's failure is a row the adapter writes. What remains of this
-step is the capability (`turn_steering = true`, §4.8).
+The browser half of this step was superseded by `docs/steer-outcome-plan.md` (spec 1.113,
+SO1–SO4), which landed first: every steer ends as exactly one `UserMessage` row carrying its input
+id, the echo or a failed row with its reason, written by the adapter before it answers
+`steer_turn`; the server lists a steer until that row is applied and the browser infers nothing
+from `turn_completed`. A steer that runs as the next turn stays pending in the dock until its echo
+arrives in that turn, so the browser needs nothing more.
 
-Amended by the user input ids plan (`docs/user-input-ids-plan.md`, spec 1.110, IN1–IN5), which
-landed first: the browser keeps pending steers in `state.pendingInputs`, keyed by the request
-token each `steer_input` carries, and confirms a row by the `input_id` its `UserMessage` echo
-carries, on whichever turn that echo arrives; the Claude adapter already sets the steer's id on
-the echo it emits for a steer the next turn takes in.
+What remains: `capabilities().turn_steering = true` (§4.8), with `lib.rs`'s test asserting it.
 
-Today `turn_completed` fails the pending steers of the completed turn (`failPendingSteers`). For a
-Claude thread it instead keeps them pending, marked as waiting for the next turn; the next turn's
-`user_message` whose `input_id` names one confirms that row as the turn's prompt (`addItem`, the
-same `pendingInputById` match as the steered turn's echo, so nothing new is needed there); an
-`error` carrying that steer's `request_id` still fails it, and so does the next turn's
-`turn_completed` without its echo. Codex is unaffected: a Codex steer that loses the completion race
-fails with that error. `tests/ui.rs` source assertions (as
-`browser_reconciles_pending_steering_without_clearing_the_active_turn`), and an e2e case through
-`tests/e2e/run.sh` with the replay harness: a scripted steer confirmed in the next turn. Then
-`capabilities().turn_steering = true` (§4.8), with `lib.rs`'s test asserting it.
+Steps 4 to 6 landed as one commit.
 
 ### Step 5: server-level test
 
-`tests/fake-claude.sh` learns to answer a steer: a trigger that takes a pending steer in before
-the `result`, one that starts it after, and `cancel_async_message` answered with `cancelled`.
-Then a `giskard-server` test driving a Claude thread through it: `SteerInput` on the
-running turn yields a same-turn `user_message` in the live snapshot and the persisted turn; a
+`tests/fake-claude.sh` learns to answer a steer by replaying a recorded steering scenario
+(`FAKE_CLAUDE_STEER_FIXTURE`: `steer-folded`, `steer-next-turn`, `steer-withdrawn-interrupt`),
+holding each recorded frame back until the input it first names has arrived, with the recording's
+ids mapped to the adapter's. Then a `giskard-server` test (`tests/claude_steering.rs`) driving a
+Claude thread through it: `SteerInput` on the
+running turn yields a same-turn `user_message`, live and in the persisted turn; a
 steer that runs as the next turn yields an external turn whose persisted items carry the steer's
-`user_message`; a steer withdrawn by Stop yields a `turn_steer_failed` error and nothing after.
+`user_message`; a steer withdrawn by Stop yields a failed row (`interrupted`) and nothing after.
 
 ### Step 6: documentation and spec
 
-- Adapter README *Process control* gains **Steering**; *Mapping keys* the `started` rows; the idle
-  list gains steers.
+- Adapter README: the *Process control* **Command lifecycle** entry says steering is advertised
+  and how a steer that misses its turn runs; *Mapping keys* gains a steer's echo and failed rows;
+  the idle list gains unsettled steers; *Code and tests* describes the fake's replay mode.
 - `specs/claude-code-harness-plan.md` §4: `turn_steering` **true**, citing this plan, keeping the
   2.1.28x observation as history.
-- `specs/giskard-specification.md`: amendment 1.91 (line 186), TS1 (line 533) and the *Steer*
-  rule (line 3196) say a steer is delivered into the running turn when the harness can, and
-  otherwise may run as the next turn; the expected-turn precondition stays. TS2 gains the Claude
-  mapping (uuid-stamped stdin message, acceptance at `command_lifecycle` `started`, withdrawal
-  before an interrupt). TS3 gains the browser's next-turn confirmation.
-- `lib.rs` `capabilities`: drop `turn_steering` from the "false per plan §4" comment (line 49)
-  and assert it true.
+- `specs/giskard-specification.md` 1.114, CS1–CS3: Claude Code threads steer (the mapping: a
+  uuid-stamped stdin message, acceptance at `command_lifecycle` `started`, withdrawal before an
+  interrupt); a steer the harness cannot take into its turn may run as the next turn, the
+  expected-turn precondition staying; what a Stop leaves. The 1.91 amendment, TS1, the trait
+  sketch, the *Steer* rule, the acceptance paragraph and §4.6a's Claude Code mapping follow, as do
+  `docs/api-endpoints.md` and the top-level README.
 
 ## 7. Risks
 
