@@ -534,6 +534,7 @@ mod tests {
         "lifecycle-prompt",
         "plan-exit-denied",
         "resume-missing",
+        "resume-missing-reason",
         "steer-during-ask",
         "steer-folded",
         "steer-folded-interrupted",

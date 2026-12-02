@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use claude_codes::StartupFailureReason;
+use claude_codes::io::ResultMessage;
 use giskard_core::error::HarnessError;
 use giskard_core::ids::{ProjectId, ThreadId};
 use giskard_core::model::ModelRef;
@@ -547,10 +549,30 @@ fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
+/// What the last `result` a child wrote before exiting says of its failure.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LastResult {
+    pub errors: Vec<String>,
+    /// Its `startup_failure_reason` is `resume_target_not_found` (2.1.334+).
+    pub resume_target_not_found: bool,
+}
+
+impl LastResult {
+    pub(crate) fn from_result(result: &ResultMessage) -> Self {
+        Self {
+            errors: result.errors.clone(),
+            resume_target_not_found: result.startup_failure_reason
+                == Some(StartupFailureReason::ResumeTargetNotFound),
+        }
+    }
+}
+
 /// Why a child exited before answering, as far as its own words tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExitKind {
-    /// `No conversation found with session ID` on stderr or in `result.errors`.
+    /// The `result`'s `startup_failure_reason` is `resume_target_not_found`, or, as a fallback for
+    /// a child that wrote no `result`, `No conversation found with session ID` on stderr or in
+    /// `result.errors`.
     ResumeMissing,
     /// The CLI refused `--permission-mode bypassPermissions`: as root, or (best effort, the exact
     /// sentence is unverified) when settings disable the mode.
@@ -570,8 +592,11 @@ const AUTHENTICATION_MARKERS: &[&str] = &[
     "authentication",
 ];
 
-pub(crate) fn classify_exit(exit: &ChildExit, last_result_errors: &[String]) -> ExitKind {
-    let texts = || exit.stderr_tail.iter().chain(last_result_errors);
+pub(crate) fn classify_exit(exit: &ChildExit, last_result: &LastResult) -> ExitKind {
+    if last_result.resume_target_not_found {
+        return ExitKind::ResumeMissing;
+    }
+    let texts = || exit.stderr_tail.iter().chain(&last_result.errors);
     if texts().any(|text| text.contains(RESUME_MISSING_MARKER)) {
         return ExitKind::ResumeMissing;
     }
@@ -598,10 +623,10 @@ fn is_bypass_refusal(text: &str) -> bool {
 }
 
 /// The sentence in which the CLI refused a bypass launch, for the `full_access` refusal.
-pub(crate) fn bypass_refused_sentence(exit: &ChildExit, result_errors: &[String]) -> String {
+pub(crate) fn bypass_refused_sentence(exit: &ChildExit, last_result: &LastResult) -> String {
     exit.stderr_tail
         .iter()
-        .chain(result_errors)
+        .chain(&last_result.errors)
         .find(|text| is_bypass_refusal(text))
         .map(|text| text.trim().to_owned())
         .unwrap_or_else(|| format!("claude exited with {}", exit.describe()))
@@ -610,11 +635,11 @@ pub(crate) fn bypass_refused_sentence(exit: &ChildExit, result_errors: &[String]
 /// The sentence that explains a missing transcript, for the resume-fallback notice.
 pub(crate) fn resume_missing_sentence(
     exit: &ChildExit,
-    result_errors: &[String],
+    last_result: &LastResult,
 ) -> Option<String> {
     exit.stderr_tail
         .iter()
-        .chain(result_errors)
+        .chain(&last_result.errors)
         .find(|text| text.contains(RESUME_MISSING_MARKER))
         .map(|text| text.trim().to_owned())
 }
@@ -770,38 +795,68 @@ pub(crate) mod tests {
             signal: None,
             stderr_tail: vec![line.into()],
         };
+        let errors = |text: String| LastResult {
+            errors: vec![text],
+            resume_target_not_found: false,
+        };
+        // 2.1.334 names the reason on the `result`: no sentence is needed to recognise it.
         assert_eq!(
-            classify_exit(&exit("No conversation found with session ID: x"), &[]),
+            classify_exit(
+                &ChildExit::default(),
+                &LastResult {
+                    errors: Vec::new(),
+                    resume_target_not_found: true,
+                }
+            ),
+            ExitKind::ResumeMissing
+        );
+        assert_eq!(
+            classify_exit(
+                &exit("No conversation found with session ID: x"),
+                &LastResult::default()
+            ),
             ExitKind::ResumeMissing
         );
         assert_eq!(
             classify_exit(
                 &ChildExit::default(),
-                &["No conversation found with session ID: x".into()]
+                &errors("No conversation found with session ID: x".into())
             ),
             ExitKind::ResumeMissing
         );
         assert_eq!(
-            classify_exit(&exit("Invalid API key · Please run /login"), &[]),
+            classify_exit(
+                &exit("Invalid API key · Please run /login"),
+                &LastResult::default()
+            ),
             ExitKind::Unauthenticated
         );
         assert_eq!(
-            classify_exit(&exit("Error: Session ID x is already in use."), &[]),
+            classify_exit(
+                &exit("Error: Session ID x is already in use."),
+                &LastResult::default()
+            ),
             ExitKind::Other
         );
         let root = "--dangerously-skip-permissions cannot be used with root/sudo privileges for \
                     security reasons";
-        assert_eq!(classify_exit(&exit(root), &[]), ExitKind::BypassRefused);
-        assert_eq!(bypass_refused_sentence(&exit(root), &[]), root);
+        assert_eq!(
+            classify_exit(&exit(root), &LastResult::default()),
+            ExitKind::BypassRefused
+        );
+        assert_eq!(
+            bypass_refused_sentence(&exit(root), &LastResult::default()),
+            root
+        );
         assert_eq!(
             classify_exit(
                 &ChildExit::default(),
-                &["bypassPermissions mode is disabled by your settings".into()]
+                &errors("bypassPermissions mode is disabled by your settings".into())
             ),
             ExitKind::BypassRefused
         );
         assert_eq!(
-            bypass_refused_sentence(&exit("something else"), &[]),
+            bypass_refused_sentence(&exit("something else"), &LastResult::default()),
             "claude exited with code 1"
         );
         assert_eq!(exit("").describe(), "code 1");

@@ -5,8 +5,8 @@ Stream-json transcripts recorded against **Claude Code 2.1.286** (the two `subag
 `prompt-not-replayed` and the `mcp-status` scenarios against **2.1.287**, the two `forked-skill*`
 against **2.1.289**, the three `delegation-background*`, the six sub-agent resume scenarios
 `subagent-resume*` and `subagent-message-running` against **2.1.306**, the two `lifecycle-*`
-and the fourteen `steer-*` against **2.1.332**) by driving a real
-`claude -p` child over a stdio pipe, for the mapper tests of
+and the fourteen `steer-*` against **2.1.332**, `resume-missing-reason` against **2.1.334**) by
+driving a real `claude -p` child over a stdio pipe, for the mapper tests of
 [`specs/claude-code-harness-plan.md`](../../../../specs/claude-code-harness-plan.md) (§11). They
 live in `crates/giskard-harness-claude/tests/fixtures/`, where the mapper tests read them.
 
@@ -48,6 +48,7 @@ scenario's policy below and closed stdin when the scenario's stop condition was 
 | `plan-exit-denied` | plan | the plan file write, the `ExitPlanMode` ask answered deny, the plan in `permission_denials` | deny ExitPlanMode; 1 result |
 | `background-bash` | manual | a `run_in_background` shell command: `task_started` of type `local_bash`, the turn's `result`, then the task's completion, a re-emitted `init` and a **second `result`** for the continuation | allow; 25 s quiet |
 | `resume-missing` | manual, `--resume <unknown uuid>` | the failure shape: exit 1, `No conversation found` on stderr, an `error_during_execution` result with `num_turns: 0` | 1 result |
+| `resume-missing-reason` | as `resume-missing`, on 2.1.334, answering `initialize` | the same failure, typed: the `result` carries `startup_failure_reason: "resume_target_not_found"` beside the sentence in `errors`; exit 1, the sentence on stderr | 1 result |
 | `subagent-stop` | default, `--forward-subagent-text` | a **foreground** delegation whose sub-agent runs `touch marker.txt && sleep 120 && cat data.txt`: the sub-agent's `can_use_tool` (with `agent_id`, **before** the forwarded `tool_use` frame), answered allow; `stop_task` 4 s later → `task_updated` killed, the child's rejection `tool_result` and interruption marker, the parent's `Agent` `tool_result` with `is_error`, one `result` | allow; stop_task; 1 result then 6 s quiet |
 | `subagent-ask-withdrawn` | default, `--forward-subagent-text` | the same delegation with `touch marker.txt && cat data.txt`, the sub-agent's ask **left pending**; `stop_task` 3 s later → `control_cancel_request` for the ask, then the same ending | no answer; stop_task; 1 result then 6 s quiet |
 | `replay-compact` | manual, `--replay-user-messages` | a text turn, then `/compact`: the prompt replayed; the `/compact` line itself not, the compaction summary `isSynthetic: true, isReplay: false` and the `<local-command-stdout>` frame `isReplay: true`, as without the flag. Recorded with `--replay-user-messages`, which the adapter no longer passes: the mapper ignores its `isReplay` frames. | 2 results |

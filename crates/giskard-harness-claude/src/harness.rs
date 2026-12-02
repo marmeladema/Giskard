@@ -37,7 +37,7 @@ use crate::log_fields::display_opt;
 use crate::mapper::{ClaudeMapper, SteerOutcome};
 use crate::mcp::mcp_servers;
 use crate::process::{
-    ChildExit, ChildLogContext, ClaudeChild, ClaudeLaunchOptions, ExitKind, LaunchMode,
+    ChildExit, ChildLogContext, ClaudeChild, ClaudeLaunchOptions, ExitKind, LastResult, LaunchMode,
     SessionArgs, SessionFlag, bypass_refused_sentence, classify_exit, probe_argv,
     resume_missing_sentence, session_argv, spawn_child,
 };
@@ -407,11 +407,9 @@ impl ClaudeHarness {
         {
             Ok((child, handshake)) => Ok((child, handshake, LaunchMode::Bypass)),
             Err(HandshakeFailure::Exited {
-                exit,
-                result_errors,
-                ..
-            }) if classify_exit(&exit, &result_errors) == ExitKind::BypassRefused => {
-                let sentence = bypass_refused_sentence(&exit, &result_errors);
+                exit, last_result, ..
+            }) if classify_exit(&exit, &last_result) == ExitKind::BypassRefused => {
+                let sentence = bypass_refused_sentence(&exit, &last_result);
                 let first = {
                     let mut refused = lock(&self.bypass_refused);
                     let first = refused.is_none();
@@ -764,13 +762,11 @@ impl ClaudeHarness {
             }),
             Err((
                 HandshakeFailure::Exited {
-                    exit,
-                    result_errors,
-                    ..
+                    exit, last_result, ..
                 },
                 launch_mode,
-            )) if resuming && classify_exit(&exit, &result_errors) == ExitKind::ResumeMissing => {
-                let detail = resume_missing_sentence(&exit, &result_errors);
+            )) if resuming && classify_exit(&exit, &last_result) == ExitKind::ResumeMissing => {
+                let detail = resume_missing_sentence(&exit, &last_result);
                 warn!(
                     project_id = display_opt(self.launch.project_id),
                     harness = display_opt(self.launch.declaration.as_deref()),
@@ -1056,14 +1052,14 @@ impl ClaudeHarness {
             .spawn(&argv, &self.workspace_root, &context)
             .await?;
         let mut early = Vec::new();
-        let mut result_errors = Vec::new();
+        let mut last_result = LastResult::default();
         let initialize = json!({"subtype": "initialize"});
         let reply = probe_request(
             child.as_mut(),
             &context,
             &initialize,
             &mut early,
-            &mut result_errors,
+            &mut last_result,
         )
         .await?;
         let reply = InitializeReply::from_value(&reply);
@@ -1074,14 +1070,7 @@ impl ClaudeHarness {
         let snapshot = self.store_catalog(reply.models.as_deref().unwrap_or_default(), "probe");
         let answer = match follow_up {
             Some(body) => Some(
-                probe_request(
-                    child.as_mut(),
-                    &context,
-                    body,
-                    &mut early,
-                    &mut result_errors,
-                )
-                .await?,
+                probe_request(child.as_mut(), &context, body, &mut early, &mut last_result).await?,
             ),
             None => None,
         };
@@ -1099,12 +1088,12 @@ async fn probe_request(
     context: &ChildLogContext,
     body: &Value,
     early: &mut Vec<String>,
-    result_errors: &mut Vec<String>,
+    last_result: &mut LastResult,
 ) -> Result<Value, HarnessError> {
     let subtype = body.get("subtype").and_then(Value::as_str).unwrap_or("?");
     let reply = tokio::time::timeout(
         PROBE_TIMEOUT,
-        request(child, &new_request_id(), body, early, result_errors),
+        request(child, &new_request_id(), body, early, last_result),
     )
     .await;
     match reply {
@@ -1394,7 +1383,7 @@ enum HandshakeFailure {
     /// The child exited before answering the handshake request named by `stage`.
     Exited {
         exit: ChildExit,
-        result_errors: Vec<String>,
+        last_result: LastResult,
         /// The control request subtype left unanswered (`initialize`, `get_settings`, …).
         stage: String,
     },
@@ -1408,14 +1397,14 @@ impl HandshakeFailure {
             HandshakeFailure::Error(error) => error,
             HandshakeFailure::Exited {
                 exit,
-                result_errors,
+                last_result,
                 stage,
             } => {
-                if classify_exit(&exit, &result_errors) == ExitKind::Unauthenticated {
+                if classify_exit(&exit, &last_result) == ExitKind::Unauthenticated {
                     HarnessError::Unauthenticated
                 } else {
                     let said = if exit.stderr_tail.is_empty() {
-                        result_errors.join(" | ")
+                        last_result.errors.join(" | ")
                     } else {
                         exit.stderr_tail.join(" | ")
                     };
@@ -1441,7 +1430,8 @@ impl HandshakeFailure {
 }
 
 /// Write one control request and read until its response. Lines that are not the response are
-/// kept in `early` for the mapper; a `result` among them leaves its `errors` in `result_errors`.
+/// kept in `early` for the mapper; a `result` among them leaves its `errors` and startup failure
+/// reason in `last_result`.
 ///
 /// `Ok(Ok(payload))` is a success, `Ok(Err(message))` the CLI's refusal.
 async fn request(
@@ -1449,7 +1439,7 @@ async fn request(
     request_id: &str,
     request: &Value,
     early: &mut Vec<String>,
-    result_errors: &mut Vec<String>,
+    last_result: &mut LastResult,
 ) -> Result<Result<Value, String>, HandshakeFailure> {
     let stage = request
         .get("subtype")
@@ -1460,12 +1450,12 @@ async fn request(
         // A child whose stdin is already gone has most likely exited: report its exit.
         debug!(action = "handshake", error = %error, "handshake write failed");
         while let Ok(Some(line)) = child.next_line().await {
-            note_result_errors(&line, result_errors);
+            note_last_result(&line, last_result);
         }
         let exit = child.wait().await;
         return Err(HandshakeFailure::Exited {
             exit,
-            result_errors: std::mem::take(result_errors),
+            last_result: std::mem::take(last_result),
             stage,
         });
     }
@@ -1484,7 +1474,7 @@ async fn request(
                         other => other.to_string(),
                     }));
                 }
-                note_result_errors(&line, result_errors);
+                note_last_result(&line, last_result);
                 debug!(
                     action = "handshake",
                     bytes = line.len(),
@@ -1496,7 +1486,7 @@ async fn request(
                 let exit = child.wait().await;
                 return Err(HandshakeFailure::Exited {
                     exit,
-                    result_errors: std::mem::take(result_errors),
+                    last_result: std::mem::take(last_result),
                     stage,
                 });
             }
@@ -1509,9 +1499,9 @@ async fn request(
     }
 }
 
-fn note_result_errors(line: &str, result_errors: &mut Vec<String>) {
+fn note_last_result(line: &str, last_result: &mut LastResult) {
     if let Ok(Frame::Result(result)) = Frame::parse(line) {
-        *result_errors = result.errors.clone();
+        *last_result = LastResult::from_result(&result);
     }
 }
 
@@ -1524,7 +1514,7 @@ async fn handshake(
     launch_mode: LaunchMode,
 ) -> Result<Handshake, HandshakeFailure> {
     let mut early = Vec::new();
-    let mut result_errors = Vec::new();
+    let mut last_result = LastResult::default();
     let mut abandoned = Vec::new();
     let initialize = tokio::time::timeout(
         INITIALIZE_TIMEOUT,
@@ -1533,7 +1523,7 @@ async fn handshake(
             &new_request_id(),
             &json!({"subtype": "initialize"}),
             &mut early,
-            &mut result_errors,
+            &mut last_result,
         ),
     )
     .await;
@@ -1579,7 +1569,7 @@ async fn handshake(
                     &new_request_id(),
                     &set_default,
                     &mut early,
-                    &mut result_errors,
+                    &mut last_result,
                 ),
             )
             .await;
@@ -1626,7 +1616,7 @@ async fn handshake(
                 context,
                 &set_default,
                 &mut early,
-                &mut result_errors,
+                &mut last_result,
                 &mut abandoned,
             )
             .await?
@@ -1642,7 +1632,7 @@ async fn handshake(
         context,
         &json!({"subtype": "get_settings"}),
         &mut early,
-        &mut result_errors,
+        &mut last_result,
         &mut abandoned,
     )
     .await?;
@@ -1678,7 +1668,7 @@ async fn handshake(
             context,
             &json!({"subtype": "get_context_usage"}),
             &mut early,
-            &mut result_errors,
+            &mut last_result,
             &mut abandoned,
         )
         .await?;
@@ -1717,14 +1707,14 @@ async fn optional_request(
     context: &ChildLogContext,
     body: &Value,
     early: &mut Vec<String>,
-    result_errors: &mut Vec<String>,
+    last_result: &mut LastResult,
     abandoned: &mut Vec<String>,
 ) -> Result<Option<Value>, HandshakeFailure> {
     let subtype = body.get("subtype").and_then(Value::as_str).unwrap_or("?");
     let request_id = new_request_id();
     let answer = tokio::time::timeout(
         CONTROL_TIMEOUT,
-        request(child, &request_id, body, early, result_errors),
+        request(child, &request_id, body, early, last_result),
     )
     .await;
     match answer {
@@ -3187,6 +3177,46 @@ mod tests {
             );
         }
         assert!(!spawns[1].iter().any(|arg| arg == "--resume"));
+        assert!(logs_contain("action=\"claude_resume_failed\""));
+        harness.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_resume_named_missing_by_its_startup_failure_reason_respawns() {
+        // 2.1.334's `result` names the reason (`resume-missing-reason`); with its `errors` emptied
+        // and nothing on stderr, the reason alone is recognised.
+        let mut result: Value =
+            serde_json::from_str(&fixture_lines("resume-missing-reason")[0]).unwrap();
+        assert_eq!(result["startup_failure_reason"], "resume_target_not_found");
+        result["errors"] = json!([]);
+        let (missing, _) = ScriptedChild::new(vec![Step::OnStdin(
+            control("initialize"),
+            vec![
+                Action::Emit(vec![result.to_string()]),
+                Action::Exit {
+                    code: 1,
+                    stderr: Vec::new(),
+                },
+            ],
+        )]);
+        let (fresh, _) = scripted(handshake_steps("sonnet"), Vec::new());
+        let (harness, spawner) = harness(vec![missing, fresh]);
+        let (options, _updates) = open_options(ThreadId::new(), Some(RESUME_ID), "sonnet");
+        let handle = harness.open_thread(options).await.unwrap();
+
+        assert_eq!(handle.harness_thread_id, RESUME_ID);
+        assert_eq!(
+            handle.warning.as_ref().map(|warning| warning.code.as_str()),
+            Some("claude_resume_failed")
+        );
+        let spawns = spawner.spawns();
+        assert_eq!(spawns.len(), 2);
+        assert!(
+            spawns[1]
+                .windows(2)
+                .any(|w| w == ["--session-id", RESUME_ID])
+        );
         assert!(logs_contain("action=\"claude_resume_failed\""));
         harness.shutdown().await.unwrap();
     }

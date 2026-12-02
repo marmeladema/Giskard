@@ -337,12 +337,14 @@ supervisor, so the CLI's late answer is logged at `debug` rather than as an unex
 
 A `resume` id beginning with `task:` is refused as `Unsupported` (a sub-agent has no session; plan
 §5.3): it is an item id, never a session. Any other id must be a UUID. With `--resume`, a child that
-exits before answering `initialize` with `No conversation found with session ID` (on stderr or in
-the `result.errors` it wrote) means the transcript is gone: the adapter logs `claude_resume_failed`
+exits before answering `initialize` with a `result` whose `startup_failure_reason` is
+`resume_target_not_found` (2.1.334, `resume-missing-reason`), or, as a fallback for a child that
+wrote no `result`, with `No conversation found with session ID` (on stderr or in the
+`result.errors` it wrote), means the transcript is gone: the adapter logs `claude_resume_failed`
 at `warn`, respawns with `--session-id <the same uuid>` and the same launch mode (a bypass refusal
 on that respawn still falls back), and opens the thread writable with the notice
 `claude_resume_failed` ("Agent context was lost; started a fresh Claude Code session. History is
-intact.", detail: the CLI's sentence). That respawn works only because the transcript is gone: any
+intact.", detail: the CLI's sentence, when it wrote one). That respawn works only because the transcript is gone: any
 other resume failure (such as `Error: Session ID … is already in use.`) is an error and is never
 retried, and a failed respawn returns its own error. A handshake failure whose stderr or
 `result.errors` mentions `not logged in`, `Invalid API key`, `/login` or `authentication` is
