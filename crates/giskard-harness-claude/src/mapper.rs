@@ -27,7 +27,7 @@ use giskard_core::item::{
     ItemStart, SteerFailure, SteerFailureReason, SubagentAction, SubagentLink, SubagentStatus,
     ToolCallStart, command_description,
 };
-use giskard_core::model::ModelRef;
+use giskard_core::model::{Effort, ModelRef};
 use giskard_core::server_request::ServerRequest;
 use giskard_core::token::TokenUsage;
 use giskard_core::turn::{TurnStatus, TurnStatusKind};
@@ -52,6 +52,9 @@ const RATE_LIMIT_NOTICE_UTILIZATION: f64 = 0.9;
 const AGENT_TOOL: &str = "Agent";
 /// The `Agent` call's `model` that asks for the spawning conversation's model; it names none.
 const INHERIT_MODEL: &str = "inherit";
+/// The `Agent` call's `subagent_type` that forks the spawning conversation: the fork runs on its
+/// model and effort, and the call's `model` and `effort` are ignored.
+const FORK_SUBAGENT_TYPE: &str = "fork";
 /// The `message.model` of an `assistant` message the CLI wrote itself (an API error's text), with
 /// zero usage: no model ran it.
 const SYNTHETIC_MODEL: &str = "<synthetic>";
@@ -476,6 +479,8 @@ struct RouteSeed {
     is_backgrounded: bool,
     /// `input.model` of the `Agent` call, `inherit` excluded.
     model: Option<String>,
+    /// `input.effort` of the `Agent` call.
+    effort: Option<Effort>,
 }
 
 /// How a sub-agent's `user` text block relates to its route's delegated prompt.
@@ -523,6 +528,9 @@ struct RouteState {
     run: Option<String>,
     /// `input.description` of the `Agent` call, the outcome activity's title.
     description: Option<String>,
+    /// `input.effort` of the `Agent` call: the effort the sub-agent runs at. Its frames name only
+    /// the model, so every model the route reports carries it.
+    effort: Option<Effort>,
     /// The child's turn: the same `TurnState` the primary uses, items included.
     turn: Option<TurnState>,
     // ENTITY-AUTHORITY-EXCEPTION:
@@ -2312,12 +2320,20 @@ impl ClaudeMapper {
             return None;
         }
         let text = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_owned);
+        let subagent_type = text("subagent_type");
+        // A fork runs on the spawning conversation's model and effort, whatever the call asks.
+        let requested = |key: &str| {
+            text(key).filter(|value| {
+                !value.is_empty() && subagent_type.as_deref() != Some(FORK_SUBAGENT_TYPE)
+            })
+        };
         let seed = RouteSeed {
             prompt: text("prompt"),
-            subagent_type: text("subagent_type"),
             description: text("description"),
             is_backgrounded: input.get("run_in_background").and_then(Value::as_bool) == Some(true),
-            model: text("model").filter(|model| !model.is_empty() && model != INHERIT_MODEL),
+            model: requested("model").filter(|model| model != INHERIT_MODEL),
+            effort: requested("effort").map(Effort),
+            subagent_type,
         };
         Some(self.open_route(parent, tool_use_id, seed, out))
     }
@@ -2363,6 +2379,7 @@ impl ClaudeMapper {
             description: description.clone(),
             is_backgrounded: task.is_backgrounded == Some(true),
             model: None,
+            effort: None,
         };
         info!(
             thread_id = %self.thread_of(&parent),
@@ -2680,6 +2697,7 @@ impl ClaudeMapper {
             description: Some(task.description.clone()).filter(|text| !text.is_empty()),
             is_backgrounded: task.is_backgrounded == Some(true),
             model: None,
+            effort: None,
         };
         self.open_route(&pending.parent, call, seed, out);
         let active = self.turn_of(&pending.parent).map(|turn| turn.id);
@@ -2786,6 +2804,7 @@ impl ClaudeMapper {
             turn_ended: false,
             run: None,
             description: seed.description,
+            effort: seed.effort.clone(),
             turn: None,
             counted_messages: HashSet::new(),
         };
@@ -2797,6 +2816,7 @@ impl ClaudeMapper {
             turn_id = display_opt(spawned_turn),
             subagent_type = display_opt(route.subagent_type.as_deref()),
             requested_model = display_opt(seed.model.as_deref()),
+            requested_effort = display_opt(seed.effort.as_ref()),
             action = "route_opened",
             "sub-agent route minted"
         );
@@ -2805,7 +2825,10 @@ impl ClaudeMapper {
             harness_thread_id: route.harness_thread_id.clone(),
             parent_harness_thread_id,
             agent_name: route.description.clone(),
-            model: seed.model.map(anthropic_model),
+            model: seed.model.map(|model| ModelRef {
+                reasoning_effort: seed.effort,
+                ..anthropic_model(model)
+            }),
         });
         let link = route.link(SubagentAction::Spawned);
         self.session.routes.insert(tool_use_id.to_owned(), route);
@@ -3220,7 +3243,10 @@ impl ClaudeMapper {
         if previous.as_deref() == Some(native.as_str()) {
             return;
         }
-        let model = self.frame_model(&native);
+        let model = ModelRef {
+            reasoning_effort: self.route_effort(route),
+            ..self.frame_model(&native)
+        };
         let thread = self.thread_of(route);
         info!(
             thread_id = %thread,
@@ -3230,6 +3256,7 @@ impl ClaudeMapper {
             native_model = %native,
             previous_native_model = display_opt(previous.as_deref()),
             model = %model.model,
+            effort = display_opt(model.reasoning_effort.as_ref()),
             session_model = display_opt(self.session.model.as_deref()),
             action = "subagent_model",
             "sub-agent frame names its model"
@@ -3241,6 +3268,14 @@ impl ClaudeMapper {
         turn.native_model = Some(native);
         if previous.is_some() {
             self.emit_usage(route, out);
+        }
+    }
+
+    /// The effort route `route`'s `Agent` call asked for; `None` for the primary.
+    fn route_effort(&self, route: &Route) -> Option<Effort> {
+        match route {
+            Route::Primary => None,
+            Route::Task(id) => self.session.routes.get(id)?.effort.clone(),
         }
     }
 
@@ -7721,9 +7756,10 @@ mod tests {
         )));
     }
 
-    /// The `delegation` fixture with its `Agent` call asking for `requested` (when set) and the
-    /// sub-agent's frames naming `subagent_model`; the session stays on `claude-haiku-4-5-20251001`.
-    fn delegation_on(requested: Option<&str>, subagent_model: &str) -> Vec<String> {
+    /// The `delegation` fixture with its `Agent` call's input carrying `input`'s `(key, value)`
+    /// pairs and the sub-agent's frames naming `subagent_model`; the session stays on
+    /// `claude-haiku-4-5-20251001`.
+    fn delegation_on(input: &[(&str, &str)], subagent_model: &str) -> Vec<String> {
         out_lines("delegation")
             .into_iter()
             .map(|line| {
@@ -7733,10 +7769,12 @@ mod tests {
                 }
                 if frame["parent_tool_use_id"].is_string() {
                     frame["message"]["model"] = json!(subagent_model);
-                } else if let Some(requested) = requested {
+                } else {
                     for block in frame["message"]["content"].as_array_mut().unwrap() {
                         if block["type"] == "tool_use" && block["name"] == AGENT_TOOL {
-                            block["input"]["model"] = json!(requested);
+                            for (key, value) in input {
+                                block["input"][*key] = json!(value);
+                            }
                         }
                     }
                 }
@@ -7775,7 +7813,7 @@ mod tests {
             ("sonnet".to_owned(), "claude-sonnet-5-5".to_owned()),
         ]);
         let primary = mapper.thread;
-        let lines = delegation_on(Some("sonnet"), "claude-sonnet-5-5");
+        let lines = delegation_on(&[("model", "sonnet")], "claude-sonnet-5-5");
         let outputs = drive_lines(&mut mapper, &lines, 1, TurnKind::User, false).concat();
 
         // The route opens on the model its `Agent` call asked for.
@@ -7814,10 +7852,91 @@ mod tests {
         ]));
     }
 
+    /// The model `model` at effort `effort`.
+    fn model_at(model: &str, effort: &str) -> ModelRef {
+        ModelRef {
+            reasoning_effort: Some(Effort::new(effort)),
+            ..anthropic_model(model)
+        }
+    }
+
+    #[test]
+    #[traced_test]
+    fn a_sub_agent_reports_the_effort_its_agent_call_asked_for() {
+        let mut mapper = new_mapper();
+        mapper.note_catalog([("sonnet".to_owned(), "claude-sonnet-5-5".to_owned())]);
+        let lines = delegation_on(
+            &[("model", "sonnet"), ("effort", "high")],
+            "claude-sonnet-5-5",
+        );
+        let outputs = drive_lines(&mut mapper, &lines, 1, TurnKind::User, false).concat();
+
+        // The route opens on the model and effort its `Agent` call asked for...
+        assert_eq!(
+            route_models(&outputs),
+            vec![Some(model_at("sonnet", "high"))]
+        );
+        // ...and its frames, which name only the model, keep the effort.
+        let (child, ..) = routes_opened(&outputs)[0].clone();
+        let reported = reported_models(&on_thread(&outputs, child));
+        assert!(!reported.is_empty());
+        assert!(
+            reported
+                .iter()
+                .all(|model| *model == Some(model_at("sonnet", "high")))
+        );
+        logs_assert(a_line_with(&[
+            r#"action="route_opened""#,
+            "requested_effort=high",
+        ]));
+    }
+
+    #[test]
+    fn a_fork_reports_neither_the_model_nor_the_effort_its_agent_call_asked_for() {
+        let mut mapper = new_mapper();
+        let lines = delegation_on(
+            &[
+                ("subagent_type", "fork"),
+                ("model", "opus"),
+                ("effort", "max"),
+            ],
+            "claude-haiku-4-5-20251001",
+        );
+        let outputs = drive_lines(&mut mapper, &lines, 1, TurnKind::User, false).concat();
+        // The CLI ignores both on a fork: the route opens on no model, and its frames' model
+        // carries no effort.
+        assert_eq!(route_models(&outputs), vec![None]);
+        let (child, ..) = routes_opened(&outputs)[0].clone();
+        let reported = reported_models(&on_thread(&outputs, child));
+        assert!(!reported.is_empty());
+        assert!(
+            reported
+                .iter()
+                .all(|model| *model == Some(anthropic_model("claude-haiku-4-5-20251001")))
+        );
+    }
+
+    #[test]
+    fn a_sub_agent_effort_without_a_model_rides_on_the_model_its_frames_name() {
+        let mut mapper = new_mapper();
+        let lines = delegation_on(&[("effort", "low")], "claude-opus-5-5");
+        let outputs = drive_lines(&mut mapper, &lines, 1, TurnKind::User, false).concat();
+        // No model asked for: the route opens on none, and its frames' model carries the effort.
+        assert_eq!(route_models(&outputs), vec![None]);
+        let (child, ..) = routes_opened(&outputs)[0].clone();
+        let reported = reported_models(&on_thread(&outputs, child));
+        assert!(!reported.is_empty());
+        assert!(
+            reported
+                .iter()
+                .all(|model| *model == Some(model_at("claude-opus-5-5", "low")))
+        );
+    }
+
     #[test]
     fn a_sub_agent_model_outside_the_catalog_is_its_own_id() {
         let mut mapper = new_mapper();
-        let lines = delegation_on(Some("inherit"), "claude-opus-5-5");
+        let lines = delegation_on(&[("model", "inherit")], "claude-opus-5-5");
         let outputs = drive_lines(&mut mapper, &lines, 1, TurnKind::User, false).concat();
         // `inherit` names no model, so the route opens on none.
         assert_eq!(route_models(&outputs), vec![None]);
