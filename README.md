@@ -196,26 +196,26 @@ model's context window over a long thread.
 syntax. When `RUST_LOG` is unset, the server defaults to:
 
 ```bash
-giskard=info,tower_http=info
+giskard=info
 ```
 
 For normal debugging, start the server with Giskard logs at `debug`:
 
 ```bash
-RUST_LOG=giskard=debug,tower_http=info giskard-server
+RUST_LOG=giskard=debug giskard-server
 ```
 
 From a checkout:
 
 ```bash
-RUST_LOG=giskard=debug,tower_http=info \
+RUST_LOG=giskard=debug \
   cargo run --release -p giskard-server
 ```
 
 For verbose turn-lifecycle, Codex harness, and HTTP request diagnostics, use `trace` selectively:
 
 ```bash
-RUST_LOG=giskard=trace,giskard_harness_codex=trace,giskard_harness_claude=trace,tower_http=debug \
+RUST_LOG=giskard=trace,giskard_harness_codex=trace,giskard_harness_claude=trace \
   giskard-server
 ```
 
@@ -224,7 +224,7 @@ thread turn ownership and Codex harness events while keeping the rest of Giskard
 
 ```bash
 RUST_LOG=giskard_server::registry=trace,giskard_harness_codex=trace,giskard_harness_claude=trace,\
-giskard=info,tower_http=info giskard-server
+giskard=info giskard-server
 ```
 
 Use `debug` first for most issues. `trace` can be very verbose, but it is useful when diagnosing
