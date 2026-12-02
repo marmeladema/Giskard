@@ -12,8 +12,6 @@ use giskard_server::{
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::prelude::*;
 
-mod common;
-
 const HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 struct CodexKind;
@@ -322,16 +320,17 @@ async fn main() {
     }
     info!(data_dir = ?startup.data_dir, "starting giskard server");
 
-    let shutdown = common::shutdown::install_signal_handler();
-    match common::shutdown::run_until_forced(run(startup, shutdown.clone()), shutdown).await {
-        common::shutdown::RunOutcome::Completed(Ok(())) => {}
-        common::shutdown::RunOutcome::Completed(Err(error)) => {
+    let shutdown = giskard_server::shutdown::install_signal_handler();
+    match giskard_server::shutdown::run_until_forced(run(startup, shutdown.clone()), shutdown).await
+    {
+        giskard_server::shutdown::RunOutcome::Completed(Ok(())) => {}
+        giskard_server::shutdown::RunOutcome::Completed(Err(error)) => {
             error!(%error, "giskard server stopped with an error");
             eprintln!("giskard-server: {error}");
             drop(file_log_guard);
             std::process::exit(1);
         }
-        common::shutdown::RunOutcome::Forced(signal) => {
+        giskard_server::shutdown::RunOutcome::Forced(signal) => {
             error!(
                 signal,
                 "second shutdown signal received; forcing process exit"
@@ -444,7 +443,7 @@ fn production_factory(catalog: HarnessCatalog) -> Result<HarnessKindFactory, Str
 
 async fn run(
     startup: Startup,
-    shutdown: tokio::sync::watch::Receiver<common::shutdown::Phase>,
+    shutdown: tokio::sync::watch::Receiver<giskard_server::shutdown::Phase>,
 ) -> Result<(), String> {
     let session_key = load_or_create_session_key(&startup.data_dir).map_err(|e| {
         format!(
@@ -486,7 +485,7 @@ async fn run(
     state.disk_usage = monitor;
     let app = build_app(state);
     info!(bind = %bind, "listening");
-    let result = common::shutdown::serve_then_shutdown_registry(
+    let result = giskard_server::shutdown::serve_then_shutdown_registry(
         listener,
         app,
         app_shutdown.clone(),

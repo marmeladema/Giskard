@@ -892,6 +892,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "giskard-server-replay"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "chrono",
+ "giskard-core",
+ "giskard-harness",
+ "giskard-persist",
+ "giskard-server",
+ "rand 0.10.4",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "giskard-testenv"
 version = "0.1.0"
 dependencies = [

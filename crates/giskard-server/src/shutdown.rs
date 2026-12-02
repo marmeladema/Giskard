@@ -1,8 +1,13 @@
+//! Process shutdown for the server binaries: a first Ctrl-C or SIGTERM drains gracefully, a second
+//! forces the process out, and serving ends by shutting the harness registry down.
+//!
+//! Shared by `giskard-server` and `giskard-server-replay`, which is why it is library API.
+
 use std::future::Future;
 use std::time::Duration;
 
+use crate::{AppShutdown, HarnessRegistry};
 use axum::Router;
-use giskard_server::{AppShutdown, HarnessRegistry};
 use tokio::sync::watch;
 use tracing::{Instrument, error, info, warn};
 

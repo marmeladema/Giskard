@@ -41,7 +41,7 @@ else
   # Asked of cargo rather than assumed, so a configured target directory is honoured.
   resolved_bin="$(
     cd "$repo_root" &&
-      cargo build --release --locked -p giskard-server --bin giskard-server-replay \
+      cargo build --release --locked -p giskard-server-replay \
         --message-format=json-render-diagnostics |
       sed -n 's/.*"executable":"\([^"]*giskard-server-replay\)".*/\1/p' | tail -n 1
   )"

@@ -5,7 +5,7 @@ export const PASSWORD = process.env.GISKARD_REPLAY_PASSWORD ?? "giskard";
 
 /**
  * The exact reply the scripted replay harness streams on every turn. Kept in sync with
- * `SCRIPTED_REPLY` in `crates/giskard-server/src/bin/giskard-server-replay.rs`.
+ * `SCRIPTED_REPLY` in `crates/giskard-server-replay/src/main.rs`.
  */
 export const SCRIPTED_REPLY = "Hello from the scripted replay harness!";
 export const SCRIPTED_STEERING_TRIGGER = "Hold this turn open for scripted steering.";
@@ -27,7 +27,7 @@ export const SCRIPTED_SUBAGENT_REPLY = "Child replay output";
 /**
  * Prompt that makes the scripted replay harness raise an approval request and then hold the turn
  * open (no turn-completed). Kept in sync with `SCRIPTED_APPROVAL_TRIGGER` in
- * `crates/giskard-server/src/bin/giskard-server-replay.rs`.
+ * `crates/giskard-server-replay/src/main.rs`.
  */
 export const SCRIPTED_APPROVAL_TRIGGER = "Trigger a scripted approval request.";
 export const SCRIPTED_EMPTY_FILE_APPROVAL_TRIGGER = "Trigger a path-free file approval request.";
@@ -35,7 +35,7 @@ export const SCRIPTED_EMPTY_FILE_APPROVAL_TRIGGER = "Trigger a path-free file ap
 /**
  * Prompt that raises an approval and then streams a harness error in the same still-open turn, so
  * the error is the last activity-bearing event of the turn. Kept in sync with
- * `SCRIPTED_APPROVAL_THEN_ERROR_*` in `crates/giskard-server/src/bin/giskard-server-replay.rs`.
+ * `SCRIPTED_APPROVAL_THEN_ERROR_*` in `crates/giskard-server-replay/src/main.rs`.
  */
 export const SCRIPTED_APPROVAL_THEN_ERROR_TRIGGER = "Trigger an approval followed by an error.";
 export const SCRIPTED_APPROVAL_THEN_ERROR_MESSAGE = "Scripted non-fatal harness error.";
@@ -44,7 +44,7 @@ export const SCRIPTED_APPROVAL_THEN_ERROR_MESSAGE = "Scripted non-fatal harness 
  * Prompt that raises a `requestUserInput` server request and holds the turn open. The scripted
  * harness never emits a resolved event for it, modelling a harness whose resolved event is late or
  * absent. Kept in sync with `SCRIPTED_SERVER_REQUEST_*` in
- * `crates/giskard-server/src/bin/giskard-server-replay.rs`.
+ * `crates/giskard-server-replay/src/main.rs`.
  */
 export const SCRIPTED_SERVER_REQUEST_TRIGGER = "Trigger a scripted user input request.";
 export const SCRIPTED_SERVER_REQUEST_QUESTION = "Which branch should I use?";
@@ -53,7 +53,7 @@ export const SCRIPTED_SERVER_REQUEST_ID = "scripted-server-request-1";
  * Prompt that raises a server request and then streams a harness error in the same still-open
  * turn, so the error is the last activity-bearing event of the turn. Kept in sync with
  * `SCRIPTED_SERVER_REQUEST_THEN_ERROR_*` in
- * `crates/giskard-server/src/bin/giskard-server-replay.rs`.
+ * `crates/giskard-server-replay/src/main.rs`.
  */
 export const SCRIPTED_SERVER_REQUEST_THEN_ERROR_TRIGGER =
   "Trigger a server request followed by an error.";
@@ -62,7 +62,7 @@ export const SCRIPTED_SERVER_REQUEST_THEN_ERROR_MESSAGE = "Scripted non-fatal ha
 /**
  * Prompt that spawns a linked child which raises an approval and then holds its turn open, while the
  * parent turn completes normally. Kept in sync with `SCRIPTED_SUBAGENT_APPROVAL_TRIGGER` and friends
- * in `crates/giskard-server/src/bin/giskard-server-replay.rs`.
+ * in `crates/giskard-server-replay/src/main.rs`.
  */
 export const SCRIPTED_SUBAGENT_APPROVAL_TRIGGER = "Spawn a sub-agent that needs approval.";
 export const SCRIPTED_SUBAGENT_APPROVAL_ID = "scripted-subagent-approval-1";
@@ -72,7 +72,7 @@ export const SCRIPTED_APPROVAL_SUBAGENT_NAME = "Approval child";
 /**
  * Prompt that makes the scripted replay harness stream a reasoning note before the canned reply, so
  * the collapsible "thinking" row can be driven from the browser. Kept in sync with
- * `SCRIPTED_REASONING_*` in `crates/giskard-server/src/bin/giskard-server-replay.rs`.
+ * `SCRIPTED_REASONING_*` in `crates/giskard-server-replay/src/main.rs`.
  */
 export const SCRIPTED_REASONING_TRIGGER = "Think out loud before replying.";
 export const SCRIPTED_REASONING_SUMMARY = "Weighing the scripted options";
@@ -82,7 +82,7 @@ export const SCRIPTED_REASONING_DETAIL = "Then answering with the deterministic 
  * Prompt that makes the scripted replay harness stream and complete the canned reply, then stream
  * `SCRIPTED_REASONING_DETAIL` into a reasoning note it never completes, holding the turn open. Kept
  * in sync with `SCRIPTED_STREAMING_HOLD_TRIGGER` in
- * `crates/giskard-server/src/bin/giskard-server-replay.rs`.
+ * `crates/giskard-server-replay/src/main.rs`.
  */
 export const SCRIPTED_STREAMING_HOLD_TRIGGER = "Stream a note, then hold this turn open.";
 
@@ -91,7 +91,7 @@ export const SCRIPTED_STREAMING_HOLD_TRIGGER = "Stream a note, then hold this tu
  * twenty agent messages reading `Scripted reply K of 20`, then hold the turn open on the same
  * unfinished note as {@link SCRIPTED_STREAMING_HOLD_TRIGGER}. The replay server runs with
  * `[history] turn_items = 8`, so a reload leaves the oldest items out of the live snapshot. Kept in
- * sync with `SCRIPTED_LONG_TURN_*` in `crates/giskard-server/src/bin/giskard-server-replay.rs`.
+ * sync with `SCRIPTED_LONG_TURN_*` in `crates/giskard-server-replay/src/main.rs`.
  */
 export const SCRIPTED_LONG_TURN_TRIGGER = "Stream twenty replies, then hold this turn open.";
 export const SCRIPTED_LONG_TURN_REPLIES = 20;

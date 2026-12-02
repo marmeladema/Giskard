@@ -5,7 +5,7 @@ import { defineConfig, devices } from "@playwright/test";
 // pre-seeded "Demo" project. Tests drive the actual browser app against it.
 //
 // Everything is overridable by env so the same config works in the Docker image (binary on PATH),
-// in CI, and on a dev box that ran `cargo build -p giskard-server --bin giskard-server-replay`.
+// in CI, and on a dev box that ran `cargo build -p giskard-server-replay`.
 const PORT = process.env.GISKARD_PORT ?? "8787";
 const HOST = process.env.GISKARD_HOST ?? "127.0.0.1";
 const BASE_URL = process.env.GISKARD_BASE_URL ?? `http://${HOST}:${PORT}`;
