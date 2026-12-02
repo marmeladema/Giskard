@@ -303,7 +303,7 @@ async fn main() {
         None => (None, None, None),
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "giskard=info,tower_http=info".into());
+        .unwrap_or_else(|_| "giskard=info".into());
     let file_layer = file_writer.map(|writer| {
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
