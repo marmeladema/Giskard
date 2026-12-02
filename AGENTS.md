@@ -65,15 +65,15 @@ For local E2E and screenshot runs, prefer refreshing and supplying a compatible 
 when supported; this avoids compiling Rust in the Docker build:
 
 ```bash
-cargo build -p giskard-server --bin giskard-server-replay
+cargo build -p giskard-server-replay
 GISKARD_E2E_PREBUILT_BIN=target/debug/giskard-server-replay tests/e2e/run.sh
 ```
 
 The script builds the binary in Docker when that path is absent. See `tests/e2e/README.md` for the
 host-binary compatibility requirements and screenshot equivalent.
 
-Playwright tests in `tests/e2e/` drive the real UI against `giskard-server-replay` (a bin in
-`giskard-server`): a deterministic, Codex-free server with a scripted in-process harness. When you
+Playwright tests in `tests/e2e/` drive the real UI against `giskard-server-replay` (its own
+crate, `crates/giskard-server-replay`): a deterministic, Codex-free server with a scripted in-process harness. When you
 change the login/project/thread/settings UI or that binary's seeded state, keep those tests and the
 `SCRIPTED_REPLY` constant (mirrored in `tests/e2e/tests/helpers.ts`) in sync. See
 `tests/e2e/README.md`.
@@ -97,6 +97,7 @@ Cargo workspace with 9 crates under `crates/`:
 - `giskard-admin` — the `giskard-admin` CLI, and the migration from the old flat thread layout
 - `giskard-proto` — shared client↔server wire types
 - `giskard-server` — Axum backend + the embedded vanilla static web UI (`static/`)
+- `giskard-server-replay` — deterministic, Codex-free server for the browser e2e tests
 
 ## Conventions
 - Edition 2024, MSRV 1.89 (`std::fs::File::try_lock`). CI runs `@stable` with no

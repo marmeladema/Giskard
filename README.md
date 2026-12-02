@@ -89,7 +89,7 @@ The repository root is a virtual Cargo workspace, so `cargo install --path .` is
 the two binaries from their package manifests instead:
 
 ```bash
-cargo install --locked --path crates/giskard-server --bin giskard-server
+cargo install --locked --path crates/giskard-server
 cargo install --locked --path crates/giskard-admin
 ```
 
@@ -127,7 +127,7 @@ From the checkout without installing, use the package binaries explicitly:
 
 ```bash
 cargo run -p giskard-admin -- set-password
-cargo run --release -p giskard-server --bin giskard-server
+cargo run --release -p giskard-server
 ```
 
 Then open **http://127.0.0.1:8787**, log in, and:
@@ -209,7 +209,7 @@ From a checkout:
 
 ```bash
 RUST_LOG=giskard=debug,tower_http=info \
-  cargo run --release -p giskard-server --bin giskard-server
+  cargo run --release -p giskard-server
 ```
 
 For verbose turn-lifecycle, Codex harness, and HTTP request diagnostics, use `trace` selectively:
@@ -710,6 +710,7 @@ Cargo workspace under `crates/`:
 | `giskard-admin` | The `giskard-admin` maintenance CLI, and the migration of threads from the flat layout of earlier versions. |
 | `giskard-proto` | Shared client↔server wire types (path-mirrored `Wire*` types). |
 | `giskard-server` | Axum backend: auth, WS hub, services, syntax highlighting, and the web UI. |
+| `giskard-server-replay` | Deterministic, Codex-free server with a scripted harness, for the browser end-to-end tests. Never installed. |
 
 **Frontend note:** the UI is a single self-contained page (hand-authored HTML/CSS/vanilla JS, no
 npm/Node) served by `giskard-server` at `/`, with its stylesheet and script as separate same-origin
@@ -756,7 +757,7 @@ GISKARD_E2E_PREBUILT_BIN=target/debug/giskard-server-replay tests/e2e/run.sh
 Before any test, the script checks that the binary runs in the Playwright image, whose Ubuntu release
 may ship an older glibc than your host.
 
-The tests run against `giskard-server-replay` (a bin in `giskard-server`): a deterministic,
+The tests run against `giskard-server-replay` (its own crate, `crates/giskard-server-replay`): a deterministic,
 Codex-free build that serves the same UI/API, boots with a known password and a pre-seeded project,
 and streams a fixed agent reply per turn via an in-process scripted harness. See
 [`tests/e2e/README.md`](tests/e2e/README.md) for details and the without-Docker workflow. The

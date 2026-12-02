@@ -10,6 +10,7 @@ members = [
     "crates/giskard-harness-replay",
     "crates/giskard-persist",
     "crates/giskard-server",
+    "crates/giskard-server-replay",
     "crates/giskard-testenv",
     "crates/giskard-proto",
 ]

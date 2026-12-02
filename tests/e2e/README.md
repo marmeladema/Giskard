@@ -13,7 +13,7 @@ into the container.
 ## What's under test
 
 The tests run against **`giskard-server-replay`**, a deterministic, Codex-free build of the server
-(`crates/giskard-server/src/bin/giskard-server-replay.rs`). It serves the exact same UI and
+(the `giskard-server-replay` crate, `crates/giskard-server-replay/src/main.rs`). It serves the exact same UI and
 REST/WebSocket API as the real `giskard-server`, but:
 
 - uses an in-process **scripted harness** that streams a fixed agent reply on every turn (no LLM, no
@@ -50,7 +50,7 @@ the suite takes far longer against a debug build — and mounts it into the cont
 build instead, point `GISKARD_E2E_PREBUILT_BIN` at it:
 
 ```bash
-cargo build -p giskard-server --bin giskard-server-replay
+cargo build -p giskard-server-replay
 GISKARD_E2E_PREBUILT_BIN=target/debug/giskard-server-replay tests/e2e/run.sh
 ```
 
@@ -87,7 +87,7 @@ If you already have Node and the matching Playwright browsers, you can iterate f
 Playwright at a locally built server binary:
 
 ```bash
-cargo build -p giskard-server --bin giskard-server-replay
+cargo build -p giskard-server-replay
 
 cd tests/e2e
 npm ci

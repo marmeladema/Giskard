@@ -10,8 +10,8 @@
 //! * a fresh data directory, a known password, and one pre-seeded "Demo" project, so tests can log
 //!   in and drive a thread without any host-side setup.
 //!
-//! It is a test/dev tool: it is not installed by `cargo install` (which targets `--bin
-//! giskard-server`) and must never back a real user's data. Configure it with:
+//! It is a test/dev tool, a crate of its own so installing `giskard-server` never brings it along,
+//! and it must never back a real user's data. Configure it with:
 //!
 //! * `GISKARD_DATA_DIR`   — data dir (created if missing; defaults to a fresh temp dir);
 //! * `GISKARD_BIND`       — bind address (default `127.0.0.1:8787`);
@@ -42,8 +42,6 @@ use giskard_harness::{
     OpenThreadOptions, ThreadHandle,
 };
 use giskard_server::{AppState, HarnessKind, HarnessKindFactory, LogDriverEventSink, build_app};
-
-mod common;
 
 /// The scripted agent's fixed reply. Tests assert on this exact string, so keep it stable.
 const SCRIPTED_REPLY: &str = "Hello from the scripted replay harness!";
@@ -1388,15 +1386,15 @@ async fn main() {
         )
         .init();
 
-    let shutdown = common::shutdown::install_signal_handler();
-    match common::shutdown::run_until_forced(run(shutdown.clone()), shutdown).await {
-        common::shutdown::RunOutcome::Completed(Ok(())) => {}
-        common::shutdown::RunOutcome::Completed(Err(error)) => {
+    let shutdown = giskard_server::shutdown::install_signal_handler();
+    match giskard_server::shutdown::run_until_forced(run(shutdown.clone()), shutdown).await {
+        giskard_server::shutdown::RunOutcome::Completed(Ok(())) => {}
+        giskard_server::shutdown::RunOutcome::Completed(Err(error)) => {
             error!(%error, "replay server stopped with an error");
             eprintln!("giskard-server-replay: {error}");
             std::process::exit(1);
         }
-        common::shutdown::RunOutcome::Forced(signal) => {
+        giskard_server::shutdown::RunOutcome::Forced(signal) => {
             error!(
                 signal,
                 "second shutdown signal received; forcing process exit"
@@ -1408,7 +1406,7 @@ async fn main() {
 }
 
 async fn run(
-    shutdown: tokio::sync::watch::Receiver<common::shutdown::Phase>,
+    shutdown: tokio::sync::watch::Receiver<giskard_server::shutdown::Phase>,
 ) -> Result<(), String> {
     let data_dir = env_path("GISKARD_DATA_DIR").unwrap_or_else(|| {
         std::env::temp_dir().join(format!("giskard-replay-{}", std::process::id()))
@@ -1511,7 +1509,7 @@ async fn run(
         .await
         .map_err(|e| format!("cannot bind {bind}: {e}"))?;
     info!(bind = %bind, data_dir = %data_dir.display(), "giskard-server-replay listening");
-    common::shutdown::serve_then_shutdown_registry(
+    giskard_server::shutdown::serve_then_shutdown_registry(
         listener,
         app,
         app_shutdown,
