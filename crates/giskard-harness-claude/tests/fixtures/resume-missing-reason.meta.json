@@ -1,0 +1,24 @@
+{
+ "scenario": "resume-missing-reason",
+ "argv": [
+  "claude",
+  "-p",
+  "--input-format",
+  "stream-json",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--permission-prompt-tool",
+  "stdio",
+  "--setting-sources",
+  "",
+  "--model",
+  "haiku",
+  "--resume",
+  "df85ee50-e563-4082-b5e1-cb32cd06ca5c"
+ ],
+ "cwd": "/work/project",
+ "exit": 1,
+ "results": 1,
+ "asks": 0
+}
