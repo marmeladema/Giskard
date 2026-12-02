@@ -100,7 +100,7 @@
   .browser-diagnostics pre {
     margin:0; max-height:180px; overflow:auto; white-space:pre-wrap; font:11px/1.4 var(--mono);
   }
-  .browser-diagnostics-actions { display:flex; gap:6px; margin-top:8px; }
+  .browser-diagnostics-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
   .browser-diagnostics-actions button { flex:1; padding:4px 6px; font-size:12px; }
   /* The center column owns both dividers, so each delimiter line hugs the thread and the drag
      bar sits just outside it — symmetric on the left and right. */
