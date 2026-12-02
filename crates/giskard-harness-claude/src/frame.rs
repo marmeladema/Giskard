@@ -8,12 +8,14 @@
 //! frame is as wrong as one that drops it silently. Here a frame the crate cannot type becomes
 //! [`Frame::Unknown`] or a [`FrameError::Untyped`] that the mapper logs and skips.
 
-use claude_codes::io::{AssistantMessage, ResultMessage, UserMessage};
+use claude_codes::io::{
+    AssistantMessage, ContentDelta, ResultMessage, StreamEvent as ApiStreamEvent, UserMessage,
+};
 use claude_codes::{
-    ApiRetryMessage, CommandLifecycleMessage, CompactBoundaryMessage, ControlCancelRequest,
-    InitMessage, PermissionDeniedMessage, RateLimitEvent, SessionTitleChangedMessage,
-    StatusMessage, StreamEventMessage, TaskNotificationMessage, TaskStartedMessage,
-    TaskUpdatedMessage, ToolPermissionRequest, UsageInfo,
+    ApiRetryMessage, CommandLifecycleMessage, CompactBoundaryMessage, ContentBlock,
+    ControlCancelRequest, InitMessage, PermissionDeniedMessage, RateLimitEvent,
+    SessionTitleChangedMessage, StatusMessage, StreamEventMessage, TaskNotificationMessage,
+    TaskStartedMessage, TaskUpdatedMessage, ToolPermissionRequest, UsageInfo,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -374,70 +376,99 @@ pub enum Delta {
 }
 
 impl StreamEvent {
+    /// The crate types the event ([`ApiStreamEvent`]) and never fails on it: an unknown or
+    /// reshaped event, block or delta arrives as its `Unknown` case, which maps to `Other` here.
     fn parse(value: Value) -> Result<StreamEvent, FrameError> {
         let envelope: StreamEventMessage = typed(value, "stream_event", None)?;
-        let event_type = envelope
-            .event
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let untyped = |error| FrameError::Untyped {
+        let untyped = |event_type: &str, error| FrameError::Untyped {
             r#type: "stream_event".into(),
-            subtype: Some(event_type.clone()),
+            subtype: Some(event_type.to_owned()),
             error,
         };
-        let event = &envelope.event;
-        let event = match event_type.as_str() {
-            "message_start" => StreamEventKind::MessageStart {
-                message_id: field::<String>(event, "/message/id").map_err(untyped)?,
+        let index = |index: usize, event_type: &str| {
+            u32::try_from(index).map_err(|_| {
+                untyped(
+                    event_type,
+                    serde::de::Error::custom(format!("block index {index} out of range")),
+                )
+            })
+        };
+        let event = match envelope.event {
+            ApiStreamEvent::MessageStart(start) => StreamEventKind::MessageStart {
+                message_id: start.message.id,
             },
-            "content_block_start" => {
-                let index = field::<u32>(event, "/index").map_err(untyped)?;
-                let block_type = field::<String>(event, "/content_block/type").map_err(untyped)?;
-                let block = match block_type.as_str() {
-                    "text" => BlockStart::Text,
-                    "thinking" => BlockStart::Thinking,
-                    "tool_use" => BlockStart::ToolUse {
-                        id: field(event, "/content_block/id").map_err(untyped)?,
-                        name: field(event, "/content_block/name").map_err(untyped)?,
+            ApiStreamEvent::ContentBlockStart(start) => StreamEventKind::ContentBlockStart {
+                index: index(start.index, "content_block_start")?,
+                block: match start.content_block {
+                    ContentBlock::Text(_) => BlockStart::Text,
+                    ContentBlock::Thinking(_) => BlockStart::Thinking,
+                    ContentBlock::ToolUse(tool) => BlockStart::ToolUse {
+                        id: tool.id,
+                        name: tool.name,
                     },
-                    _ => BlockStart::Other(block_type),
-                };
-                StreamEventKind::ContentBlockStart { index, block }
-            }
-            "content_block_delta" => {
-                let index = field::<u32>(event, "/index").map_err(untyped)?;
-                let delta_type = field::<String>(event, "/delta/type").map_err(untyped)?;
-                let delta = match delta_type.as_str() {
-                    "text_delta" => Delta::Text(field(event, "/delta/text").map_err(untyped)?),
-                    "thinking_delta" => {
-                        Delta::Thinking(field(event, "/delta/thinking").map_err(untyped)?)
-                    }
-                    "input_json_delta" => {
-                        Delta::InputJson(field(event, "/delta/partial_json").map_err(untyped)?)
-                    }
-                    "signature_delta" => Delta::Signature,
-                    _ => Delta::Other(delta_type),
-                };
-                StreamEventKind::ContentBlockDelta { index, delta }
-            }
-            "content_block_stop" => StreamEventKind::ContentBlockStop {
-                index: field(event, "/index").map_err(untyped)?,
+                    ContentBlock::Unknown(raw) => BlockStart::Other(type_of(&raw)),
+                    other => BlockStart::Other(content_block_type(&other).to_owned()),
+                },
             },
-            "message_delta" => StreamEventKind::MessageDelta {
-                stop_reason: field::<Option<String>>(event, "/delta/stop_reason")
-                    .map_err(untyped)?,
-                usage: field::<Option<UsageInfo>>(event, "/usage").map_err(untyped)?,
+            ApiStreamEvent::ContentBlockDelta(delta) => StreamEventKind::ContentBlockDelta {
+                index: index(delta.index, "content_block_delta")?,
+                delta: match delta.delta {
+                    ContentDelta::Text(text) => Delta::Text(text.text),
+                    ContentDelta::Thinking(thinking) => Delta::Thinking(thinking.thinking),
+                    ContentDelta::InputJson(input) => Delta::InputJson(input.partial_json),
+                    ContentDelta::Signature(_) => Delta::Signature,
+                    ContentDelta::Citations(_) => Delta::Other("citations_delta".into()),
+                    ContentDelta::Unknown(raw) => Delta::Other(type_of(&raw)),
+                },
             },
-            "message_stop" => StreamEventKind::MessageStop,
-            _ => StreamEventKind::Other(event_type),
+            ApiStreamEvent::ContentBlockStop(stop) => StreamEventKind::ContentBlockStop {
+                index: index(stop.index, "content_block_stop")?,
+            },
+            ApiStreamEvent::MessageDelta(delta) => StreamEventKind::MessageDelta {
+                stop_reason: delta.delta.stop_reason,
+                usage: delta
+                    .usage
+                    .map(serde_json::from_value::<UsageInfo>)
+                    .transpose()
+                    .map_err(|error| untyped("message_delta", error))?,
+            },
+            ApiStreamEvent::MessageStop(_) => StreamEventKind::MessageStop,
+            ApiStreamEvent::Ping => StreamEventKind::Other("ping".into()),
+            ApiStreamEvent::Error(_) => StreamEventKind::Other("error".into()),
+            ApiStreamEvent::Unknown(raw) => StreamEventKind::Other(type_of(&raw)),
         };
         Ok(StreamEvent {
             parent_tool_use_id: envelope.parent_tool_use_id,
             event,
         })
     }
+}
+
+/// The wire `type` of a content block, for logs.
+pub(crate) fn content_block_type(block: &ContentBlock) -> &'static str {
+    match block {
+        ContentBlock::Text(_) => "text",
+        ContentBlock::Image(_) => "image",
+        ContentBlock::Thinking(_) => "thinking",
+        ContentBlock::ToolUse(_) => "tool_use",
+        ContentBlock::ToolResult(_) => "tool_result",
+        ContentBlock::ServerToolUse(_) => "server_tool_use",
+        ContentBlock::WebSearchToolResult(_) => "web_search_tool_result",
+        ContentBlock::CodeExecutionToolResult(_) => "code_execution_tool_result",
+        ContentBlock::McpToolUse(_) => "mcp_tool_use",
+        ContentBlock::McpToolResult(_) => "mcp_tool_result",
+        ContentBlock::ContainerUpload(_) => "container_upload",
+        ContentBlock::Fallback(_) => "fallback",
+        ContentBlock::Unknown(_) => "unknown",
+    }
+}
+
+/// The `type` of an event, block or delta the crate could not type, for the debug log.
+fn type_of(raw: &Value) -> String {
+    raw.get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned()
 }
 
 fn typed<T: DeserializeOwned>(
@@ -450,12 +481,6 @@ fn typed<T: DeserializeOwned>(
         subtype: subtype.map(str::to_owned),
         error,
     })
-}
-
-/// One field of an untyped event by JSON pointer; an absent field reads as `null`, so an `Option`
-/// target accepts it and any other target reports it.
-fn field<T: DeserializeOwned>(value: &Value, pointer: &str) -> Result<T, serde_json::Error> {
-    serde_json::from_value(value.pointer(pointer).cloned().unwrap_or(Value::Null))
 }
 
 fn frame_kind(frame_type: &str, subtype: Option<&str>) -> String {

@@ -36,7 +36,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::catalog::{DEFAULT_ALIAS, anthropic_model};
 use crate::frame::{
-    BlockStart, Delta, Frame, FrameError, StreamEvent, StreamEventKind, redact_serde_error,
+    BlockStart, Delta, Frame, FrameError, StreamEvent, StreamEventKind, content_block_type,
+    redact_serde_error,
 };
 use crate::ids::{NativeItemKey, TASK_ID_PREFIX};
 use crate::log_fields::display_opt;
@@ -5461,24 +5462,6 @@ fn tool_result_json(content: &ToolResultContent) -> Value {
     match content {
         ToolResultContent::Text(text) => Value::String(text.clone()),
         ToolResultContent::Structured(blocks) => Value::Array(blocks.clone()),
-    }
-}
-
-fn content_block_type(block: &ContentBlock) -> &'static str {
-    match block {
-        ContentBlock::Text(_) => "text",
-        ContentBlock::Image(_) => "image",
-        ContentBlock::Thinking(_) => "thinking",
-        ContentBlock::ToolUse(_) => "tool_use",
-        ContentBlock::ToolResult(_) => "tool_result",
-        ContentBlock::ServerToolUse(_) => "server_tool_use",
-        ContentBlock::WebSearchToolResult(_) => "web_search_tool_result",
-        ContentBlock::CodeExecutionToolResult(_) => "code_execution_tool_result",
-        ContentBlock::McpToolUse(_) => "mcp_tool_use",
-        ContentBlock::McpToolResult(_) => "mcp_tool_result",
-        ContentBlock::ContainerUpload(_) => "container_upload",
-        ContentBlock::Fallback(_) => "fallback",
-        ContentBlock::Unknown(_) => "unknown",
     }
 }
 
