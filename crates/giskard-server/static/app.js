@@ -4370,7 +4370,9 @@ function handleServer(msg, ws) {
   }
   recordReconnectMessageRendered(ws, messageType, renderStartedAtMs, msg);
   const metrics = wsReconnectDiagnostics(ws);
-  if (reconnectResyncComplete(metrics, messageType)) {
+  // Once per socket: the running-task updates that keep arriving afterwards would otherwise log
+  // it again each time and push older entries out of the bounded buffer.
+  if (metrics && !metrics.resyncComplete && reconnectResyncComplete(metrics, messageType)) {
     recordReconnectDiagnostic(ws, "ws_resync_complete", {});
     metrics.resyncComplete = true;
   }
