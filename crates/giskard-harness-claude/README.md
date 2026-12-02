@@ -444,7 +444,16 @@ deduplicated away), since the server reads no handle.
   carrying the steer's `input_id`) goes on the turn it was written into while that turn runs, else
   on the next turn, which the mapper opens for it; it settles each steer once
   (`MapperOutput::SteerSettled`), and a definite failure needs positive evidence (a confirmed
-  withdrawal, `discarded`, `refused`, or a `cancelled` the next `result` does not list). Every
+  withdrawal, `discarded`, `refused`, or a `cancelled` the next `result` does not list). A
+  `cancelled` frame for a steer that never started carries `idle: true` when no `result` is owed
+  (2.1.334): none will list it, so it is dropped at once (`steer_cancelled`, `idle=true`) instead
+  of waiting. `idle` is read only while the latest `init` advertises `lifecycle_idle_v1`; an `init`
+  that reports the lifecycle without it is logged at `debug` (`lifecycle_idle_missing`), and the
+  next `result` decides as before. Recorded on 2.1.334: a steer queued during a call survives a
+  plain `interrupt` (`still_queued`) and runs as the next turn (`steer-interrupt-idle`), and a
+  steer interrupted as the next turn gets its `cancelled`, with `idle`, after that turn's `result`
+  (`steer-next-turn-interrupt`); an unstarted steer is otherwise cancelled only by a withdrawal,
+  whose answer settles it too. Every
   steer ends with one outcome row ahead of its answer (spec SO1–SO2): its echo, or a failed
   `UserMessage` (`user:<turn_id>:steer:<command_uuid>:failed`) in the steered turn, reason
   `interrupted` (withdrawn by a Stop), `withdrawn` (the backstop), `not_taken_in` (dropped, with the

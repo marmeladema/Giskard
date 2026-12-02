@@ -1,0 +1,29 @@
+{
+ "scenario": "steer-next-turn-interrupt",
+ "argv": [
+  "claude",
+  "-p",
+  "--input-format",
+  "stream-json",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--permission-prompt-tool",
+  "stdio",
+  "--setting-sources",
+  "",
+  "--include-partial-messages",
+  "--forward-subagent-text",
+  "--model",
+  "haiku",
+  "--permission-mode",
+  "manual",
+  "--session-id",
+  "57b230f9-4312-4fa6-ad3d-4618f1e88793"
+ ],
+ "cwd": "/work/project",
+ "exit": 1,
+ "results": 2,
+ "asks": 0,
+ "elapsed_s": 11.2
+}
