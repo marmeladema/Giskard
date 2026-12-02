@@ -64,6 +64,9 @@ const TASK_NOTIFICATION_ORIGIN: &str = "task-notification";
 /// The `system/init` capability that says the CLI emits `command_lifecycle` frames for a stdin
 /// message carrying a `uuid`.
 const LIFECYCLE_CAPABILITY: &str = "msg_lifecycle_v1";
+/// The `system/init` capability that says a `cancelled` lifecycle frame carries `idle: true` when
+/// no `result` is owed (2.1.334).
+const IDLE_CAPABILITY: &str = "lifecycle_idle_v1";
 /// The terminal `command_lifecycle` state 2.1.330 added after the crate's enum: the session's
 /// receive-side policy declined the message before it entered the queue.
 const REFUSED_STATE: &str = "refused";
@@ -424,6 +427,9 @@ struct SessionState {
     commands: HashMap<String, CommandEntry>,
     /// Whether the latest `system/init` advertised `msg_lifecycle_v1`; `None` before any `init`.
     lifecycle_supported: Option<bool>,
+    /// Whether the latest `system/init` advertised `lifecycle_idle_v1`: a `cancelled` frame's
+    /// `idle` is then read.
+    idle_supported: bool,
     /// The primary turn that completed last, where a steer consumed after its turn ended lands.
     last_completed_turn: Option<TurnId>,
 }
@@ -1260,6 +1266,21 @@ impl ClaudeMapper {
             .iter()
             .any(|capability| capability == LIFECYCLE_CAPABILITY);
         self.session.lifecycle_supported = Some(lifecycle_supported);
+        self.session.idle_supported = init
+            .capabilities
+            .iter()
+            .any(|capability| capability == IDLE_CAPABILITY);
+        if lifecycle_supported && !self.session.idle_supported {
+            // Every release the handshake accepts advertises it (recordings older than 2.1.334
+            // do not): without it a steer cancelled before it started waits for a `result`.
+            debug!(
+                thread_id = %self.thread,
+                harness_thread_id = %self.harness_thread_id,
+                claude_code_version = display_opt(init.claude_code_version.as_deref()),
+                action = "lifecycle_idle_missing",
+                "Claude Code reports command lifecycle without lifecycle_idle_v1"
+            );
+        }
         if !lifecycle_supported && !self.session.commands.is_empty() {
             // No frame will ever end these entries: a CLI without the capability sends none.
             self.settle_unknown_steers("lifecycle_unsupported", out);
@@ -3901,15 +3922,18 @@ impl ClaudeMapper {
         let CommandLifecycleMessage {
             command_uuid,
             state,
+            idle,
             ..
         } = message;
+        // `idle` is read only where `init` promised it: no `result` is owed.
+        let idle = self.session.idle_supported && idle == Some(true);
         if self
             .session
             .commands
             .get(&command_uuid)
             .is_some_and(|entry| entry.steer.is_some())
         {
-            self.on_steer_lifecycle(command_uuid, state, out);
+            self.on_steer_lifecycle(command_uuid, state, idle, out);
             return;
         }
         let active_turn = self.turn.as_ref().map(|turn| turn.id);
@@ -3984,6 +4008,7 @@ impl ClaudeMapper {
                     command_uuid = %command_uuid,
                     command_kind = kind,
                     started = entry.started,
+                    idle,
                     action = "command_cancelled",
                     "Claude Code cancelled the command (an interrupt ends its turn so)"
                 );
@@ -4180,6 +4205,7 @@ impl ClaudeMapper {
         &mut self,
         command_uuid: String,
         state: CommandLifecycleState,
+        idle: bool,
         out: &mut Out,
     ) {
         let Some(entry) = self.session.commands.get_mut(&command_uuid) else {
@@ -4231,6 +4257,24 @@ impl ClaudeMapper {
                 if steer.withdrawn {
                     let reason = steer.withdrawing.unwrap_or(WithdrawReason::Stop);
                     self.settle_steer(&command_uuid, SteerOutcome::Withdrawn(reason), out);
+                    self.remove_if_done(&command_uuid);
+                } else if idle && !steer.settled {
+                    // No `result` is owed, so none will list it: it will not reach the model.
+                    info!(
+                        thread_id = %self.thread,
+                        turn_id = %steered,
+                        command_uuid = %command_uuid,
+                        action = "steer_cancelled",
+                        idle,
+                        "a steer cancelled before it started, with no result owed"
+                    );
+                    self.settle_steer(
+                        &command_uuid,
+                        SteerOutcome::Dropped {
+                            state: "cancelled".into(),
+                        },
+                        out,
+                    );
                     self.remove_if_done(&command_uuid);
                 }
                 // Otherwise the withdrawal's answer, or the next `result`, decides.
@@ -10742,6 +10786,103 @@ mod tests {
             )]
         );
         assert!(mapper.session.commands.is_empty());
+    }
+
+    /// A steer's `cancelled` frame saying no `result` is owed.
+    fn idle_cancel_line(command_uuid: &str) -> String {
+        format!(
+            r#"{{"type":"command_lifecycle","command_uuid":"{command_uuid}","state":"cancelled","idle":true,"uuid":"u","session_id":"s"}}"#
+        )
+    }
+
+    #[test]
+    #[traced_test]
+    fn an_idle_cancel_settles_an_unstarted_steer_at_once() {
+        // `init` advertised `lifecycle_idle_v1`: no `result` will come to decide, so the steer
+        // is dropped now instead of waiting for one.
+        let (mut mapper, _) = steered_mapper();
+        mapper.map_line(&init_line(&[LIFECYCLE_CAPABILITY, IDLE_CAPABILITY]));
+        let outputs = mapper.map_line(&idle_cancel_line("s-1"));
+        assert!(steer_messages(&outputs).is_empty());
+        assert_eq!(
+            settled(&outputs),
+            vec![(
+                "s-1".to_owned(),
+                SteerOutcome::Dropped {
+                    state: "cancelled".into()
+                }
+            )]
+        );
+        assert!(!mapper.has_unsettled_steers());
+        assert!(mapper.session.commands.is_empty());
+        logs_assert(lines_with(
+            1,
+            &[" INFO ", r#"action="steer_cancelled""#, "idle=true"],
+        ));
+    }
+
+    #[test]
+    #[traced_test]
+    fn idle_is_read_only_where_init_advertised_it() {
+        // Without `lifecycle_idle_v1` the frame's `idle` is not trusted: the next `result` decides,
+        // as before 2.1.334.
+        let (mut mapper, _) = steered_mapper();
+        mapper.map_line(&init_line(&[LIFECYCLE_CAPABILITY]));
+        assert!(settled(&mapper.map_line(&idle_cancel_line("s-1"))).is_empty());
+        assert!(mapper.has_unsettled_steers());
+        logs_assert(lines_with(
+            1,
+            &[" DEBUG ", r#"action="lifecycle_idle_missing""#],
+        ));
+    }
+
+    #[test]
+    #[traced_test]
+    fn a_queued_steer_survives_a_plain_interrupt_and_opens_the_next_turn() {
+        // 2.1.334, no withdrawal before the interrupt: the interrupt's answer names the steer
+        // `still_queued`, the prompt is `cancelled` without `idle`, and the steer runs next.
+        let run = drive_steers("steer-interrupt-idle", StopAt::Never);
+        let (started, completed) = turn_sequence(&run.outputs);
+        assert_eq!(started.len(), 2);
+        let next = started[1];
+        assert_eq!(
+            completed,
+            vec![
+                (run.prompt_turn, TurnStatusKind::Interrupted),
+                (next, TurnStatusKind::Completed)
+            ]
+        );
+        assert_eq!(
+            settled(&run.outputs),
+            vec![(run.steers[0].clone(), SteerOutcome::NextTurn { turn: next })]
+        );
+        logs_assert(lines_with(0, &[r#"action="lifecycle_idle_missing""#]));
+    }
+
+    #[test]
+    #[traced_test]
+    fn a_steer_interrupted_as_the_next_turn_is_cancelled_idle_after_its_result() {
+        // 2.1.334: the steer started as the next turn, the interrupt aborted that turn, and its
+        // `cancelled` (with `idle: true`) follows the turn's `result`. Having started, it is
+        // settled once, as the next turn's, with no dropped row.
+        let run = drive_steers("steer-next-turn-interrupt", StopAt::Never);
+        let (started, completed) = turn_sequence(&run.outputs);
+        assert_eq!(started.len(), 2);
+        let next = started[1];
+        assert_eq!(
+            completed,
+            vec![
+                (run.prompt_turn, TurnStatusKind::Completed),
+                (next, TurnStatusKind::Interrupted)
+            ]
+        );
+        assert_eq!(
+            settled(&run.outputs),
+            vec![(run.steers[0].clone(), SteerOutcome::NextTurn { turn: next })]
+        );
+        assert!(failed_steers(&run.outputs).is_empty());
+        assert!(run.mapper.session.commands.is_empty());
+        logs_assert(lines_with(0, &[r#"action="lifecycle_idle_missing""#]));
     }
 
     #[test]

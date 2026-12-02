@@ -1,0 +1,3 @@
+{"type": "user", "uuid": "ff74be09-5d02-458a-a731-6523d2aab335", "message": {"role": "user", "content": [{"type": "text", "text": "Write five short sentences about rivers. Use no tools."}]}}
+{"type": "user", "uuid": "a923bdeb-b156-4c9d-9adb-edb39e5b76ac", "message": {"role": "user", "content": [{"type": "text", "text": "Also say the word KIWI."}]}}
+{"type": "control_request", "request_id": "5a799c30-e0e9-4edd-bbc5-09e4d2ed1871", "request": {"subtype": "interrupt"}}
