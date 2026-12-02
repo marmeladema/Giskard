@@ -1299,9 +1299,9 @@ async fn reap(child: &mut dyn ClaudeChild) -> ChildExit {
 }
 
 /// The oldest Claude Code release the adapter runs: the protocol it relies on (per-message
-/// `command_lifecycle`, `cancel_async_message`, the interrupt receipt) was verified on it, and an
-/// older one is refused at the handshake rather than half-supported.
-pub(crate) const MIN_CLAUDE_CODE_VERSION: &str = "2.1.330";
+/// `command_lifecycle` with `idle` on `cancelled`, `cancel_async_message`, the interrupt receipt)
+/// was verified on it, and an older one is refused at the handshake rather than half-supported.
+pub(crate) const MIN_CLAUDE_CODE_VERSION: &str = "2.1.334";
 
 /// The parts of the `initialize` response the adapter reads; unknown keys are ignored.
 #[derive(Debug, Default, Deserialize)]
@@ -2595,7 +2595,7 @@ mod tests {
 
     /// The `initialize` fixture's own response payload (its `models` populate the catalog).
     /// The version every scripted `initialize` reports (as `tests/fake-claude.sh` does).
-    const TEST_CLAUDE_CODE_VERSION: &str = "2.1.332";
+    const TEST_CLAUDE_CODE_VERSION: &str = "2.1.334";
 
     fn initialize_payload() -> Value {
         let path = format!(
@@ -2796,14 +2796,14 @@ mod tests {
         assert_eq!(parse_version("2.1"), None);
         assert_eq!(parse_version("two.1.3"), None);
         assert!(check_claude_code_version(Some(MIN_CLAUDE_CODE_VERSION)).is_ok());
-        assert!(check_claude_code_version(Some("2.1.332")).is_ok());
-        // 2.1.1000 is newer than 2.1.330: numbers, not strings.
+        assert!(check_claude_code_version(Some("2.1.335")).is_ok());
+        // 2.1.1000 is newer than 2.1.334: numbers, not strings.
         assert!(check_claude_code_version(Some("2.1.1000")).is_ok());
         assert!(check_claude_code_version(Some("3.0.0")).is_ok());
         assert!(matches!(
-            check_claude_code_version(Some("2.1.329")),
+            check_claude_code_version(Some("2.1.333")),
             Err(HarnessError::Unsupported(message))
-                if message.contains("2.1.329") && message.contains("2.1.330 or later")
+                if message.contains("2.1.333") && message.contains("2.1.334 or later")
         ));
         assert!(matches!(
             check_claude_code_version(None),

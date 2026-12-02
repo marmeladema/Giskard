@@ -312,13 +312,14 @@ handshake is a sequence of control requests:
 
 1. `initialize`, under a 30 s timeout. Its `models` replace the catalog snapshot. A child that exits
    instead, times out (killed), or refuses fails the open. So does one whose
-   `claude_code_version` is older than `MIN_CLAUDE_CODE_VERSION` (2.1.330), or absent (only
+   `claude_code_version` is older than `MIN_CLAUDE_CODE_VERSION` (2.1.334), or absent (only
    releases older than that omit it): the child is reaped before anything else is written, and
    the open fails `Unsupported` naming the version found and the one required
    (`claude_version` at `warn`). The model probe applies the same check. The minimum is a
    deliberate floor, not feature detection: the command lifecycle, `cancel_async_message` and
-   the interrupt receipt the adapter relies on were verified on 2.1.330 and 2.1.332, and an
-   older CLI is refused rather than half-supported.
+   the interrupt receipt the adapter relies on were verified on 2.1.330 and 2.1.332, and
+   2.1.334 adds `idle` to a `cancelled` lifecycle frame (*Command lifecycle*), which the adapter
+   relies on too. An older CLI is refused rather than half-supported.
 2. `set_permission_mode {"mode": "default"}`, under 10 s (see *Launch mode*). The CLI echoes
    `default`, and after a change emits `system/status`; the mapper expects `default` from the
    start, so that frame is not drift.
