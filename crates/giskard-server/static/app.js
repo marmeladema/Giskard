@@ -837,10 +837,40 @@ function notificationPermissionState() {
   return Notification.permission;
 }
 
+// The network the browser reports, where it reports one (Chromium; Safari and Firefox do not).
+// `type` (wifi, cellular) is mostly Android-only; a change of it explains a dropped socket.
+function browserNetworkInfo() {
+  const connection = navigator.connection;
+  if (!connection) return null;
+  return {
+    type: connection.type || null,
+    effective_type: connection.effectiveType || null,
+    downlink_mbps: Number.isFinite(connection.downlink) ? connection.downlink : null,
+    rtt_ms: Number.isFinite(connection.rtt) ? connection.rtt : null,
+    save_data: typeof connection.saveData === "boolean" ? connection.saveData : null
+  };
+}
+
+// Entry times are UTC; the zone and offset let a reader match them with what the user saw.
+function browserEnvironment() {
+  let timeZone = null;
+  try { timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch {}
+  return {
+    captured_at: new Date().toISOString(),
+    time_zone: timeZone,
+    utc_offset_minutes: -new Date().getTimezoneOffset(),
+    ui_version: browserUiVersion() || null,
+    user_agent: navigator.userAgent,
+    online: navigator.onLine,
+    network: browserNetworkInfo()
+  };
+}
+
 function browserDiagnosticsSnapshot() {
   const diagnostics = state.browserDiagnostics.slice();
   return {
     version: BROWSER_DIAGNOSTIC_VERSION,
+    environment: browserEnvironment(),
     permission: notificationPermissionState(),
     secure_context: !!window.isSecureContext,
     visibility: document.visibilityState,
@@ -988,8 +1018,14 @@ function renderBrowserDiagnosticsPanel(snapshot, reveal) {
   const last = snapshot.diagnostics[snapshot.diagnostics.length - 1];
   const lastWaiting = snapshot.last_waiting_notification;
   const waitingDetail = lastWaiting && lastWaiting.detail ? lastWaiting.detail : {};
+  const env = snapshot.environment || {};
+  const network = env.network;
   const lines = [
     `version: ${snapshot.version}`,
+    `ui: ${env.ui_version || "unknown"}`,
+    `timeZone: ${env.time_zone || "unknown"} (UTC${env.utc_offset_minutes >= 0 ? "+" : ""}${env.utc_offset_minutes} min)`,
+    `online: ${env.online}`,
+    `network: ${network ? [network.type, network.effective_type].filter(Boolean).join("/") || "unknown" : "unreported"}`,
     `permission: ${snapshot.permission}`,
     `secure: ${snapshot.secure_context}`,
     `visibility: ${snapshot.visibility}`,
@@ -1027,6 +1063,10 @@ function renderBrowserDiagnosticsPanel(snapshot, reveal) {
       if (detail.duration_ms !== undefined && detail.duration_ms !== null) fields.push(`duration=${detail.duration_ms}ms`);
       if (detail.backgrounded !== undefined && detail.backgrounded !== null) fields.push(`backgrounded=${detail.backgrounded}`);
       if (detail.backgrounded_ms !== undefined && detail.backgrounded_ms !== null) fields.push(`backgrounded=${detail.backgrounded_ms}ms`);
+      if (detail.open_ms !== undefined && detail.open_ms !== null) fields.push(`open=${detail.open_ms}ms`);
+      if (detail.idle_ms !== undefined && detail.idle_ms !== null) fields.push(`idle=${detail.idle_ms}ms`);
+      if (detail.state) fields.push(`state=${detail.state}`);
+      if (detail.persisted !== undefined && detail.persisted !== null) fields.push(`persisted=${detail.persisted}`);
       if (detail.timeout_ms !== undefined && detail.timeout_ms !== null) fields.push(`timeout=${detail.timeout_ms}ms`);
       if (detail.turn_count !== undefined && detail.turn_count !== null) fields.push(`turns=${detail.turn_count}`);
       if (detail.accumulated_events !== undefined && detail.accumulated_events !== null) fields.push(`events=${detail.accumulated_events}`);
@@ -1051,6 +1091,21 @@ async function copyBrowserDiagnostics() {
   }
 }
 
+function downloadBrowserDiagnostics() {
+  const snapshot = browserDiagnosticsSnapshot();
+  const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type:"application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  // A filename-safe local timestamp, so two downloads never overwrite each other.
+  link.download = `giskard-diagnostics-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  // Revoked after the click has handed the blob to the download, not before.
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
 function clearBrowserDiagnostics() {
   state.browserDiagnostics = [];
   renderBrowserDiagnosticsPanel(browserDiagnosticsSnapshot(), true);
@@ -1062,6 +1117,8 @@ const browserDiagnosticsBtn = $("browserDiagnosticsBtn");
 if (browserDiagnosticsBtn) browserDiagnosticsBtn.onclick = showBrowserDiagnostics;
 const copyBrowserDiagnosticsBtn = $("copyBrowserDiagnosticsBtn");
 if (copyBrowserDiagnosticsBtn) copyBrowserDiagnosticsBtn.onclick = copyBrowserDiagnostics;
+const downloadBrowserDiagnosticsBtn = $("downloadBrowserDiagnosticsBtn");
+if (downloadBrowserDiagnosticsBtn) downloadBrowserDiagnosticsBtn.onclick = downloadBrowserDiagnostics;
 const clearBrowserDiagnosticsBtn = $("clearBrowserDiagnosticsBtn");
 if (clearBrowserDiagnosticsBtn) clearBrowserDiagnosticsBtn.onclick = clearBrowserDiagnostics;
 const testNotificationBtn = $("testNotificationBtn");
@@ -3699,6 +3756,7 @@ async function connectWs(opts) {
     state.wsReconnectAttempt = 0;
     state.wsLastProblem = "";
     setWsStatus("open", "Connected to agent.");
+    ws._giskardOpenedAtMs = browserNowMs();
     markWsForegroundRecovered(ws);
     recordReconnectDiagnostic(ws, "ws_socket_open", { ready_state:wsReadyStateLabel(ws) });
     refreshKnownThreadLists();
@@ -3723,6 +3781,7 @@ async function connectWs(opts) {
   };
   ws.onmessage = (m) => {
     if (state.ws !== ws) return;
+    ws._giskardLastMessageAtMs = browserNowMs();
     markWsForegroundRecovered(ws);
     try {
       handleServer(JSON.parse(m.data), ws);
@@ -3762,7 +3821,12 @@ async function connectWs(opts) {
       reason:ev.reason || null,
       had_error:!!ws._giskardHadError,
       backgrounded,
-      backgrounded_ms:backgroundedAt ? Math.max(0, Date.now() - backgroundedAt) : null
+      backgrounded_ms:backgroundedAt ? Math.max(0, Date.now() - backgroundedAt) : null,
+      // How long the socket was open, and how long it had received nothing: a drop after a long
+      // silence is an idle timeout on the way, a drop mid-traffic is not. Server pings are not
+      // visible to the page, so `idle_ms` counts application messages only.
+      open_ms: elapsedMsSince(ws._giskardOpenedAtMs),
+      idle_ms: elapsedMsSince(ws._giskardLastMessageAtMs || ws._giskardOpenedAtMs)
     });
     scheduleWsReconnect(message);
   };
@@ -3991,6 +4055,8 @@ function handleWsPong(ws) {
   finishWsProbe(ws, "ws_probe_pong");
 }
 document.addEventListener("visibilitychange", () => {
+  // First, so the entry precedes the probe or reconnect the change starts.
+  recordBrowserDiagnostic("page", "page_visibility", { state:document.visibilityState });
   if (document.visibilityState === "hidden") {
     if (state.ws) state.ws._giskardBackgroundedAt = Date.now();
     return;
@@ -4012,6 +4078,20 @@ window.addEventListener("offline", () => {
   setWsStatus("reconnecting", "Network is offline. Reconnect will resume when the network returns.");
   surfaceWsProblem("Network is offline. Reconnect will resume when the network returns.", "warning");
 });
+// Page lifecycle as entries of its own (visibility is recorded by its handler above), so a drop can
+// be read against what the page went through rather than inferred from other entries.
+window.addEventListener("pagehide", (ev) => recordBrowserDiagnostic("page", "page_hide", { persisted:!!ev.persisted }));
+window.addEventListener("pageshow", (ev) => recordBrowserDiagnostic("page", "page_show", { persisted:!!ev.persisted }));
+// Chromium freezes a background page (timers and sockets stop) and resumes it; others never fire these.
+document.addEventListener("freeze", () => recordBrowserDiagnostic("page", "page_freeze"));
+document.addEventListener("resume", () => recordBrowserDiagnostic("page", "page_resume"));
+window.addEventListener("online", () => recordBrowserDiagnostic("page", "network_online", { network:browserNetworkInfo() }));
+window.addEventListener("offline", () => recordBrowserDiagnostic("page", "network_offline"));
+if (navigator.connection && navigator.connection.addEventListener) {
+  navigator.connection.addEventListener("change", () => {
+    recordBrowserDiagnostic("page", "network_change", { network:browserNetworkInfo() });
+  });
+}
 // ---- Pending inputs (spec IN5) ----
 // A prompt or steer is browser-local until its echo, the `user_message` carrying the input id the
 // server assigned it, confirms it. Every lookup is by kind or by id, never by text.

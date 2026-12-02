@@ -258,9 +258,11 @@ cancels that sequence and forces termination after a short, bounded file-log flu
 deterministic replay server follows the same shutdown sequence.
 
 For browser-side issues, open Settings → **Browser diagnostics** in the Giskard UI. The panel keeps
-a bounded local buffer of recent WebSocket status changes, notification lifecycle events, approval
-routing decisions, and visibility/focus state. Use **Copy** from that panel when reporting a
-browser-only problem; **Test notification** verifies the browser/OS notification path without
+a bounded local buffer of recent WebSocket status changes (each close with how long the socket was
+open and had been idle), page lifecycle and network events, notification lifecycle events and
+approval routing decisions, under the browser's UI version, time zone and reported network. Use
+**Download** to save it as a JSON file to attach to a report (on a phone, the clipboard may cut a
+long **Copy** short); **Test notification** verifies the browser/OS notification path without
 waiting for an approval request.
 
 ---
