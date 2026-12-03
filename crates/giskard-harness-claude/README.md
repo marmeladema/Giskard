@@ -235,8 +235,14 @@ which sums every request of the turn. The CLI's continuation after a background 
 its own, with its own `result.usage`.
 
 `context_window` is the session's `autocompact_state.effective_window` when it reported one, else
-`result.modelUsage[<session model>].contextWindow` once a `result` has been seen, else unknown;
-a sub-agent route's is always unknown. `model` is set only when the adapter called `note_turn_model` for the turn, or, on a sub-agent
+`result.modelUsage[<session model>].contextWindow` once a `result` has been seen, else the
+`get_context_usage.maxTokens` of the handshake (*Handshake, resume and respawn*) or of the last model switch,
+else unknown; a sub-agent route's is always unknown. A model switch the read-back confirms
+forgets every window known so far, as the previous model's, and writes `get_context_usage` at
+once, whether or not the turn then starts. Its answer does not hold the turn up: written before
+the user line, it usually lands before the turn's first usage, and it is dropped when the CLI has
+switched again since. A refused answer is a `warn`, and the window stays unknown until a
+`result`. `model` is set only when the adapter called `note_turn_model` for the turn, or, on a sub-agent
 route's turn, from the forwarded frames (see *Sub-agent routes*).
 
 `result.modelUsage` may name a second model. `AgentEvent` has no per-model usage channel, so the
@@ -328,9 +334,10 @@ handshake is a sequence of control requests:
    makes it that id (with `applied.effort`) and logs `model_not_applied` at `warn`, so the server
    unwinds a provider switch the CLI did not confirm. No answer is `None` and a `warn`, never a
    failed open.
-4. On resume only, `get_context_usage`, under 10 s. A positive `maxTokens` is sent as
+4. `get_context_usage`, under 10 s, fresh and resumed alike: the CLI answers it before any turn,
+   and the catalog carries no window. A positive `maxTokens` is sent as
    `ThreadUpdate::ContextWindowRestored` and seeds the mapper's window, so the first
-   `TurnUsageUpdated` carries it.
+   `TurnUsageUpdated` carries it instead of the conservative fallback.
 
 The ids of `get_settings` or `get_context_usage` requests that timed out are handed to the
 supervisor, so the CLI's late answer is logged at `debug` rather than as an unexpected response.
@@ -947,7 +954,7 @@ at a time; an odd one is skipped with a `warn`. Each entry except the `default` 
 descriptor with `model` = the entry's `value`, its display name and effort levels, and
 `is_default` on the first entry resolving to the same model as `default` (the user's configuration
 decides which). The catalog carries no context window, so descriptors use the conservative window
-until a turn's `TurnUsageUpdated` or a resume's `ContextWindowRestored` reports the runtime one.
+until the open's `ContextWindowRestored` or a turn's `TurnUsageUpdated` reports the runtime one.
 
 ## Provider table
 

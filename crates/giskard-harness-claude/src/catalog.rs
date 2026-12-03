@@ -90,8 +90,8 @@ pub(crate) fn parse_entries(models: &[Value]) -> Vec<CatalogEntry> {
 ///
 /// `is_default` marks the first entry resolving to the same model as `default`: which model that
 /// is depends on the user's configuration, so it is read, never assumed. The catalog carries no
-/// context window; the runtime window arrives through `TurnUsageUpdated` and, on resume,
-/// `ContextWindowRestored`.
+/// context window; the runtime window arrives at open through `ContextWindowRestored`, then through
+/// `TurnUsageUpdated`.
 pub(crate) fn descriptors(snapshot: &CatalogSnapshot) -> Vec<ModelDescriptor> {
     let default_target = snapshot
         .entries

@@ -598,13 +598,13 @@ fn spawn_thread_update_forwarder(
         match result {
             Ok(ThreadMutation::Changed { after, .. }) => info!(%project_id, %thread_id,
                 metadata_revision = after.revision, provider = %model.provider, model = %model.model,
-                context_window, "restored resumed thread context window"),
+                context_window, "recorded the context window reported at open"),
             Ok(ThreadMutation::Unchanged { .. }) => debug!(%project_id, %thread_id,
-                "resumed context-window restore was stale or already current"),
+                "context window reported at open was stale or already current"),
             Ok(ThreadMutation::Missing) => warn!(%project_id, %thread_id,
-                "thread disappeared before resumed context window could be restored"),
+                "thread disappeared before the context window reported at open was recorded"),
             Err(error) => error!(%project_id, %thread_id, %error,
-                "failed to persist resumed context window"),
+                "failed to persist the context window reported at open"),
         }
     }.in_current_span()))
 }

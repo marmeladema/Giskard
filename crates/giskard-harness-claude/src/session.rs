@@ -418,6 +418,16 @@ pub(crate) fn control_line(request_id: &str, request: &Value) -> String {
     json!({"type": "control_request", "request_id": request_id, "request": request}).to_string()
 }
 
+/// The context window a `get_context_usage` answer reports: its `maxTokens`, when a positive
+/// `u32`. It is the window of the model the CLI holds, auto-compact override included.
+pub(crate) fn context_usage_window(usage: &Value) -> Option<u32> {
+    usage
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .and_then(|tokens| u32::try_from(tokens).ok())
+        .filter(|tokens| *tokens > 0)
+}
+
 /// A control response's outcome: the `response` payload of a success, the `error` of a failure.
 pub(crate) fn control_outcome(payload: &Value) -> Result<Value, HarnessError> {
     match payload.get("subtype").and_then(Value::as_str) {
@@ -584,6 +594,11 @@ enum Waiter {
     Withdraw {
         command_uuid: String,
     },
+    /// The `get_context_usage` after a switch to `model`: its window goes to the mapper unless
+    /// the CLI has switched again since.
+    ContextUsage {
+        model: String,
+    },
 }
 
 /// What the answer to a `stop_task` is logged with and replied to.
@@ -617,7 +632,7 @@ impl Waiter {
                         .map(|_| ()),
                 );
             }
-            Waiter::Stop | Waiter::Withdraw { .. } => {}
+            Waiter::Stop | Waiter::Withdraw { .. } | Waiter::ContextUsage { .. } => {}
         }
     }
 }
@@ -688,6 +703,8 @@ struct TurnSetup {
     deadline: Instant,
     /// Decided when the mode is in: the `set_model` to send, and the effort to send.
     model_change: Option<String>,
+    /// The read-back confirmed the model switch: the new model's window is owed.
+    switched: bool,
     effort_change: Option<EffortLevel>,
 }
 
@@ -1176,6 +1193,9 @@ impl Supervisor {
                                     .mapper
                                     .note_steer_withdrawal_answer(command_uuid, cancelled);
                                 self.on_steer_outputs(settled);
+                            }
+                            Waiter::ContextUsage { model } => {
+                                self.on_context_usage(model, &outcome);
                             }
                             Waiter::Unit(_) | Waiter::Value(_) => {}
                         }
@@ -1931,6 +1951,7 @@ impl Supervisor {
             deadline: now,
             model_change: None,
             effort_change: None,
+            switched: false,
         };
         self.send_setup_request(setup, SetupStage::Mode).await
     }
@@ -2003,6 +2024,16 @@ impl Supervisor {
             Ok(response) => self.setup_stage_done(&mut setup, &response),
             Err(failure) => Err(self.setup_stage_failed(&setup, failure)),
         };
+        // Asked as soon as the switch is confirmed, whether or not the turn then starts: the CLI
+        // holds the new model either way, and the next turn sees no switch to ask on. Written
+        // ahead of the user line, so its answer usually precedes the turn's first usage; it does
+        // not hold the turn up.
+        if setup.switched
+            && let Err(error) = self.request_context_usage(setup.turn).await
+        {
+            let _ = setup.reply.send(Err(error.clone()));
+            return Err(error);
+        }
         match next {
             Ok(Some(stage)) => self.send_setup_request(setup, stage).await,
             Ok(None) => self.finish_turn_setup(setup).await,
@@ -2073,7 +2104,7 @@ impl Supervisor {
     /// effort.
     fn check_read_back(
         &mut self,
-        setup: &TurnSetup,
+        setup: &mut TurnSetup,
         settings_now: &Value,
     ) -> Result<(), HarnessError> {
         let turn = setup.turn;
@@ -2112,6 +2143,10 @@ impl Supervisor {
         if setup.model_change.is_some() {
             // The switch went through, whatever happens to the effort below.
             self.current_model = setup.model.clone();
+            // The windows known so far were the previous model's; `on_setup_response` asks for
+            // the new one.
+            self.mapper.forget_context_window();
+            setup.switched = true;
         }
         // What the CLI holds now, refused or not, so the next turn compares against the truth.
         self.current_effort = applied_effort.clone();
@@ -2313,6 +2348,78 @@ impl Supervisor {
                 let _ = reply.send(Err(error.clone()));
                 Err(error)
             }
+        }
+    }
+
+    /// Ask the CLI for the window of the model it just switched to. `Err` is a stdin write
+    /// failure: the child is broken.
+    async fn request_context_usage(&mut self, turn: TurnId) -> Result<(), HarnessError> {
+        let request_id = new_request_id();
+        self.child
+            .write_line(&control_line(
+                &request_id,
+                &json!({"subtype": "get_context_usage"}),
+            ))
+            .await?;
+        debug!(
+            thread_id = %self.thread,
+            turn_id = %turn,
+            request_id = %request_id,
+            action = "control_request",
+            subtype = "get_context_usage",
+            model = %self.current_model.model,
+            "control request sent; awaiting its response"
+        );
+        self.waiters.insert(
+            request_id,
+            Waiter::ContextUsage {
+                model: self.current_model.model.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    /// The answer to a model switch's `get_context_usage`. Without a usable window the turn's
+    /// usage carries none until its `result` reports one.
+    fn on_context_usage(&mut self, model: &str, outcome: &Result<Value, HarnessError>) {
+        if model != self.current_model.model {
+            debug!(
+                thread_id = %self.thread,
+                action = "get_context_usage",
+                model = %model,
+                current_model = %self.current_model.model,
+                "late context window of a model the CLI no longer holds; ignored"
+            );
+            return;
+        }
+        let window = match outcome {
+            Ok(usage) => context_usage_window(usage),
+            Err(error) => {
+                warn!(
+                    thread_id = %self.thread,
+                    action = "get_context_usage",
+                    error = %error,
+                    "Claude Code did not report the switched model's context window"
+                );
+                return;
+            }
+        };
+        match window {
+            Some(window) => {
+                debug!(
+                    thread_id = %self.thread,
+                    action = "get_context_usage",
+                    model = %model,
+                    context_window = window,
+                    "context window of the switched model"
+                );
+                self.mapper.note_context_window(window);
+            }
+            None => warn!(
+                thread_id = %self.thread,
+                action = "get_context_usage",
+                "get_context_usage carried no usable maxTokens"
+            ),
         }
     }
 
@@ -3464,6 +3571,9 @@ pub(crate) mod tests {
         Eof,
     }
 
+    /// The `maxTokens` a [`ScriptedChild`] answers an unscripted `get_context_usage` with.
+    pub(crate) const SCRIPTED_CONTEXT_WINDOW: u32 = 200_000;
+
     pub(crate) struct ScriptedChild {
         steps: VecDeque<Step>,
         tx: mpsc::UnboundedSender<Out>,
@@ -3725,6 +3835,18 @@ pub(crate) mod tests {
             } else if self.echo_modes && control("set_permission_mode")(&value) {
                 let mode = value["request"]["mode"].clone();
                 self.run(vec![Action::Respond(json!({ "mode": mode }))], &value);
+            } else if control("get_context_usage")(&value) {
+                // Every handshake sends one; a script that does not answer it gets a default.
+                self.run(
+                    vec![Action::Respond(json!({
+                        "totalTokens": 12000,
+                        "maxTokens": SCRIPTED_CONTEXT_WINDOW,
+                        "rawMaxTokens": SCRIPTED_CONTEXT_WINDOW,
+                        "percentage": 6,
+                        "categories": []
+                    }))],
+                    &value,
+                );
             }
             Ok(())
         }

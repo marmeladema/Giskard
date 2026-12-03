@@ -44,8 +44,9 @@ use crate::process::{
 pub(crate) use crate::session::CONTROL_TIMEOUT;
 use crate::session::{
     ChildCommand, ChildHandle, Pending, PendingRequests, RouteHandle, Routes, STOP_EXIT_GRACE,
-    SupervisorParts, ThreadEntry, Threads, TurnSettings, UserLine, control_line, control_outcome,
-    lock, new_request_id, no_background_command, spawn_supervisor, thread_counts,
+    SupervisorParts, ThreadEntry, Threads, TurnSettings, UserLine, context_usage_window,
+    control_line, control_outcome, lock, new_request_id, no_background_command, spawn_supervisor,
+    thread_counts,
 };
 
 /// How long the CLI has to answer `initialize`.
@@ -473,7 +474,7 @@ impl ClaudeHarness {
             .await
             .map_err(HandshakeFailure::Error)?;
         let started = Instant::now();
-        let handshake = handshake(child.as_mut(), &context, resume, launch_mode).await?;
+        let handshake = handshake(child.as_mut(), &context, launch_mode).await?;
         debug!(
             thread_id = %target.thread,
             harness_thread_id = %session_id,
@@ -978,8 +979,8 @@ impl ClaudeHarness {
         // The thread already showed its API-billing notice, if any: once per thread.
         mapper.note_api_key_source_noticed(api_key_source_noticed);
         let context_window = spawned.handshake.context_window;
-        // The window was persisted at the first resume; seeding the mapper makes the next turn's
-        // usage carry it.
+        // The window was persisted at the thread's first open; seeding the mapper makes the next
+        // turn's usage carry it.
         if let Some(window) = context_window {
             mapper.note_context_window(window);
         }
@@ -1136,7 +1137,7 @@ async fn probe_request(
     }
 }
 
-/// Report a resumed thread's context window through the open's update sink.
+/// Report the thread's context window, learned at open, through the open's update sink.
 fn send_context_window(opts: &OpenThreadOptions, model: ModelRef, context_window: u32) {
     let update = ThreadUpdate::ContextWindowRestored {
         model,
@@ -1371,7 +1372,7 @@ struct Handshake {
     permission_mode: Option<String>,
     pid: Option<u32>,
     applied: Option<AppliedSettings>,
-    /// `get_context_usage.maxTokens`, on resume only.
+    /// `get_context_usage.maxTokens`.
     context_window: Option<u32>,
     /// Frames read during the handshake that were not its responses.
     early_lines: Vec<String>,
@@ -1505,12 +1506,11 @@ fn note_last_result(line: &str, last_result: &mut LastResult) {
     }
 }
 
-/// `initialize`, then `set_permission_mode default`, then `get_settings`, then on resume
+/// `initialize`, then `set_permission_mode default`, then `get_settings`, then
 /// `get_context_usage`.
 async fn handshake(
     child: &mut dyn ClaudeChild,
     context: &ChildLogContext,
-    resume: bool,
     launch_mode: LaunchMode,
 ) -> Result<Handshake, HandshakeFailure> {
     let mut early = Vec::new();
@@ -1661,31 +1661,25 @@ async fn handshake(
         }
     });
 
-    let mut context_window = None;
-    if resume {
-        let usage = optional_request(
-            child,
-            context,
-            &json!({"subtype": "get_context_usage"}),
-            &mut early,
-            &mut last_result,
-            &mut abandoned,
-        )
-        .await?;
-        context_window = usage
-            .as_ref()
-            .and_then(|usage| usage.get("maxTokens"))
-            .and_then(Value::as_u64)
-            .and_then(|tokens| u32::try_from(tokens).ok())
-            .filter(|tokens| *tokens > 0);
-        if usage.is_some() && context_window.is_none() {
-            warn!(
-                thread_id = display_opt(context.thread_id),
-                harness_thread_id = display_opt(context.harness_thread_id.as_deref()),
-                action = "handshake",
-                "get_context_usage carried no usable maxTokens"
-            );
-        }
+    // Fresh and resumed alike: the catalog carries no window, and without this a fresh thread's
+    // first turn would be measured against the conservative fallback until its `result`.
+    let usage = optional_request(
+        child,
+        context,
+        &json!({"subtype": "get_context_usage"}),
+        &mut early,
+        &mut last_result,
+        &mut abandoned,
+    )
+    .await?;
+    let context_window = usage.as_ref().and_then(context_usage_window);
+    if usage.is_some() && context_window.is_none() {
+        warn!(
+            thread_id = display_opt(context.thread_id),
+            harness_thread_id = display_opt(context.harness_thread_id.as_deref()),
+            action = "handshake",
+            "get_context_usage carried no usable maxTokens"
+        );
     }
 
     Ok(Handshake {
@@ -2733,7 +2727,12 @@ mod tests {
             .collect();
         assert_eq!(
             subtypes,
-            ["initialize", "set_permission_mode", "get_settings"]
+            [
+                "initialize",
+                "set_permission_mode",
+                "get_settings",
+                "get_context_usage"
+            ]
         );
 
         // A reader exists before the child wrote a frame, and nothing is in it yet.
@@ -3397,6 +3396,232 @@ mod tests {
         harness.shutdown().await.unwrap();
     }
 
+    fn context_usage(max_tokens: u32) -> Action {
+        Action::Respond(json!({
+            "totalTokens": 12000, "maxTokens": max_tokens, "rawMaxTokens": max_tokens,
+            "percentage": 1, "categories": []
+        }))
+    }
+
+    /// The usage windows of a turn's `TurnUsageUpdated` events, in order.
+    fn usage_windows(events: &[AgentEvent]) -> Vec<Option<u32>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TurnUsageUpdated { context_window, .. } => Some(*context_window),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_fresh_thread_reports_its_context_window_at_open() {
+        let (child, _) = scripted(
+            handshake_steps("sonnet"),
+            vec![
+                Step::OnStdin(control("get_context_usage"), vec![context_usage(1_000_000)]),
+                Step::OnStdin(user(), vec![text_turn()]),
+            ],
+        );
+        let (harness, _) = harness(vec![child]);
+        let (options, mut updates) = open_options(ThreadId::new(), None, "sonnet");
+        let handle = harness.open_thread(options).await.unwrap();
+        assert_eq!(
+            updates.recv().await,
+            Some(ThreadUpdate::ContextWindowRestored {
+                model: model("sonnet"),
+                context_window: 1_000_000,
+            })
+        );
+
+        // The first turn is measured against it before its `result` reports one.
+        let mut stream = harness.subscribe(&handle);
+        harness
+            .start_turn(&handle, text("pong?"), overrides())
+            .await
+            .unwrap();
+        let windows = usage_windows(&until_completed(&mut stream).await);
+        assert_eq!(windows.first(), Some(&Some(1_000_000)));
+        harness.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_model_switch_asks_for_the_new_models_window() {
+        let (child, record) = scripted(
+            handshake_steps("sonnet"),
+            vec![
+                Step::OnStdin(control("get_context_usage"), vec![context_usage(1_000_000)]),
+                Step::OnStdin(control("set_model"), vec![Action::Respond(Value::Null)]),
+                Step::OnStdin(
+                    control("get_settings"),
+                    vec![Action::Respond(settings("opus"))],
+                ),
+                Step::OnStdin(control("get_context_usage"), vec![context_usage(500_000)]),
+                Step::OnStdin(user(), vec![text_turn()]),
+            ],
+        );
+        let (harness, _) = harness(vec![child]);
+        let (options, _updates) = open_options(ThreadId::new(), None, "sonnet");
+        let handle = harness.open_thread(options).await.unwrap();
+        let mut stream = harness.subscribe(&handle);
+        let opus = turn_overrides(PermissionPreset::AskFirst, Mode::Build, Some(model("opus")));
+        harness
+            .start_turn(&handle, text("one"), opus)
+            .await
+            .unwrap();
+        let windows = usage_windows(&until_completed(&mut stream).await);
+        // Never the previous model's window: the switch's answer precedes the turn's frames.
+        assert_eq!(windows.first(), Some(&Some(500_000)));
+        assert!(!windows.contains(&Some(1_000_000)), "{windows:?}");
+        assert_eq!(
+            subtypes_written(&record)[3..],
+            [
+                "get_context_usage",
+                "set_permission_mode",
+                "set_model",
+                "get_settings",
+                "get_context_usage"
+            ]
+        );
+        harness.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_switch_whose_effort_is_refused_still_asks_for_the_window() {
+        let (child, record) = scripted(
+            handshake_steps("sonnet"),
+            vec![
+                Step::OnStdin(control("get_context_usage"), vec![context_usage(1_000_000)]),
+                Step::OnStdin(control("set_model"), vec![Action::Respond(Value::Null)]),
+                Step::OnStdin(
+                    control("apply_flag_settings"),
+                    vec![Action::Respond(Value::Null)],
+                ),
+                Step::OnStdin(
+                    control("get_settings"),
+                    vec![Action::Respond(settings("haiku"))],
+                ),
+                Step::OnStdin(control("get_context_usage"), vec![context_usage(500_000)]),
+                Step::OnStdin(user(), vec![text_turn()]),
+            ],
+        );
+        let (harness, _) = harness(vec![child]);
+        let (options, _updates) = open_options(ThreadId::new(), None, "sonnet");
+        let handle = harness.open_thread(options).await.unwrap();
+        let mut stream = harness.subscribe(&handle);
+        // The CLI switches to haiku but keeps no effort: the turn fails after the switch.
+        let haiku_high = turn_overrides(
+            PermissionPreset::AskFirst,
+            Mode::Build,
+            Some(with_effort("haiku", "high")),
+        );
+        harness
+            .start_turn(&handle, text("one"), haiku_high)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            subtypes_written(&record).last().unwrap(),
+            "get_context_usage"
+        );
+
+        // The next turn has no switch to ask on, and still gets haiku's window.
+        harness
+            .start_turn(&handle, text("two"), overrides())
+            .await
+            .unwrap();
+        let windows = usage_windows(&until_completed(&mut stream).await);
+        assert_eq!(windows.first(), Some(&Some(500_000)));
+        harness.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn a_late_window_of_an_earlier_switch_is_ignored() {
+        let (child, _) = scripted(
+            handshake_steps("sonnet"),
+            vec![
+                Step::OnStdin(control("get_context_usage"), vec![context_usage(1_000_000)]),
+                // Turn one switches to opus; the CLI answers its window late.
+                Step::OnStdin(control("set_model"), vec![Action::Respond(Value::Null)]),
+                Step::OnStdin(
+                    control("get_settings"),
+                    vec![Action::Respond(settings("opus"))],
+                ),
+                Step::OnStdin(
+                    control("get_context_usage"),
+                    vec![Action::RespondAfter {
+                        delay: Duration::from_millis(200),
+                        payload: json!({"maxTokens": 700_000}),
+                    }],
+                ),
+                Step::OnStdin(user(), vec![text_turn()]),
+                // Turn two switches back to sonnet; the CLI refuses its window.
+                Step::OnStdin(control("set_model"), vec![Action::Respond(Value::Null)]),
+                Step::OnStdin(
+                    control("get_settings"),
+                    vec![Action::Respond(settings("sonnet"))],
+                ),
+                Step::OnStdin(
+                    control("get_context_usage"),
+                    vec![Action::RespondError("not now")],
+                ),
+                Step::OnStdin(user(), Vec::new()),
+            ],
+        );
+        let injector = child.injector();
+        let (harness, _) = harness(vec![child]);
+        let (options, _updates) = open_options(ThreadId::new(), None, "sonnet");
+        let handle = harness.open_thread(options).await.unwrap();
+        let mut stream = harness.subscribe(&handle);
+        let switch_to =
+            |name: &str| turn_overrides(PermissionPreset::AskFirst, Mode::Build, Some(model(name)));
+        harness
+            .start_turn(&handle, text("one"), switch_to("opus"))
+            .await
+            .unwrap();
+        until_completed(&mut stream).await;
+        harness
+            .start_turn(&handle, text("two"), switch_to("sonnet"))
+            .await
+            .unwrap();
+        // Opus's answer lands while sonnet's turn runs, before its frames.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for line in fixture_lines("text-turn") {
+            injector.emit(line);
+        }
+        let windows = usage_windows(&until_completed(&mut stream).await);
+        assert!(!windows.contains(&Some(700_000)), "{windows:?}");
+        assert!(!windows.contains(&Some(1_000_000)), "{windows:?}");
+        logs_assert(a_line_with(&[
+            "action=\"get_context_usage\"",
+            "model=opus",
+            "current_model=sonnet",
+            "no longer holds",
+        ]));
+        logs_assert(a_line_with(&[
+            "action=\"get_context_usage\"",
+            "not now",
+            "did not report the switched model's context window",
+        ]));
+        harness.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unusable_open_window_is_left_unknown() {
+        let (child, _) = scripted(
+            handshake_steps("sonnet"),
+            vec![Step::OnStdin(
+                control("get_context_usage"),
+                vec![Action::Respond(json!({"maxTokens": 0}))],
+            )],
+        );
+        let (harness, _) = harness(vec![child]);
+        let (options, mut updates) = open_options(ThreadId::new(), None, "sonnet");
+        harness.open_thread(options).await.unwrap();
+        harness.shutdown().await.unwrap();
+        assert_eq!(updates.recv().await, None);
+    }
+
     // ---- child exit ----------------------------------------------------------------------------
 
     #[tokio::test]
@@ -3515,7 +3740,7 @@ mod tests {
         harness.set_thread_name(&cold, "x").await.unwrap();
         let task = ThreadHandle::detached(ThreadId::new(), "task:toolu_1".into());
         harness.set_thread_name(&task, "x").await.unwrap();
-        assert_eq!(written(&record).len(), 4);
+        assert_eq!(written(&record).len(), 5);
         harness.shutdown().await.unwrap();
     }
 
@@ -3891,7 +4116,12 @@ mod tests {
         assert_eq!(launch_mode_of(&spawner.spawns()[0]), "bypassPermissions");
         assert_eq!(
             subtypes_written(&record),
-            ["initialize", "set_permission_mode", "get_settings"]
+            [
+                "initialize",
+                "set_permission_mode",
+                "get_settings",
+                "get_context_usage"
+            ]
         );
         assert_eq!(modes_written(&record), ["default"]);
         harness.shutdown().await.unwrap();
@@ -3906,15 +4136,10 @@ mod tests {
                 vec![Action::Respond(settings("sonnet"))],
             ),
         ]);
-        let shaken = handshake(
-            &mut child,
-            &ChildLogContext::default(),
-            false,
-            LaunchMode::Bypass,
-        )
-        .await
-        .ok()
-        .unwrap();
+        let shaken = handshake(&mut child, &ChildLogContext::default(), LaunchMode::Bypass)
+            .await
+            .ok()
+            .unwrap();
         assert_eq!(shaken.permission_mode.as_deref(), Some("default"));
 
         // A standard launch reports `default` too, once its explicit request succeeded.
@@ -3931,7 +4156,6 @@ mod tests {
         let shaken = handshake(
             &mut child,
             &ChildLogContext::default(),
-            false,
             LaunchMode::Standard,
         )
         .await
@@ -5772,12 +5996,13 @@ mod tests {
         turn.unwrap();
         assert!(renamed < Duration::from_secs(1), "{renamed:?}");
         assert_eq!(
-            subtypes_written(&record)[3..],
+            subtypes_written(&record)[4..],
             [
                 "set_permission_mode",
                 "set_model",
                 "rename_session",
-                "get_settings"
+                "get_settings",
+                "get_context_usage"
             ]
         );
         harness.shutdown().await.unwrap();
