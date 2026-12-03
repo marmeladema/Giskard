@@ -517,7 +517,9 @@ impl CodexMapper {
             }) => {
                 let thread = self.resolve_thread(thread_id, fallback_thread)?;
                 let turn = self.resolve_turn(thread, turn_id);
-                if let codex_codes::ThreadItem::FileChange { id, changes, .. } = item {
+                if let codex_codes::ThreadItemPayload::FileChange { id, changes, .. } =
+                    &item.payload
+                {
                     self.file_change_previews.insert(
                         NativeItemKey::new(thread, turn, NativeItemId::new(id.clone())),
                         map_file_changes(changes),
@@ -548,6 +550,7 @@ impl CodexMapper {
                 completed_at_ms,
                 thread_id,
                 turn_id,
+                ..
             }) => {
                 let thread = self.resolve_thread(thread_id, fallback_thread)?;
                 let turn = self.resolve_turn(thread, turn_id);
@@ -2537,26 +2540,26 @@ fn thread_item_id(item: &codex_codes::ThreadItem) -> String {
 }
 
 fn thread_item_id_ref(item: &codex_codes::ThreadItem) -> &str {
-    match item {
-        codex_codes::ThreadItem::UserMessage { id, .. }
-        | codex_codes::ThreadItem::HookPrompt { id, .. }
-        | codex_codes::ThreadItem::AgentMessage { id, .. }
-        | codex_codes::ThreadItem::Plan { id, .. }
-        | codex_codes::ThreadItem::Reasoning { id, .. }
-        | codex_codes::ThreadItem::CommandExecution { id, .. }
-        | codex_codes::ThreadItem::FileChange { id, .. }
-        | codex_codes::ThreadItem::McpToolCall { id, .. }
-        | codex_codes::ThreadItem::DynamicToolCall { id, .. }
-        | codex_codes::ThreadItem::CollabAgentToolCall { id, .. }
-        | codex_codes::ThreadItem::SubAgentActivity { id, .. }
-        | codex_codes::ThreadItem::WebSearch { id, .. }
-        | codex_codes::ThreadItem::ImageView { id, .. }
-        | codex_codes::ThreadItem::Sleep { id, .. }
-        | codex_codes::ThreadItem::ImageGeneration { id, .. }
-        | codex_codes::ThreadItem::EnteredReviewMode { id, .. }
-        | codex_codes::ThreadItem::ExitedReviewMode { id, .. }
-        | codex_codes::ThreadItem::ContextCompaction { id, .. }
-        | codex_codes::ThreadItem::FunctionCallOutput { id, .. } => id,
+    match &item.payload {
+        codex_codes::ThreadItemPayload::UserMessage { id, .. }
+        | codex_codes::ThreadItemPayload::HookPrompt { id, .. }
+        | codex_codes::ThreadItemPayload::AgentMessage { id, .. }
+        | codex_codes::ThreadItemPayload::Plan { id, .. }
+        | codex_codes::ThreadItemPayload::Reasoning { id, .. }
+        | codex_codes::ThreadItemPayload::CommandExecution { id, .. }
+        | codex_codes::ThreadItemPayload::FileChange { id, .. }
+        | codex_codes::ThreadItemPayload::McpToolCall { id, .. }
+        | codex_codes::ThreadItemPayload::DynamicToolCall { id, .. }
+        | codex_codes::ThreadItemPayload::CollabAgentToolCall { id, .. }
+        | codex_codes::ThreadItemPayload::SubAgentActivity { id, .. }
+        | codex_codes::ThreadItemPayload::WebSearch { id, .. }
+        | codex_codes::ThreadItemPayload::ImageView { id, .. }
+        | codex_codes::ThreadItemPayload::Sleep { id, .. }
+        | codex_codes::ThreadItemPayload::ImageGeneration { id, .. }
+        | codex_codes::ThreadItemPayload::EnteredReviewMode { id, .. }
+        | codex_codes::ThreadItemPayload::ExitedReviewMode { id, .. }
+        | codex_codes::ThreadItemPayload::ContextCompaction { id, .. }
+        | codex_codes::ThreadItemPayload::FunctionCallOutput { id, .. } => id,
     }
 }
 
@@ -2662,30 +2665,29 @@ fn map_thread_item_start(
     Option<CommandExecutionStart>,
     Option<ToolCallStart>,
 ) {
-    let kind = match item {
-        codex_codes::ThreadItem::UserMessage { .. } => ItemKind::UserMessage,
-        codex_codes::ThreadItem::AgentMessage { .. } | codex_codes::ThreadItem::Plan { .. } => {
-            ItemKind::AgentMessage
-        }
-        codex_codes::ThreadItem::Reasoning { .. } => ItemKind::Reasoning,
-        codex_codes::ThreadItem::CommandExecution { .. } => ItemKind::CommandExecution,
-        codex_codes::ThreadItem::FileChange { .. } => ItemKind::FileChange,
-        codex_codes::ThreadItem::McpToolCall { .. }
-        | codex_codes::ThreadItem::DynamicToolCall { .. }
-        | codex_codes::ThreadItem::CollabAgentToolCall { .. }
-        | codex_codes::ThreadItem::FunctionCallOutput { .. } => ItemKind::ToolCall,
-        codex_codes::ThreadItem::HookPrompt { .. }
-        | codex_codes::ThreadItem::SubAgentActivity { .. }
-        | codex_codes::ThreadItem::WebSearch { .. }
-        | codex_codes::ThreadItem::ImageView { .. }
-        | codex_codes::ThreadItem::Sleep { .. }
-        | codex_codes::ThreadItem::ImageGeneration { .. }
-        | codex_codes::ThreadItem::EnteredReviewMode { .. }
-        | codex_codes::ThreadItem::ExitedReviewMode { .. }
-        | codex_codes::ThreadItem::ContextCompaction { .. } => ItemKind::Activity,
+    let kind = match &item.payload {
+        codex_codes::ThreadItemPayload::UserMessage { .. } => ItemKind::UserMessage,
+        codex_codes::ThreadItemPayload::AgentMessage { .. }
+        | codex_codes::ThreadItemPayload::Plan { .. } => ItemKind::AgentMessage,
+        codex_codes::ThreadItemPayload::Reasoning { .. } => ItemKind::Reasoning,
+        codex_codes::ThreadItemPayload::CommandExecution { .. } => ItemKind::CommandExecution,
+        codex_codes::ThreadItemPayload::FileChange { .. } => ItemKind::FileChange,
+        codex_codes::ThreadItemPayload::McpToolCall { .. }
+        | codex_codes::ThreadItemPayload::DynamicToolCall { .. }
+        | codex_codes::ThreadItemPayload::CollabAgentToolCall { .. }
+        | codex_codes::ThreadItemPayload::FunctionCallOutput { .. } => ItemKind::ToolCall,
+        codex_codes::ThreadItemPayload::HookPrompt { .. }
+        | codex_codes::ThreadItemPayload::SubAgentActivity { .. }
+        | codex_codes::ThreadItemPayload::WebSearch { .. }
+        | codex_codes::ThreadItemPayload::ImageView { .. }
+        | codex_codes::ThreadItemPayload::Sleep { .. }
+        | codex_codes::ThreadItemPayload::ImageGeneration { .. }
+        | codex_codes::ThreadItemPayload::EnteredReviewMode { .. }
+        | codex_codes::ThreadItemPayload::ExitedReviewMode { .. }
+        | codex_codes::ThreadItemPayload::ContextCompaction { .. } => ItemKind::Activity,
     };
-    let command = match item {
-        codex_codes::ThreadItem::CommandExecution {
+    let command = match &item.payload {
+        codex_codes::ThreadItemPayload::CommandExecution {
             command,
             command_actions,
             cwd,
@@ -2703,8 +2705,8 @@ fn map_thread_item_start(
         _ => None,
     };
     let started_at_ms = (started_at_ms > 0).then_some(started_at_ms);
-    let tool = match item {
-        codex_codes::ThreadItem::McpToolCall {
+    let tool = match &item.payload {
+        codex_codes::ThreadItemPayload::McpToolCall {
             server,
             tool,
             arguments,
@@ -2720,7 +2722,7 @@ fn map_thread_item_start(
             subagent: None,
             started_at_ms,
         }),
-        codex_codes::ThreadItem::DynamicToolCall {
+        codex_codes::ThreadItemPayload::DynamicToolCall {
             tool,
             arguments,
             status,
@@ -2736,7 +2738,7 @@ fn map_thread_item_start(
             subagent: None,
             started_at_ms,
         }),
-        codex_codes::ThreadItem::CollabAgentToolCall {
+        codex_codes::ThreadItemPayload::CollabAgentToolCall {
             tool,
             status,
             prompt,
@@ -2794,8 +2796,8 @@ fn map_thread_item_complete(
     harness_item_id: String,
     completed_at_ms: i64,
 ) -> Item {
-    let payload = match item {
-        codex_codes::ThreadItem::UserMessage {
+    let payload = match &item.payload {
+        codex_codes::ThreadItemPayload::UserMessage {
             content, client_id, ..
         } => {
             let text = content
@@ -2812,13 +2814,13 @@ fn map_thread_item_complete(
                 failure: None,
             }
         }
-        codex_codes::ThreadItem::AgentMessage { text, .. } => {
+        codex_codes::ThreadItemPayload::AgentMessage { text, .. } => {
             ItemPayload::AgentMessage { text: text.clone() }
         }
-        codex_codes::ThreadItem::Plan { text, .. } => {
+        codex_codes::ThreadItemPayload::Plan { text, .. } => {
             ItemPayload::AgentMessage { text: text.clone() }
         }
-        codex_codes::ThreadItem::Reasoning {
+        codex_codes::ThreadItemPayload::Reasoning {
             content, summary, ..
         } => {
             let text = summary
@@ -2828,7 +2830,7 @@ fn map_thread_item_complete(
                 .unwrap_or_default();
             ItemPayload::Reasoning { text }
         }
-        codex_codes::ThreadItem::CommandExecution {
+        codex_codes::ThreadItemPayload::CommandExecution {
             command,
             command_actions,
             cwd,
@@ -2855,7 +2857,7 @@ fn map_thread_item_complete(
                 duration_ms: *duration_ms,
             }
         }
-        codex_codes::ThreadItem::FileChange {
+        codex_codes::ThreadItemPayload::FileChange {
             changes, status, ..
         } => {
             let changes = map_file_changes(changes);
@@ -2870,7 +2872,7 @@ fn map_thread_item_complete(
                 status: Some(enum_string(status)),
             }
         }
-        codex_codes::ThreadItem::McpToolCall {
+        codex_codes::ThreadItemPayload::McpToolCall {
             server,
             tool,
             arguments,
@@ -2889,7 +2891,7 @@ fn map_thread_item_complete(
             subagent: None,
             error: error.as_ref().map(|e| e.message.clone()),
         },
-        codex_codes::ThreadItem::DynamicToolCall {
+        codex_codes::ThreadItemPayload::DynamicToolCall {
             tool,
             arguments,
             content_items,
@@ -2911,7 +2913,7 @@ fn map_thread_item_complete(
             subagent: None,
             error: None,
         },
-        codex_codes::ThreadItem::CollabAgentToolCall {
+        codex_codes::ThreadItemPayload::CollabAgentToolCall {
             tool,
             status,
             prompt,
@@ -2938,7 +2940,7 @@ fn map_thread_item_complete(
             ),
             error: None,
         },
-        codex_codes::ThreadItem::HookPrompt { fragments, .. } => ItemPayload::Activity {
+        codex_codes::ThreadItemPayload::HookPrompt { fragments, .. } => ItemPayload::Activity {
             title: "Hook prompt".into(),
             detail: Some(
                 fragments
@@ -2950,7 +2952,7 @@ fn map_thread_item_complete(
             metadata: json_value(fragments),
             subagent: None,
         },
-        codex_codes::ThreadItem::SubAgentActivity {
+        codex_codes::ThreadItemPayload::SubAgentActivity {
             agent_path,
             agent_thread_id,
             kind,
@@ -2970,25 +2972,25 @@ fn map_thread_item_complete(
                 message: None,
             }),
         },
-        codex_codes::ThreadItem::WebSearch { query, action, .. } => ItemPayload::Activity {
+        codex_codes::ThreadItemPayload::WebSearch { query, action, .. } => ItemPayload::Activity {
             title: "Web search".into(),
             detail: Some(query.clone()),
             metadata: action.as_ref().and_then(json_value),
             subagent: None,
         },
-        codex_codes::ThreadItem::ImageView { path, .. } => ItemPayload::Activity {
+        codex_codes::ThreadItemPayload::ImageView { path, .. } => ItemPayload::Activity {
             title: "Image viewed".into(),
             detail: Some(path.0.clone()),
             metadata: json_value(item),
             subagent: None,
         },
-        codex_codes::ThreadItem::Sleep { duration_ms, .. } => ItemPayload::Activity {
+        codex_codes::ThreadItemPayload::Sleep { duration_ms, .. } => ItemPayload::Activity {
             title: "Sleep".into(),
             detail: Some(format!("{duration_ms} ms")),
             metadata: json_value(item),
             subagent: None,
         },
-        codex_codes::ThreadItem::ImageGeneration {
+        codex_codes::ThreadItemPayload::ImageGeneration {
             status,
             image,
             revised_prompt,
@@ -3025,25 +3027,25 @@ fn map_thread_item_complete(
             metadata: json_value(item),
             subagent: None,
         },
-        codex_codes::ThreadItem::EnteredReviewMode { review, .. } => ItemPayload::Activity {
+        codex_codes::ThreadItemPayload::EnteredReviewMode { review, .. } => ItemPayload::Activity {
             title: "Entered review mode".into(),
             detail: Some(review.clone()),
             metadata: None,
             subagent: None,
         },
-        codex_codes::ThreadItem::ExitedReviewMode { review, .. } => ItemPayload::Activity {
+        codex_codes::ThreadItemPayload::ExitedReviewMode { review, .. } => ItemPayload::Activity {
             title: "Exited review mode".into(),
             detail: Some(review.clone()),
             metadata: None,
             subagent: None,
         },
-        codex_codes::ThreadItem::ContextCompaction { .. } => ItemPayload::Activity {
+        codex_codes::ThreadItemPayload::ContextCompaction { .. } => ItemPayload::Activity {
             title: "Context compacted".into(),
             detail: None,
             metadata: None,
             subagent: None,
         },
-        codex_codes::ThreadItem::FunctionCallOutput {
+        codex_codes::ThreadItemPayload::FunctionCallOutput {
             name,
             namespace,
             output,
@@ -6553,8 +6555,8 @@ mod tests {
         }"#;
         let envelope: ItemStartedEnvelope = serde_json::from_str(raw).unwrap();
         assert_eq!(envelope.method, "item/started");
-        match envelope.params.item {
-            codex_codes::ThreadItem::SubAgentActivity { id, kind, .. } => {
+        match envelope.params.item.payload {
+            codex_codes::ThreadItemPayload::SubAgentActivity { id, kind, .. } => {
                 assert_eq!(id, "subagent-completed-child-native");
                 assert_eq!(kind, codex_codes::SubAgentActivityKind::Completed);
             }

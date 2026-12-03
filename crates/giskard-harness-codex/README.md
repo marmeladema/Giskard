@@ -650,17 +650,30 @@ configured `codex_path`, and reports through the `log` crate, which Giskard does
 notifications and requests — but it is the first thing to check when Codex behavior looks
 truncated.
 
-The adapter is pinned to `codex-codes` 0.163.4, tested against Codex CLI 0.163.0. Giskard uses the
+The adapter is pinned to `codex-codes` 0.169.19, tested against Codex CLI 0.173.0. Giskard uses the
 explicit inline image-reference shape for attachments. A generated image's detail names its inline
 result or its stored file reference, plus any local input images it read, and a sub-agent activity
-names the model and reasoning effort Codex resolved for it. Giskard does not yet expose the
-release's thread-attachment, plugin-selection, MCP App UI, MCP capability, model access-program,
-or plugin-onboarding metadata, nor its message phases, turn lineage, or `feedback/save` bundle.
+names the model and reasoning effort Codex resolved for it. Since 0.164.3 a `ThreadItem` wraps its
+type-tagged body in `payload` (`ThreadItemPayload`) beside optional `startedAtMs`/`completedAtMs`;
+the adapter matches on the payload and keeps taking its times from the `item/started` and
+`item/completed` notifications, which always carry them. Error classifications the release added
+(`modelNotFound`, `policyCapacityUnavailable`, the scoped spend-limit codes, `inferenceHookDenied`,
+`bioPolicy`) reach the error message by their wire tag, as every other classification does.
+`initialize` leaves `requiredHumanApproval` unset, so Codex never sends `humanCommand` approvals,
+whose decision set is narrower than the one Giskard offers.
+
+Giskard does not yet expose the release's thread-attachment, plugin-selection, MCP App UI, MCP
+capability, MCP environment scope, model access-program, or plugin-onboarding metadata, nor its
+message phases, answer moderation, turn lineage, `feedback/save` bundle, or completion
+`contentTokenCount`. `model/list` is still sent without `modelProvider`, and the structured
+`ModelProviderError` a failed `thread/resume` can carry in JSON-RPC `error.data` is dropped by the
+transport, which reports the error's code and message only.
 The crate's cancellation-safe `AsyncClient` framing does not replace Giskard's transport, whose
 retained inbox, frame limit, continuous reader, request correlation, and shutdown behavior are
 part of the adapter's ownership contract. Effective `[model_providers]` also remains a narrow local
-projection because the new typed provider fields describe managed `ConfigRequirements`, not the
-effective `Config` table returned by `config/read`.
+projection: `config/read`'s typed `Config` still leaves that table in `additional`, and the newer
+`modelProvider/list` summary omits what Giskard's own discovery needs (command auth, discovery
+headers).
 
 ## Resume model verification
 

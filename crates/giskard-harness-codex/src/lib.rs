@@ -914,6 +914,7 @@ fn build_initialize_params() -> codex_codes::InitializeParams {
             mcp_server_openai_form_elicitation: None,
             opt_out_notification_methods: None,
             request_attestation: None,
+            required_human_approval: None,
         }),
     }
 }
@@ -2582,8 +2583,10 @@ async fn handle_list_mcp_servers(
 
     loop {
         let params = codex_codes::ListMcpServerStatusParams {
+            connector_id: None,
             cursor: cursor.clone(),
             detail: Some(codex_codes::McpServerStatusDetail::Full),
+            environment_id: None,
             limit: None,
             server_name: None,
             thread_id: None,
@@ -2714,6 +2717,7 @@ async fn handle_list_models(
             // Default (false): only models Codex shows in its own picker.
             include_hidden: None,
             limit: None,
+            model_provider: None,
         };
         let page: codex_codes::ModelListResponse = codex_request(
             client,
@@ -2796,6 +2800,7 @@ async fn handle_start_mcp_oauth_login(
         // Dynamic client registration details are supplied by Codex's own config; Giskard does not
         // register an OAuth client on the server's behalf.
         client_registration: None,
+        environment_id: None,
         name: name.to_owned(),
         scopes: None,
         thread_id: None,
@@ -6478,6 +6483,7 @@ mod tests {
 
         let mapped = map_mcp_server_status(codex_codes::McpServerStatus {
             auth_status: codex_codes::McpAuthStatus::NotLoggedIn,
+            environment_id: None,
             http_origin: None,
             runtime_status: None,
             server_capabilities: None,
