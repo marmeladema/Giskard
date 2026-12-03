@@ -4365,6 +4365,11 @@ alongside raw token counts. Off by default; raw token counts are the primary met
   raw HTML in the source is escaped to inert text (never passed through), link URLs are restricted
   to `http`/`https`/`mailto`, and images are not fetched. Path detection runs in the same pass over
   prose text runs (not inside code), emitting the same `.path-link` controls the overlay wires up.
+  The same pass also links bare `http://` and `https://` URLs (GFM extended autolinks, which
+  `pulldown-cmark` lacks; the scheme-less `www.` form is not linked), trimming trailing sentence
+  punctuation and unbalanced closing brackets; paths are only detected between URLs. Text inside a
+  Markdown link that renders as an `<a>` is neither path- nor URL-linkified, so links never nest;
+  the text of a link whose target is refused (a relative path, say) is linkified as ordinary prose.
   Fenced code blocks are syntax-highlighted server-side with `syntect` when their fence language is
   recognized, and every code block is rendered with a compact header showing the resolved language
   label (for example `Rust` or `JSON`; unknown fence labels are shown as provided after

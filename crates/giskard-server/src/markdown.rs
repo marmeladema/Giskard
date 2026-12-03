@@ -16,14 +16,20 @@
 //! - link/image URLs are checked against a scheme allowlist (`http`/`https`/`mailto`); anything
 //!   else renders as plain text with no `href`;
 //! - detected workspace paths become `<button class="path-link">` elements — the same affordance
-//!   the client already wires up — instead of navigable links.
+//!   the client already wires up — instead of navigable links;
+//! - bare `http://` and `https://` URLs in prose become links (GFM's "extended autolinks", which
+//!   `pulldown-cmark` does not implement; its `www.` form is deliberately left out). Text inside a
+//!   Markdown link that renders as an `<a>` is never linkified again, so links and buttons never
+//!   nest.
 //!
 //! Rendering never interprets Markdown inside code spans or fenced code blocks (no linkify, no
 //! emphasis): code is shown verbatim.
 
 use std::path::Path;
+use std::sync::LazyLock;
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TextMergeStream};
+use regex::Regex;
 
 use crate::highlight::highlight_snippet;
 use crate::linkify::linkify_text;
@@ -33,7 +39,10 @@ use crate::linkify::linkify_text;
 pub fn render_markdown(text: &str, workspace_root: &Path) -> String {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let parser = Parser::new_ext(text, options);
+    // The parser may hand one prose run over as several adjacent `Text` events (it splits at
+    // characters that could open emphasis, such as `_`); merging them keeps a URL or path in one
+    // piece for detection.
+    let parser = TextMergeStream::new(Parser::new_ext(text, options));
 
     let mut out = String::with_capacity(text.len() + text.len() / 2);
     // One frame per open tag; every `Event::End` pops exactly one. Keeping the close string on the
@@ -41,6 +50,8 @@ pub fn render_markdown(text: &str, workspace_root: &Path) -> String {
     // output stays balanced regardless of which tags we special-case.
     let mut stack: Vec<Frame> = Vec::new();
     let mut in_table_head = false;
+    // Number of open Markdown links: their text is already a link, so it is escaped, not linkified.
+    let mut link_depth = 0usize;
     let mut code_block: Option<ActiveCodeBlock> = None;
 
     for event in parser {
@@ -54,6 +65,9 @@ pub fn render_markdown(text: &str, workspace_root: &Path) -> String {
                 if frame.opens_table_head {
                     in_table_head = true;
                 }
+                if frame.is_link {
+                    link_depth += 1;
+                }
                 stack.push(frame);
             }
             Event::End(_) => {
@@ -66,11 +80,16 @@ pub fn render_markdown(text: &str, workspace_root: &Path) -> String {
                     if frame.closes_table_head {
                         in_table_head = false;
                     }
+                    if frame.is_link {
+                        link_depth -= 1;
+                    }
                 }
             }
             Event::Text(t) => {
                 if let Some(block) = &mut code_block {
                     block.source.push_str(&t);
+                } else if link_depth > 0 {
+                    push_escaped(&mut out, &t);
                 } else {
                     push_linkified(&mut out, &t, workspace_root);
                 }
@@ -141,6 +160,8 @@ struct Frame {
     close: String,
     opens_table_head: bool,
     closes_table_head: bool,
+    /// Opened by a Markdown link that emitted an `<a>`, whose text must not be linkified again.
+    is_link: bool,
 }
 
 impl Frame {
@@ -149,6 +170,14 @@ impl Frame {
             close: close.into(),
             opens_table_head: false,
             closes_table_head: false,
+            is_link: false,
+        }
+    }
+
+    fn link(close: impl Into<String>) -> Self {
+        Self {
+            is_link: true,
+            ..Self::new(close)
         }
     }
 }
@@ -202,13 +231,16 @@ fn open_tag(out: &mut String, tag: Tag, in_table_head: bool) -> Frame {
                     "<a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">",
                     escape_attr(&href)
                 ));
-                Frame::new("</a>")
+                Frame::link("</a>")
             }
-            // Disallowed scheme: render the link text as plain inline content.
+            // Disallowed scheme (including relative targets such as `[src/lib.rs](src/lib.rs)`):
+            // render the link text as plain inline content. No `<a>` is emitted, so the text is
+            // linkified like any other prose and can still become a path button.
             None => Frame::new(""),
         },
         // Images are not fetched (they would defeat the point of rendering server-side and open a
-        // request-forgery surface); render the alt text inline instead.
+        // request-forgery surface); render the alt text inline instead, linkified as prose unless
+        // an enclosing link already suppresses that.
         Tag::Image { .. } => Frame::new(""),
         Tag::Table(_) => {
             out.push_str("<table>");
@@ -314,8 +346,81 @@ fn safe_href(url: &str) -> Option<String> {
     }
 }
 
-/// Escape a text run and wrap any resolved workspace paths in `.path-link` buttons.
+/// Bare URL candidates (GFM extended autolinks, minus the `www.` form): `http://` or `https://` at
+/// the start of a run or after whitespace or an opening delimiter, then everything up to whitespace
+/// or `<`.
+/// Trailing punctuation is trimmed afterwards by [`trim_url`].
+static URL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:^|[\s(\[{'"*_~])(https?://[A-Za-z0-9][^\s<]*)"#)
+        .expect("hard-coded URL autolink regex must compile")
+});
+
+/// Drop trailing characters that end the sentence rather than the URL: punctuation and quotes,
+/// and a closing bracket with no matching opener inside the URL (`(see https://x.y/a_(b))`).
+fn trim_url(mut url: &str) -> &str {
+    // Closers minus openers for `()`, `[]` and `{}`, counted once and updated as characters are
+    // trimmed, so a long run of closing brackets costs linear rather than quadratic time.
+    let mut excess = [0isize; 3];
+    for c in url.chars() {
+        match c {
+            ')' => excess[0] += 1,
+            '(' => excess[0] -= 1,
+            ']' => excess[1] += 1,
+            '[' => excess[1] -= 1,
+            '}' => excess[2] += 1,
+            '{' => excess[2] -= 1,
+            _ => {}
+        }
+    }
+    while let Some(last) = url.chars().next_back() {
+        let trim = match last {
+            '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'' | '"' => true,
+            ')' | ']' | '}' => {
+                let slot = &mut excess[match last {
+                    ')' => 0,
+                    ']' => 1,
+                    _ => 2,
+                }];
+                let unbalanced = *slot > 0;
+                if unbalanced {
+                    *slot -= 1;
+                }
+                unbalanced
+            }
+            _ => false,
+        };
+        if !trim {
+            break;
+        }
+        url = &url[..url.len() - last.len_utf8()];
+    }
+    url
+}
+
+/// Escape a prose run, turning bare URLs into links and resolved workspace paths into
+/// `.path-link` buttons. Paths are only looked for between URLs, so no part of a URL becomes one.
 fn push_linkified(out: &mut String, text: &str, workspace_root: &Path) {
+    let mut pos = 0;
+    for captures in URL_PATTERN.captures_iter(text) {
+        let Some(mat) = captures.get(1) else {
+            continue;
+        };
+        // The pattern guarantees a host character after the scheme, which trimming never removes.
+        let url = trim_url(mat.as_str());
+        push_paths(out, &text[pos..mat.start()], workspace_root);
+        out.push_str(&format!(
+            "<a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">",
+            escape_attr(url)
+        ));
+        push_escaped(out, url);
+        out.push_str("</a>");
+        pos = mat.start() + url.len();
+    }
+    push_paths(out, &text[pos..], workspace_root);
+}
+
+/// Escape a text run and wrap any resolved workspace paths in `.path-link` buttons.
+fn push_paths(out: &mut String, text: &str, workspace_root: &Path) {
     let spans = linkify_text(text, workspace_root);
     let mut pos = 0;
     for span in spans {
@@ -466,6 +571,123 @@ mod tests {
         let tasks = render("- [x] done\n- [ ] todo\n");
         assert!(tasks.contains("<input type=\"checkbox\" checked disabled>"));
         assert!(tasks.contains("<input type=\"checkbox\" disabled>"));
+    }
+
+    fn link(href: &str, text: &str) -> String {
+        format!("<a href=\"{href}\" target=\"_blank\" rel=\"noopener noreferrer\">{text}</a>")
+    }
+
+    #[test]
+    fn bare_urls_become_links() {
+        let html = render("see https://example.com/a?b=1&c=2 and http://x.org now");
+        assert_eq!(
+            html,
+            format!(
+                "<p>see {} and {} now</p>",
+                link(
+                    "https://example.com/a?b=1&amp;c=2",
+                    "https://example.com/a?b=1&amp;c=2"
+                ),
+                link("http://x.org", "http://x.org"),
+            )
+        );
+    }
+
+    #[test]
+    fn relative_markdown_link_text_still_becomes_a_path_button() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+
+        let html = render_markdown("[src/lib.rs](src/lib.rs) ![see src/lib.rs](x.png)", &root);
+        assert_eq!(html.matches("class=\"path-link\"").count(), 2);
+        assert!(!html.contains("<a "));
+    }
+
+    #[test]
+    fn long_run_of_closing_brackets_is_trimmed() {
+        let text = format!("https://x.org/a(b){}", ")".repeat(100_000));
+        let html = render(&text);
+        assert!(html.contains(&link("https://x.org/a(b)", "https://x.org/a(b)")));
+    }
+
+    #[test]
+    fn www_without_scheme_is_not_linked() {
+        assert_eq!(
+            render("Go to www.example.com."),
+            "<p>Go to www.example.com.</p>"
+        );
+    }
+
+    #[test]
+    fn url_trailing_punctuation_and_unbalanced_brackets_are_trimmed() {
+        let html =
+            render("(see https://en.wikipedia.org/wiki/Rust_(language)), or \"https://x.org/a\"!");
+        assert!(html.contains(&format!(
+            "(see {}),",
+            link(
+                "https://en.wikipedia.org/wiki/Rust_(language)",
+                "https://en.wikipedia.org/wiki/Rust_(language)"
+            )
+        )));
+        assert!(html.contains(&format!(
+            "&quot;{}&quot;!",
+            link("https://x.org/a", "https://x.org/a")
+        )));
+    }
+
+    #[test]
+    fn url_with_underscores_stays_one_link() {
+        let html = render("https://example.com/foo_bar_baz/x_y");
+        assert_eq!(
+            html,
+            format!(
+                "<p>{}</p>",
+                link(
+                    "https://example.com/foo_bar_baz/x_y",
+                    "https://example.com/foo_bar_baz/x_y"
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn urls_are_not_linkified_in_code_or_existing_links() {
+        let html = render("`https://a.org` [https://b.org](https://c.org) <https://d.org>");
+        assert!(html.contains("<code>https://a.org</code>"));
+        assert!(html.contains(&link("https://c.org", "https://b.org")));
+        assert!(html.contains(&link("https://d.org", "https://d.org")));
+        assert_eq!(html.matches("<a ").count(), 2);
+    }
+
+    #[test]
+    fn non_urls_are_left_alone() {
+        assert_eq!(
+            render("https:// and www. and xhttps://a.org"),
+            "<p>https:// and www. and xhttps://a.org</p>"
+        );
+        let html = render("[click](javascript:alert(1)) https://x.org");
+        assert_eq!(html.matches("href").count(), 1);
+    }
+
+    #[test]
+    fn paths_link_beside_urls_but_not_inside_them_or_inside_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+
+        let html = render_markdown(
+            "https://example.com/src/lib.rs src/lib.rs [src/lib.rs](https://e.org)",
+            &root,
+        );
+        assert_eq!(html.matches("class=\"path-link\"").count(), 1);
+        assert!(html.contains(&link(
+            "https://example.com/src/lib.rs",
+            "https://example.com/src/lib.rs"
+        )));
+        assert!(html.contains(&link("https://e.org", "src/lib.rs")));
     }
 
     #[test]
