@@ -1110,13 +1110,21 @@ impl ClaudeMapper {
         );
     }
 
-    /// Seed the session's context window before any `result` reported one: a resumed thread's
-    /// `get_context_usage.maxTokens`. An `autocompact_state` window and a later
-    /// `result.modelUsage` window still take precedence.
+    /// Seed the session's context window before any `result` reported one: the
+    /// `get_context_usage.maxTokens` the CLI answered at open or after a model switch. An
+    /// `autocompact_state` window and a later `result.modelUsage` window still take precedence.
     pub fn note_context_window(&mut self, window: u32) {
         if self.session.model_usage_window.is_none() {
             self.session.model_usage_window = Some(window);
         }
+    }
+
+    /// The CLI switched models: every window known so far was the previous model's. Until the
+    /// switch's `get_context_usage` or the next `result` reports one, the window is unknown, never
+    /// the old model's.
+    pub fn forget_context_window(&mut self) {
+        self.session.effective_window = None;
+        self.session.model_usage_window = None;
     }
 
     /// Parse and map one stdout line. A line that is not a frame is logged and yields nothing.
