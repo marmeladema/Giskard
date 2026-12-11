@@ -434,6 +434,16 @@ impl RegistryShared {
         self.threads.lock().await.threads.get(&thread_id).cloned()
     }
 
+    async fn thread_authorities(&self) -> Vec<Arc<ThreadAuthority>> {
+        self.threads
+            .lock()
+            .await
+            .threads
+            .values()
+            .cloned()
+            .collect()
+    }
+
     async fn intern_thread_authority(
         &self,
         thread_id: ThreadId,
@@ -1617,6 +1627,20 @@ impl HarnessRegistry {
             .lock()
             .await
             .is_shutting_down()
+    }
+
+    /// Threads that may be writing to their workspace right now (see
+    /// `ThreadRuntimeSupport::is_busy`). Only a published authority can be busy, so threads never
+    /// opened since startup are not visited.
+    pub(crate) async fn busy_thread_ids(&self) -> HashSet<ThreadId> {
+        let runtime = &self.shared.services.runtime;
+        self.shared
+            .thread_authorities()
+            .await
+            .into_iter()
+            .filter(|authority| runtime.is_busy(authority))
+            .map(|authority| authority.thread_id())
+            .collect()
     }
 
     pub async fn thread_has_active_turn(&self, thread_id: ThreadId) -> bool {
@@ -4798,6 +4822,55 @@ mod tests {
                 .contains_key(&thread_id)
         );
         drop(owner_guard);
+    }
+
+    /// The workspace size monitor reads which threads are busy; only published authorities with a
+    /// running turn (or command) are.
+    #[tokio::test]
+    async fn busy_thread_ids_lists_threads_with_a_running_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(PersistStore::new(tmp.path().to_path_buf()));
+        let registry = super::HarnessRegistry::new(
+            Arc::new(UnusedHarnessFactory),
+            Arc::new(Hub::new()),
+            store.clone(),
+            ledger::spawn(store),
+        );
+        let [working, idle] = std::array::from_fn(|_| ThreadId::new());
+        let project_id = ProjectId::new();
+        let mut authorities = Vec::new();
+        for thread_id in [working, idle] {
+            authorities.push(
+                registry
+                    .shared
+                    .intern_thread_authority(thread_id, project_id)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(registry.busy_thread_ids().await.is_empty());
+
+        let mut lease = registry
+            .shared
+            .services
+            .runtime
+            .reserve_turn(
+                &authorities[0],
+                super::TurnReservation {
+                    project_id,
+                    harness_thread_id: "native".into(),
+                    mode: TurnMode::Known(Mode::Build),
+                    model: TurnModel::Unknown,
+                    context_kind: "user",
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.busy_thread_ids().await,
+            std::collections::HashSet::from([working])
+        );
+        let _ = lease.release();
+        assert!(registry.busy_thread_ids().await.is_empty());
     }
 
     #[tokio::test]

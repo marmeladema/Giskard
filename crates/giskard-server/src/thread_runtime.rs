@@ -816,6 +816,20 @@ impl ThreadRuntimeSupport {
         entry.tasks.has_running_for_turn(thread_id, turn_id)
     }
 
+    /// Whether the thread may be writing to its workspace right now: an admitted turn that is
+    /// running, or a command still running, which can outlive its turn. A turn blocked on
+    /// persistence is not counted: its owner is kept until detach or restart, and the agent is no
+    /// longer working.
+    pub(crate) fn is_busy(&self, authority: &Arc<ThreadAuthority>) -> bool {
+        let thread_id = authority.thread_id();
+        let Some(entry) = self.existing_entry(authority) else {
+            return false;
+        };
+        let entry = lock_unpoison(&entry, "thread runtime entry");
+        matches!(entry.gate.turn_state(), RuntimeTurnState::Active { .. })
+            || entry.tasks.has_running_for_thread(thread_id)
+    }
+
     pub(crate) fn has_running_for_thread(&self, authority: &Arc<ThreadAuthority>) -> bool {
         let thread_id = authority.thread_id();
         let Some(entry) = self.existing_entry(authority) else {
@@ -2856,6 +2870,123 @@ mod tests {
             .unwrap();
         let _ = compaction.acknowledge_turn(TurnId::new());
         assert_eq!(runtime.steerable_turn_id(&authority), None);
+    }
+
+    /// What the workspace size monitor counts as busy: a running turn, or a command that outlived
+    /// its turn. A turn blocked on persistence keeps its owner until detach, but nothing runs.
+    #[tokio::test]
+    async fn busy_means_a_running_turn_or_command_but_not_a_turn_blocked_on_persistence() {
+        use giskard_core::item::{CommandExecutionStart, ItemKind, ItemStart};
+        let runtime = ThreadRuntimeSupport::new();
+        let thread_id = ThreadId::new();
+        let authority = test_authority(thread_id);
+        let reservation = || TurnReservation {
+            project_id: ProjectId::new(),
+            harness_thread_id: "native".into(),
+            mode: TurnMode::Known(Mode::Build),
+            model: TurnModel::Unknown,
+            context_kind: "user",
+        };
+        let status = |kind| TurnStatus {
+            kind,
+            message: None,
+        };
+        assert!(!runtime.is_busy(&authority));
+
+        let mut lease = runtime.reserve_turn(&authority, reservation()).unwrap();
+        assert!(runtime.is_busy(&authority));
+        let turn_id = TurnId::new();
+        let _ = lease.acknowledge_turn(turn_id);
+        let command = ItemId::new();
+        runtime.apply_event(
+            &authority,
+            &AgentEvent::ItemStarted {
+                thread: thread_id,
+                turn: turn_id,
+                item: ItemStart {
+                    id: command,
+                    harness_item_id: "build".into(),
+                    kind: ItemKind::CommandExecution,
+                    command: Some(CommandExecutionStart {
+                        description: None,
+                        command: "cargo build".into(),
+                        cwd: "/tmp".into(),
+                        status: Some("in_progress".into()),
+                        process_id: Some("proc_1".into()),
+                        started_at_ms: None,
+                    }),
+                    tool: None,
+                },
+            },
+            false,
+        );
+        runtime.apply_event(
+            &authority,
+            &AgentEvent::TurnCompleted {
+                thread: thread_id,
+                turn: turn_id,
+                usage: Default::default(),
+                status: status(TurnStatusKind::Interrupted),
+            },
+            false,
+        );
+        let _ = lease.release();
+        assert!(runtime.is_busy(&authority), "the command outlives its turn");
+        runtime.apply_event(
+            &authority,
+            &AgentEvent::ItemCompleted {
+                thread: thread_id,
+                turn: turn_id,
+                item: Item {
+                    id: command,
+                    harness_item_id: "build".into(),
+                    payload: ItemPayload::CommandExecution {
+                        description: None,
+                        command: "cargo build".into(),
+                        cwd: "/tmp".into(),
+                        output: String::new(),
+                        output_truncated: false,
+                        output_original_bytes: None,
+                        output_original_lines: None,
+                        exit_code: Some(0),
+                        status: Some("completed".into()),
+                        process_id: Some("proc_1".into()),
+                        duration_ms: None,
+                    },
+                    created_at: Utc::now(),
+                },
+            },
+            false,
+        );
+        assert!(!runtime.is_busy(&authority));
+
+        let mut lease = runtime.reserve_turn(&authority, reservation()).unwrap();
+        let turn = Turn {
+            id: TurnId::new(),
+            user_input: UserInput::text("blocked"),
+            items: Vec::new(),
+            model: TurnModel::Unknown,
+            mode: TurnMode::Known(Mode::Build),
+            status: status(TurnStatusKind::Completed),
+            usage: Default::default(),
+            diffs: Vec::new(),
+            started_at: Utc::now(),
+            completed_at: Some(Utc::now()),
+            skipped_records: 0,
+        };
+        let _ = lease.acknowledge_turn(turn.id);
+        let completion = AgentEvent::TurnCompleted {
+            thread: thread_id,
+            turn: turn.id,
+            usage: turn.usage,
+            status: turn.status.clone(),
+        };
+        lease.retain_after_persistence_failure(&completion, turn, "disk full".into());
+        assert!(matches!(
+            runtime.current_overview().threads[0].turn_state,
+            RuntimeTurnState::PersistenceBlocked { .. }
+        ));
+        assert!(!runtime.is_busy(&authority));
     }
 
     #[tokio::test]

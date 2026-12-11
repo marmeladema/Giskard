@@ -104,6 +104,10 @@ impl std::error::Error for WalkError {
 /// Tests also use it as a hook to change the tree mid-walk.
 pub trait Pacer {
     fn checkpoint(&mut self) -> Duration;
+    /// A walk starts: the time from here counts as work again.
+    fn resume(&mut self) {}
+    /// A walk ended: the time until the next [`Pacer::resume`] is idle, not work.
+    fn suspend(&mut self) {}
 }
 
 /// Never rests. For callers that must not be slowed down, such as tests.
@@ -119,32 +123,51 @@ impl Pacer for NoPacing {
 /// wall time. This is the limiter that works on every disk, since an I/O priority class is ignored
 /// by the `none` scheduler that NVMe and many virtio disks use (plan §4.4).
 ///
-/// The slice's clock runs from construction and across walks: a pacer shared by consecutive walks
-/// (one per lane) paces a run of small roots too, where one per walk would never reach a full
-/// slice. Work between two checkpoints is not interrupted, so one slow call can exceed a slice.
+/// The slice fills across walks: a pacer shared by consecutive walks (one per lane) paces a run of
+/// small roots too, where one per walk would never reach a full slice. Only working time fills it:
+/// the time between [`Pacer::suspend`] and [`Pacer::resume`], when the lane is idle, does not count,
+/// or the first walk after an idle lane would rest as long as the lane was idle. A new pacer is
+/// working. Work between two checkpoints is not interrupted, so one slow call can exceed a slice.
 pub struct DutyPacer {
     slice: Duration,
-    started: Instant,
+    /// Work since the last rest, up to the last suspension.
+    worked: Duration,
+    /// When the current stretch of work began; `None` while suspended.
+    since: Option<Instant>,
 }
 
 impl DutyPacer {
     pub fn new(slice: Duration) -> Self {
         Self {
             slice,
-            started: Instant::now(),
+            worked: Duration::ZERO,
+            since: Some(Instant::now()),
         }
     }
 }
 
 impl Pacer for DutyPacer {
     fn checkpoint(&mut self) -> Duration {
-        let worked = self.started.elapsed();
+        let worked = self.worked + self.since.map_or(Duration::ZERO, |since| since.elapsed());
         if worked < self.slice {
             return Duration::ZERO;
         }
         std::thread::sleep(worked);
-        self.started = Instant::now();
+        self.worked = Duration::ZERO;
+        self.since = Some(Instant::now());
         worked
+    }
+
+    fn resume(&mut self) {
+        if self.since.is_none() {
+            self.since = Some(Instant::now());
+        }
+    }
+
+    fn suspend(&mut self) {
+        if let Some(since) = self.since.take() {
+            self.worked += since.elapsed();
+        }
     }
 }
 
@@ -978,12 +1001,43 @@ mod tests {
     #[test]
     fn the_duty_pacer_rests_as_long_as_it_worked_once_a_slice_is_used() {
         let mut pacer = DutyPacer::new(Duration::from_millis(1));
-        let busy = Instant::now();
-        while busy.elapsed() < Duration::from_millis(3) {}
+        spin(Duration::from_millis(3));
         let started = Instant::now();
         let rested = pacer.checkpoint();
         assert!(rested >= Duration::from_millis(3), "{rested:?}");
         assert!(started.elapsed() >= rested);
+    }
+
+    fn spin(duration: Duration) {
+        let started = Instant::now();
+        while started.elapsed() < duration {}
+    }
+
+    /// A lane's pacer outlives its walks; the lane idling between them must not count as work.
+    #[test]
+    fn the_duty_pacer_does_not_count_time_suspended() {
+        let mut pacer = DutyPacer::new(Duration::from_millis(100));
+        pacer.suspend();
+        std::thread::sleep(Duration::from_millis(150));
+        pacer.resume();
+        assert_eq!(pacer.checkpoint(), Duration::ZERO);
+    }
+
+    /// Work fills the slice across walks, so a run of small roots is paced too.
+    #[test]
+    fn the_duty_pacer_counts_work_across_a_suspension() {
+        let mut pacer = DutyPacer::new(Duration::from_millis(100));
+        spin(Duration::from_millis(60));
+        pacer.suspend();
+        std::thread::sleep(Duration::from_millis(200));
+        pacer.resume();
+        spin(Duration::from_millis(60));
+        let rested = pacer.checkpoint();
+        assert!(rested >= Duration::from_millis(120), "{rested:?}");
+        assert!(
+            rested < Duration::from_millis(320),
+            "idle time counted: {rested:?}"
+        );
     }
 
     #[test]
