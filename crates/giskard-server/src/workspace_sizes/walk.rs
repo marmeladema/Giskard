@@ -110,9 +110,11 @@ pub trait Pacer {
     fn suspend(&mut self) {}
 }
 
-/// Never rests. For callers that must not be slowed down, such as tests.
+/// Never rests, for tests.
+#[cfg(test)]
 pub struct NoPacing;
 
+#[cfg(test)]
 impl Pacer for NoPacing {
     fn checkpoint(&mut self) -> Duration {
         Duration::ZERO

@@ -18,6 +18,8 @@ WebSocket. Highlights: `POST /api/login`, `POST /api/logout`, `GET /api/status`,
 `GET /api/projects/{id}/threads/{thread_id}/deletion-impact`,
 `GET /api/projects/{id}/models`,
 `GET /api/tokens`, `GET /api/projects/{id}/tokens`,
+`POST /api/projects/{id}/threads/{thread_id}/workspace-size/refresh`,
+`POST /api/projects/{id}/workspace-size/refresh`,
 `GET /api/projects/{id}/threads/{thread_id}/highlight|raw|image`, `POST
 /api/projects/{id}/threads/{thread_id}/linkify`, `POST
 /api/projects/{id}/threads/{thread_id}/render`,
@@ -69,6 +71,49 @@ projection and never samples the filesystem itself. The browser polls it every
 without a thread or a WebSocket, whether or not monitoring is enabled, and shows an app-wide banner
 while any entry is low or unreadable. A failed poll keeps the last banner and the cadence. Disk
 usage is never sent over the WebSocket.
+
+`GET /api/projects/{id}/threads` also reports how much disk each workspace uses, from the workspace
+size monitor's in-memory table, the way it reports `deletion`:
+- each thread that holds a worktree record, archived ones included, has a `worktree_size`. Threads
+  working in the project's checkout, and sub-agents working in their owner's worktree, have none;
+- the response has a `checkout_size` for the project's own workspace (`workspace_root`, else `dir`),
+  measured over its whole repository: from the nearest directory at or above it holding `.git`,
+  without crossing a filesystem, or the directory itself outside any repository. The data directory
+  is left out;
+- both are absent on a server that does not run the monitor, such as `giskard-server-replay`. Other
+  routes returning a thread summary (rename, archive) never carry `worktree_size`.
+
+Each size is `{ path, bytes, measured_at, attempted_at, partial, unreadable_dirs, error,
+large_dirs }`:
+- `path`, the directory last walked, `null` until a walk of it ends;
+- `bytes`, allocated bytes as `du` counts them, `null` until the first successful walk, so an entry
+  with no `bytes` is not measured yet;
+- `measured_at`, when the successful walk that produced `bytes` ended;
+- `attempted_at`, when the walk behind the entry's latest change ended, successful or not;
+- `partial` and `unreadable_dirs`, set when directories could not be read;
+- `error`, set when the last attempt failed, which keeps the previous measurement;
+- `large_dirs`, up to 10 `{ path, bytes }` relative to `path`, largest first.
+
+An entry changes only when one of those values does: a later walk finding the same size leaves it,
+both times included, as it was. When an entry changes the server sends `ThreadCatalogChanged`, at
+most once every 5 seconds, so browsers with a WebSocket refetch their lists. Listing never walks
+anything. Walks run in the background at the lowest CPU priority, resting as long as they work:
+every workspace once at startup, busy ones every 5 to 15 minutes depending on how long their walks
+take, others after activity. Sizes live in memory only.
+
+`POST /api/projects/{id}/threads/{thread_id}/workspace-size/refresh` re-measures the workspace the
+thread works in (its own worktree, its owner's for a sub-agent, otherwise the project's checkout),
+and `POST /api/projects/{id}/workspace-size/refresh` the project's checkout, ahead of every other
+background walk. Neither takes a body; both answer `202` with no body.
+- A walk answering a request always changes the entry, at least its `attempted_at`, so the
+  refetch it causes shows the request done.
+- A request for a workspace already queued is a no-op that still answers `202`; one for a
+  workspace being walked walks it again afterwards.
+- `404` for an unknown project or thread, an orphan thread, a thread under another project's id,
+  or a workspace the monitor has not catalogued yet (a project or worktree created since its last
+  30-second tick).
+  The server never walks a path a client supplies.
+- `503` when the monitor is not running: on a server that does not start it, and during shutdown.
 
 `GET /api/ws-ticket` returns only the short-lived `ticket`.
 
@@ -168,8 +213,8 @@ workspace for isolated threads and their sub-agents. Thread summaries and browse
 payloads omit native harness thread IDs. Every summary carries the thread's durable metadata
 `revision`. The WebSocket's typed `ThreadState` carries the same revision with title, mode, selected
 model, effective context window, permission preset, and thread token aggregates; it never exposes
-the persisted native harness id or internal per-model/worktree caches. A committed catalog change
-sends `ThreadCatalogChanged`, which coalesces into serialized refetches of the known project thread
+the persisted native harness id or internal per-model/worktree caches. A committed catalog change,
+or a change in a workspace size the list shows, sends `ThreadCatalogChanged`, which coalesces into serialized refetches of the known project thread
 catalogs. Metadata and catalog invalidations use a coalescing replacement lane, so a full socket
 queue neither blocks the committing task nor permanently drops the latest value. Replacements go
 directly from that lane to the socket writer and do not consume ordered event capacity. Mode,

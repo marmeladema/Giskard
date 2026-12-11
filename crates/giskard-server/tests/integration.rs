@@ -37,6 +37,7 @@ mod token_ledgers;
 mod turn_controls;
 mod turn_steering;
 mod ui;
+mod workspace_sizes;
 mod worktree;
 mod worktree_threads;
 mod ws_keepalive;

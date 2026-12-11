@@ -383,6 +383,8 @@ Other routes, when you want them:
 | **delete project** | removed | deleted | lost |
 | creation fails partway | rolled back | rolled back | — |
 
+An archived thread's worktree keeps the space it takes, and its size is still measured and reported.
+
 Deleting a thread takes its worktree and the branch Giskard recorded when it created it — if that ref
 is still there. Rename it and Giskard no longer has anything to delete: the recorded name is gone,
 the deletion says so and moves on, and the renamed branch is yours to keep or remove. Branches the
@@ -499,4 +501,5 @@ worktree owns it, so deleting the sub-agent leaves it alone.
   sharing the project's; that is a separate design.
 - **Archiving does not remove the worktree.** Archiving a thread leaves its checkout on disk;
   deleting the thread is what reclaims it.
-- **No disk cap.** Each isolated thread is a full checkout; nothing watches the total.
+- **No disk cap.** Each isolated thread is a full checkout. Its size is measured and reported (see
+  "Workspace sizes" under [Storage layout](../README.md#storage-layout)), but nothing limits it.

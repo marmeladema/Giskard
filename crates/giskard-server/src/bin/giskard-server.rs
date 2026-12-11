@@ -483,6 +483,14 @@ async fn run(
         app_shutdown.clone(),
     );
     state.disk_usage = monitor;
+    let (workspace_sizes, workspace_sizes_task) =
+        giskard_server::workspace_sizes::WorkspaceSizeMonitor::spawn(
+            state.store.clone(),
+            registry.clone(),
+            state.hub.clone(),
+            app_shutdown.clone(),
+        );
+    state.workspace_sizes = workspace_sizes;
     state.websocket = startup.config.websocket;
     let app = build_app(state);
     info!(bind = %bind, "listening");
@@ -499,6 +507,9 @@ async fn run(
     app_shutdown.trigger();
     if let Err(error) = monitor_task.await {
         error!(action = "join_disk_usage_monitor", %error, "disk usage monitor task failed during shutdown");
+    }
+    if let Err(error) = workspace_sizes_task.await {
+        error!(action = "join_workspace_size_monitor", %error, "workspace size monitor task failed during shutdown");
     }
     result
 }

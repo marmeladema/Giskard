@@ -62,8 +62,20 @@ pub(crate) async fn inherited_git_workspace(
     project_id: ProjectId,
     thread: &ThreadFile,
 ) -> Result<Option<ThreadGitWorkspace>, PersistError> {
-    if thread.git_workspace.is_some() {
-        return Ok(thread.git_workspace.clone());
+    Ok(inherited_git_workspace_owner(store, project_id, thread)
+        .await?
+        .map(|(_, workspace)| workspace))
+}
+
+/// [`inherited_git_workspace`], also naming the thread that holds the record: `thread` itself, or
+/// the ancestor whose worktree it inherits.
+pub(crate) async fn inherited_git_workspace_owner(
+    store: &PersistStore,
+    project_id: ProjectId,
+    thread: &ThreadFile,
+) -> Result<Option<(ThreadId, ThreadGitWorkspace)>, PersistError> {
+    if let Some(workspace) = &thread.git_workspace {
+        return Ok(Some((thread.id, workspace.clone())));
     }
     let mut seen = HashSet::from([thread.id]);
     let mut next = thread.parent_thread_id;
@@ -91,8 +103,8 @@ pub(crate) async fn inherited_git_workspace(
             );
             return Ok(None);
         };
-        if parent.git_workspace.is_some() {
-            return Ok(parent.git_workspace);
+        if let Some(workspace) = parent.git_workspace {
+            return Ok(Some((parent.id, workspace)));
         }
         next = parent.parent_thread_id;
     }

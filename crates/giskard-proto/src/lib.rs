@@ -414,8 +414,9 @@ pub enum ServerMessage {
         sequence: u64,
         steer: PendingSteer,
     },
-    /// A committed thread-catalog projection changed. The browser refetches the authoritative
-    /// project list; repeated invalidations coalesce client-side.
+    /// A committed thread-catalog projection changed, or a workspace size the thread list shows.
+    /// The browser refetches the authoritative project list; repeated invalidations coalesce
+    /// client-side.
     ThreadCatalogChanged,
     /// Latest-wins progress of a background thread deletion, keyed by its root thread. Sent to
     /// every connected client; a slow socket sees only the most recent count.
@@ -744,6 +745,11 @@ pub struct ThreadSummary {
     /// show the same state as one that watched them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deletion: Option<ThreadDeletionProgress>,
+    /// Disk usage of the worktree this thread holds the record of. Only the thread list
+    /// (`GET /api/projects/{id}/threads`) fills it, and only while the workspace size monitor runs;
+    /// other responses carrying a summary leave it out, which says nothing about a worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_size: Option<WorkspaceSize>,
 }
 
 fn is_primary_thread(value: &ThreadKind) -> bool {
@@ -753,6 +759,10 @@ fn is_primary_thread(value: &ThreadKind) -> bool {
 #[derive(Debug, Clone, Serialize)]
 pub struct ListThreadsResponse {
     pub threads: Vec<ThreadSummary>,
+    /// Disk usage of the project's main checkout, where its threads work unless they hold or
+    /// inherit a worktree. Absent when the workspace size monitor does not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_size: Option<WorkspaceSize>,
 }
 
 /// Where a background thread deletion stands. `Running` is the only non-terminal state.

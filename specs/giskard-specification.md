@@ -9,7 +9,14 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.115
+**Version:** 1.116
+
+> **Amendment — workspace size monitoring (1.116).** The server measures how much disk each
+> thread's workspace uses (every worktree, archived threads' included, and every project's
+> checkout) in the background, keeps the results in memory, and reports them on the thread list,
+> announcing changes with the existing catalog invalidation. It is report-only: nothing is deleted,
+> capped or blocked, and nothing is configurable. The browser's display follows in a later
+> amendment. See the changelog (SZ1–SZ8).
 
 > **Amendment — the server no longer reads the flat layout (1.115).** A thread written before the
 > per-turn payload split, a `<thread_id>.json` beside a `<thread_id>.jsonl` of whole turns, was
@@ -436,6 +443,92 @@
 > the intended frontend for the foreseeable future; treat every Dioxus/WASM/`giskard-ui` reference
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
+
+**Changelog (1.115 → 1.116), workspace size monitoring:**
+- **SZ1:** Report-only. The monitor measures and serves sizes; it deletes, caps and blocks nothing.
+  Measurements live in memory only, are never persisted, and are taken again after a restart.
+  There are no configuration keys: `[disk_usage].enabled` keeps governing only the free-space
+  monitor. `giskard-server` always starts it; `giskard-server-replay` never does, and its thread
+  lists then carry no sizes.
+- **SZ2:** Measured roots. A worktree is keyed by its record's `workspace_root()` and walked from
+  its `path`, the whole checkout Git created. A project's checkout is keyed by the project's
+  `workspace_root`, else its `dir`, and walked from the nearest directory at or above it holding a
+  `.git` entry, without crossing a filesystem, with Giskard's data directory left out. Every
+  non-orphan thread resolves to a root as `effective_thread_workspace_root` does: its own worktree,
+  else its nearest ancestor's, else the checkout. So a sub-agent counts in its owner's worktree and
+  has no root of its own. Projects sharing a key share one root. Archived threads' worktrees are
+  measured like any other. A checkout outside any repository is walked as itself. Two projects in
+  different subdirectories of one repository each walk the whole repository, and a checkout nested
+  in another project's repository counts in both, so summing sizes can overstate disk use.
+  Not measured: thread records under `threads/`, caches outside both the checkout and the data
+  directory, and worktree directories no thread record owns any more.
+- **SZ3:** Walk semantics. Disk usage is the sum of `st_blocks × 512` over every entry, directories
+  included, as `du` counts it. A walk stays on its root's filesystem, follows no symlink below the
+  root, counts each hard link once within that walk (in the first directory reached, files before
+  subdirectories, subdirectories in byte order), and skips entries that vanish. A file hard-linked or
+  reflinked into two workspaces counts in each. Unreadable directories are skipped
+  and counted, marking the result `partial`. A root that cannot be read is an `error` that keeps the
+  previous measurement. Each measurement lists up to 10 large directories: those of which at least
+  512 MiB is not accounted for by listed subdirectories.
+- **SZ4:** Scheduling. Every 30 seconds the monitor reloads its catalog from the store, reads which
+  threads are busy, and starts walks that are due.
+  - A thread is busy while it has an admitted turn or a running command, including one that
+    outlived its turn; a turn blocked on persistence is not busy. A busy thread makes its own root
+    busy, and its project's checkout too.
+  - A busy root is walked again `clamp(50 × d, 5 min, 15 min)` after its last walk ended, where
+    `d` is the shorter of its last two walks' working time.
+  - A root that is not busy, and has activity after its last walk started (a newer `updated_at` on
+    a thread working there, or on any thread of the project for a checkout) or stopped being busy
+    since, is walked again `clamp(20 × d, 60 s, 5 min)` after its last walk ended. A busy root is
+    left to its busy timer.
+  - Nothing else re-walks a root: there is no periodic sweep. An idle or archived workspace changed
+    outside Giskard, or one whose walk failed, keeps its last result until activity, its busy timer,
+    a re-measure request or a restart.
+  - Two lanes each run one walk at a time. The busy lane takes busy roots, never-measured first,
+    then the longest overdue. The background lane takes re-measure requests, then roots with
+    activity, then never-measured roots: checkouts, then worktrees of unarchived threads by recency,
+    then archived threads' worktrees.
+  - Each walk runs on its own OS thread at nice 19, resting as long as it works. Shutdown and the
+    removal of a root cancel a walk without waiting for it.
+- **SZ5:** Catalog loading is tolerant. A project or thread file that cannot be read is skipped and
+  logged when it starts failing and when it recovers. While the failure lasts, roots of a project
+  that could not be read in full are kept with their last measurement rather than removed, and so is
+  everything when the project index cannot be read. A file that does not parse is quarantined by
+  the store's reader, as every other reader does, and from the next tick is simply gone: its roots
+  are dropped like a deleted thread's. Otherwise a root no longer in the store is dropped within one
+  tick, and a walk of it in progress is cancelled and its result discarded.
+- **SZ6:** Sizes ride on the thread list. `GET /api/projects/{id}/threads` gives each thread that
+  holds a worktree record, archived ones included, a `worktree_size`, and the response a
+  `checkout_size` for the project's checkout, copied from the monitor's in-memory table as
+  `deletion` is copied from the deletion service; listing never walks. A worktree the monitor has
+  not catalogued or measured yet is listed with no `bytes`. Other routes returning a
+  `ThreadSummary` never carry a size, and the browser must not read its absence there as "no
+  worktree". Each size has `path`, `bytes`, `measured_at` (the successful walk that produced
+  `bytes`), `attempted_at` (the walk behind the entry's latest change), `partial`,
+  `unreadable_dirs`, `error` and `large_dirs`; no busy or walking state. `docs/api-endpoints.md`
+  lists the fields.
+- **SZ7:** Publication. A walk changes a size only when `path`, `bytes`, `partial`,
+  `unreadable_dirs`, `large_dirs` or `error` differs from what is shown, or when it answers a
+  re-measure request, which always moves at least `attempted_at`. A walk that confirms the shown
+  values changes nothing, times included. After a change the monitor replaces its table, then sends
+  `ThreadCatalogChanged`, at most once every 5 seconds: the first change after a quiet gap at once,
+  later ones together when the gap ends. Catalog changes alone send nothing, except a project
+  joining a checkout another project has already measured, whose list now shows that size. No new
+  WebSocket message.
+- **SZ8:** Re-measure and ownership. `POST /api/projects/{id}/threads/{thread_id}/workspace-size/refresh`
+  re-measures the workspace the thread works in, resolved from the store as `workspace_root` is
+  (its own worktree, its owner's, else the checkout); `POST /api/projects/{id}/workspace-size/refresh`
+  re-measures the checkout. Either queues the root ahead of all other background work and answers
+  `202`; a request for a root already queued is a no-op, and one for a root being walked walks it
+  again afterwards. An unknown project or thread, an orphan, a thread under another project's id,
+  or a root the monitor has not catalogued yet (a project or worktree created since its last tick)
+  is a `404`, so no client-supplied path is ever
+  walked; `503` when the monitor is not running. Both need a session. The single monitor task owns
+  the map from root key to measurement, the published size table derived from it, and the catalog
+  loader's set of failing files, each a documented `ENTITY-AUTHORITY-EXCEPTION`: archived and
+  never-opened threads have no published `ThreadAuthority`, yet are measured, and a checkout belongs
+  to no thread. Nothing is added to `ThreadAuthority`, `ProjectAuthority` or the registry, no thread
+  record is written, and no metadata revision moves.
 
 **Changelog (1.114 → 1.115), the server no longer reads the flat layout:**
 - **FL1:** A thread's record and its turns are separate concerns. The record (`ThreadFile`) has one

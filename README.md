@@ -609,6 +609,27 @@ Each file states its own format: `history.jsonl`'s header line carries the layou
 once, when the thread is created) and each payload file carries its own, so one unreadable turn fails alone
 while the index and every other turn stay readable.
 
+**Workspace sizes.** The server measures how much disk each thread's workspace uses: every worktree
+under `projects/<project_id>/worktrees/`, archived threads' included, and each project's checkout,
+walked from its repository top level with the data directory left out.
+- It counts allocated blocks the way `du` does, stays on one filesystem, counts each hard link once
+  within a workspace, and follows no symlink below the workspace.
+- Walks run in the background at the lowest CPU priority and rest as long as they work: every
+  workspace once at startup, busy ones every 5 to 15 minutes, the others after activity. Nothing
+  sweeps idle workspaces, so one changed outside Giskard (cleaned in a terminal, say) shows its old
+  size until it is re-measured on request or the server restarts.
+- Results live in memory only, so a restart measures again. The thread list carries them
+  (`docs/api-endpoints.md`), and a change makes connected browsers refetch it.
+- There is no setting, and nothing is ever deleted: it only reports.
+- Sizes can overlap, so their sum can exceed what the disk holds. A file hard-linked or reflinked
+  into two workspaces counts in each. Two projects in subdirectories of one repository each measure
+  the whole repository, and a checkout nested in another project's repository counts in both. A
+  project created on another thread's worktree directory shares one measurement with it, shown on
+  only one of the two; the other stays "not measured yet" and cannot be re-measured.
+- Not counted: the thread records under `threads/`, caches outside both the checkout and the data
+  directory (such as `~/.cargo`), and worktree directories no thread record owns any more (left by
+  an interrupted deletion, say).
+
 **Upgrading.** Threads written by an earlier version — a flat `threads/<thread_id>.json` beside a
 `threads/<thread_id>.jsonl` — have to be migrated to the directory above before the server will open
 them. They are still listed, and can be renamed, archived or deleted, but opening one is refused
