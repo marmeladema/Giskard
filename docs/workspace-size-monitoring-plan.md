@@ -1,6 +1,6 @@
 # Workspace size monitoring — plan
 
-Status: in progress; M1 and M2 are implemented. Date: 2026-12-11. Revised after two independent
+Status: in progress; M1 to M3 are implemented. Date: 2026-12-11. Revised after two independent
 reviews against the code, and redesigned to serve sizes through the thread list (see §11).
 
 Show how much disk space each thread's workspace uses, so a full disk can be traced to the worktree
@@ -795,8 +795,8 @@ results, so no intermediate state walks disks without a way to see what it found
 
 - `giskard-proto`: `ThreadSummary::worktree_size` and `ListThreadsResponse::checkout_size` (§6).
 - `list_threads` fills them from `state.workspace_sizes`: `worktree_size` for each listed thread
-  holding a worktree record, keyed by the `workspace_root` it already computes, and
-  `checkout_size` keyed by `project_workspace_root(&project)`.
+  holding a worktree record, looked up by project id and thread id, and `checkout_size` by
+  project id (§3.1).
 - The two refresh routes in `routes.rs` (§4.5, §6): load the project and thread, `404` for an
   orphan or a thread of another project, resolve the root with the owner-returning
   `inherited_git_workspace_owner` added to `thread_graph.rs` (the existing
@@ -848,7 +848,11 @@ results, so no intermediate state walks disks without a way to see what it found
   thread, and the project; `404` for an unknown project, an unknown thread, a thread under another
   project's id, an orphan thread, and a worktree thread created after the monitor's last tick
   (a long test tick); `503` during shutdown;
-- rename and archive responses carry no `worktree_size`, and the next list still does.
+- the thread route resolves: refreshing a sub-agent re-measures its owner's worktree and not the
+  checkout, and refreshing a main-checkout thread the checkout and not the worktree (by
+  `attempted_at`);
+- not covered by integration tests: that rename and archive responses carry no `worktree_size`.
+  The fake harness supports neither operation; `thread_summary` always leaves the field out.
 
 **Outcome:** the server measures every workspace by the agreed rules, and the thread list carries
 each worktree's and each checkout's size, kept current by the existing invalidation.
@@ -1033,3 +1037,14 @@ Not planned for any milestone. Recorded so they can be decided later.
 - **F4 — a list refresh destroys in-progress row edits.** Any applied thread-list response that is
   not size-only still rebuilds the project's rows, closing an open row menu and dropping an inline
   rename. Pre-existing; M4 only keeps size-only refetches from doing it.
+- **F5 — a checkout that is also a worktree.** A project created on a thread's worktree directory
+  gives both the same root key, and the catalog keeps whichever role it meets first
+  (`catalog::build` inserts with `or_insert_with`). The measurement is shared, but the table
+  exports it under that role only. The other one is listed as not measured yet (`…`) for the
+  server's whole run, and its re-measure route answers `404`. Raised in the PR review. Rare, and the
+  setup is odd, so it is documented rather than fixed.
+  - **The change:** keep the checkout's projects and the worktree's owners on the catalog root
+    separately from the role that decides how it is walked. Export the shared measurement under
+    both in `Scheduler::table`, and accept a refresh through either in `RootState::is`.
+  - **Test:** in both insertion orders, both the project's `checkout_size` and the owner's
+    `worktree_size` carry the measurement, and both refresh routes answer `202`.

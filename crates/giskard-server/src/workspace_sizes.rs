@@ -11,7 +11,7 @@
 mod catalog;
 mod schedule;
 mod throttle;
-pub mod walk;
+mod walk;
 
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
@@ -121,6 +121,18 @@ impl WorkspaceSizeMonitor {
         hub: Arc<Hub>,
         shutdown: AppShutdown,
     ) -> (Self, JoinHandle<()>) {
+        Self::spawn_with_tick(store, registry, hub, shutdown, TICK)
+    }
+
+    /// [`WorkspaceSizeMonitor::spawn`] with another tick, for test servers that cannot wait 30 s
+    /// for a new thread's worktree to be catalogued. `tick` must not be zero.
+    pub fn spawn_with_tick(
+        store: Arc<PersistStore>,
+        registry: Arc<HarnessRegistry>,
+        hub: Arc<Hub>,
+        shutdown: AppShutdown,
+        tick: Duration,
+    ) -> (Self, JoinHandle<()>) {
         let busy: BusySource = Arc::new(move || {
             let registry = registry.clone();
             Box::pin(async move { registry.busy_thread_ids().await })
@@ -135,7 +147,7 @@ impl WorkspaceSizeMonitor {
             invalidate,
             Arc::new(FsWalker),
             Pace {
-                tick: TICK,
+                tick,
                 publish_gap: PUBLISH_GAP,
             },
             shutdown,

@@ -73,6 +73,7 @@ pub struct TestServerBuilder {
     driver_events: Arc<dyn DriverEventSink>,
     seed: Option<Seed>,
     websocket: Option<WebSocketConfig>,
+    workspace_sizes: Option<std::time::Duration>,
 }
 
 impl TestServer {
@@ -89,6 +90,7 @@ impl TestServer {
             driver_events: Arc::new(LogDriverEventSink),
             seed: None,
             websocket: None,
+            workspace_sizes: None,
         }
     }
 
@@ -217,6 +219,14 @@ impl TestServerBuilder {
         self
     }
 
+    /// Run the workspace size monitor, as production does, but ticking every `tick` so a new
+    /// thread's worktree is catalogued within a test's patience. Without it, thread lists carry no
+    /// sizes.
+    pub fn workspace_sizes(mut self, tick: std::time::Duration) -> Self {
+        self.workspace_sizes = Some(tick);
+        self
+    }
+
     pub fn seed<F, Fut>(mut self, seed: F) -> Self
     where
         F: FnOnce(Arc<PersistStore>) -> Fut + Send + 'static,
@@ -272,6 +282,18 @@ impl TestServerBuilder {
         );
         if let Some(websocket) = self.websocket {
             state.websocket = websocket;
+        }
+        if let Some(tick) = self.workspace_sizes {
+            // Detached: it stops with the test's runtime, or at the app's shutdown.
+            state.workspace_sizes =
+                giskard_server::workspace_sizes::WorkspaceSizeMonitor::spawn_with_tick(
+                    state.store.clone(),
+                    state.registry.clone(),
+                    state.hub.clone(),
+                    state.shutdown.clone(),
+                    tick,
+                )
+                .0;
         }
         let app = build_app(state.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

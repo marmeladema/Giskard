@@ -40,8 +40,9 @@ use crate::AppState;
 use crate::auth::{SESSION_COOKIE, auth_middleware, create_session_cookie};
 use crate::thread_graph::{
     descendant_deletion_order, effective_thread_workspace_root as effective_workspace_root,
-    graph_issue, load_thread_graph, project_workspace_root,
+    graph_issue, inherited_git_workspace_owner, load_thread_graph, project_workspace_root,
 };
+use crate::workspace_sizes::{RefreshError, RootRef};
 
 const PROJECT_LIFECYCLE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_THREAD_TITLE_CHARS: usize = 120;
@@ -110,6 +111,14 @@ pub fn protected_routes(state: AppState) -> Router<AppState> {
         .route(
             "/api/projects/{id}/threads/{thread_id}/archive",
             post(archive_thread),
+        )
+        .route(
+            "/api/projects/{id}/threads/{thread_id}/workspace-size/refresh",
+            post(refresh_thread_workspace_size),
+        )
+        .route(
+            "/api/projects/{id}/workspace-size/refresh",
+            post(refresh_checkout_size),
         )
         .route(
             "/api/projects/{id}/threads/{thread_id}/deletion-impact",
@@ -711,10 +720,18 @@ async fn list_threads(
         summary.deletion = deletions_after
             .remove(&thread.id)
             .or_else(|| deletions_before.remove(&thread.id));
+        // The size of the worktree this thread holds, read from the monitor's in-memory table
+        // like the deletion records above. A sub-agent working in its owner's worktree has none.
+        if thread.git_workspace.is_some() {
+            summary.worktree_size = state.workspace_sizes.worktree_size(project_id, thread.id);
+        }
         threads.push(summary);
     }
     threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-    Ok(Json(ListThreadsResponse { threads }))
+    Ok(Json(ListThreadsResponse {
+        threads,
+        checkout_size: state.workspace_sizes.checkout_size(project_id),
+    }))
 }
 
 async fn open_thread(
@@ -1837,6 +1854,7 @@ fn thread_summary(tf: &ThreadFile, workspace_root: String) -> ThreadSummary {
         created_at: tf.created_at,
         updated_at: tf.updated_at,
         deletion: None,
+        worktree_size: None,
     }
 }
 
@@ -1950,6 +1968,60 @@ async fn rename_thread(
 
     let workspace_root = effective_workspace_root(&state.store, &project_config, &tf).await?;
     Ok(Json(thread_summary(&tf, workspace_root)))
+}
+
+/// `POST /api/projects/{id}/threads/{thread_id}/workspace-size/refresh` — re-measure the workspace
+/// the thread works in: its own worktree, its owner's for a sub-agent, otherwise the project's
+/// checkout. Resolved from the store as the thread list resolves `workspace_root`, so no path a
+/// client names is ever walked.
+async fn refresh_thread_workspace_size(
+    State(state): State<AppState>,
+    AxumPath((project_id, thread_id)): AxumPath<(ProjectId, ThreadId)>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    state
+        .store
+        .load_project(project_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let thread = state
+        .store
+        .load_thread(project_id, thread_id)
+        .await?
+        .filter(|thread| thread.kind != ThreadKind::Orphan)
+        .ok_or(ApiError::NotFound)?;
+    let root = match inherited_git_workspace_owner(&state.store, project_id, &thread).await? {
+        Some((owner, _)) => RootRef::Worktree(owner),
+        None => RootRef::Checkout,
+    };
+    request_workspace_size_refresh(&state, project_id, root)
+}
+
+/// `POST /api/projects/{id}/workspace-size/refresh` — re-measure the project's main checkout.
+async fn refresh_checkout_size(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<ProjectId>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    state
+        .store
+        .load_project(project_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    request_workspace_size_refresh(&state, project_id, RootRef::Checkout)
+}
+
+fn request_workspace_size_refresh(
+    state: &AppState,
+    project_id: ProjectId,
+    root: RootRef,
+) -> Result<axum::http::StatusCode, ApiError> {
+    match state.workspace_sizes.request_refresh(project_id, root) {
+        Ok(()) => Ok(axum::http::StatusCode::ACCEPTED),
+        // Not catalogued yet, such as a worktree created since the monitor's last tick.
+        Err(RefreshError::UnknownRoot) => Err(ApiError::NotFound),
+        Err(RefreshError::Stopped) => Err(ApiError::Unavailable(
+            "Workspace sizes are not being measured: the monitor is not running.".into(),
+        )),
+    }
 }
 
 /// `GET /api/projects/{id}/threads/{thread_id}/deletion-impact` — what deleting this thread would
