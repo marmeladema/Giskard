@@ -82,8 +82,43 @@ for (const appearance of APPEARANCES) {
     });
 
     test("no row runs off the right edge, reasoning expanded or collapsed", async ({ page }) => {
+      // The header's Disk badge, at its widest: a three-digit size with both markers. The replay
+      // server measures nothing, so the thread list is given a checkout size.
+      await page.route(/\/api\/projects\/[^/]+\/threads$/, async route => {
+        if (route.request().method() !== "GET") return route.fallback();
+        const response = await route.fetch();
+        const body = await response.json();
+        const at = new Date().toISOString();
+        body.checkout_size = {
+          path: `/home/${LONG_TOKEN}`, bytes: 123 * 1024 ** 3, measured_at: at, attempted_at: at,
+          partial: true, unreadable_dirs: 3, error: LONG_LINE,
+          large_dirs: [{ path: LONG_TOKEN, bytes: 100 * 1024 ** 3 }],
+        };
+        await route.fulfill({ response, json: body });
+      });
       await openThread(page);
       await expect(page.locator("html")).toHaveAttribute("data-appearance", appearance);
+      await expect(page.locator("#diskSize")).toHaveText("123G+!");
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth))
+        .toBeLessThanOrEqual(0);
+      expect(await page.locator("#thrHeader").evaluate(el => el.scrollWidth - el.clientWidth))
+        .toBeLessThanOrEqual(0);
+      // The phone header stays one row with the badge in it: the popovers are pinned below it.
+      const oneRow = await page.locator("#thrHeader").evaluate(header => {
+        const boxes = [...header.children]
+          .filter(el => (el as HTMLElement).offsetParent !== null)
+          .map(el => el.getBoundingClientRect());
+        // On one row every item overlaps every other vertically.
+        return Math.max(...boxes.map(b => b.top)) < Math.min(...boxes.map(b => b.bottom));
+      });
+      expect(oneRow, "the header is one row at phone width").toBe(true);
+      await page.locator("#diskBtn").click();
+      const popover = page.locator("#diskMenu");
+      await expect(popover).toBeVisible();
+      expect(await popover.evaluate(el => el.getBoundingClientRect().right - window.innerWidth))
+        .toBeLessThanOrEqual(0);
+      expect(await popover.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+      await popover.locator("#diskClose").click();
       await page.evaluate(path => {
         (window as unknown as { renderDiskUsageBanner: (storage: unknown) => void }).renderDiskUsageBanner({
           enabled: true, check_interval_seconds: 60, checked_at: new Date().toISOString(),

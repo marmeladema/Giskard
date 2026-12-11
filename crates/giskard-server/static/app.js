@@ -252,7 +252,19 @@ let state = {
   // `done` that beat the response does not seed a bar for a thread that is already gone. Entries
   // expire after THREAD_DELETION_DONE_TTL_MS; nothing else prunes them, so a refetch racing the
   // response cannot drop one early.
-  threadDeletionsDone:new Map()
+  threadDeletionsDone:new Map(),
+  // Workspace sizes from the thread list (spec SZ9), kept beside the thread projection rather than
+  // in it: thread id → { pid, size } for each thread holding a worktree, and project id → size for
+  // each project's checkout. A project's entries are replaced as a whole by each list it applies.
+  worktreeSizes:new Map(), checkoutSizes:new Map(),
+  // Projects whose thread box has been rendered since `loadProjects()` last rebuilt them empty: a
+  // list that changed nothing but sizes may skip the rebuild only for these.
+  renderedThreadBoxes:new Set(),
+  // Counts list rebuilds, so `refreshKnownThreadLists` can tell whether any list was rebuilt.
+  threadListRebuilds:0,
+  // The header's Re-measure request in flight or waiting for its walk: `{ tid, attemptedAt,
+  // requested }`, null when none.
+  diskRemeasure:null
 };
 // Unsent composer text — and, for a draft, the settings picked for it — outlives a reload. Each
 // composer has its own localStorage entry rather than one shared map: two tabs typing into different
@@ -1163,10 +1175,15 @@ async function sendTestNotification() {
 async function loadProjects() {
   const { projects } = await api("GET","/api/projects");
   const box = $("projects"); box.innerHTML="";
+  // Every box is rebuilt empty below, while the cache still holds the lists.
+  state.renderedThreadBoxes.clear();
   state.projectNames = {};   // id → name, for the mobile "project / thread" breadcrumb
   state.projectDirs = {};     // id → workspace root, for display-only relative file-change paths
   const pending = [];
   const listedProjectIds = new Set(projects.map(p => String(p.id)));
+  for (const projectId of Array.from(state.checkoutSizes.keys())) {
+    if (!listedProjectIds.has(projectId)) forgetProjectWorkspaceSizes(projectId);
+  }
   for (const projectId of Array.from(state.projectThreads.keys())) {
     if (listedProjectIds.has(projectId)) continue;
     if (String(state.projectId || "") === projectId) clearProjectView(projectId);
@@ -1179,6 +1196,7 @@ async function loadProjects() {
       if (refresh.retryTimer) clearTimeout(refresh.retryTimer);
     }
     state.threadListRefreshes.delete(projectId);
+    forgetProjectWorkspaceSizes(projectId);
     const removed = state.projectThreads.get(projectId) || [];
     state.projectThreads.delete(projectId);
     for (const thread of removed) {
@@ -1211,6 +1229,10 @@ async function loadProjects() {
     label.type = "button"; label.className = "project-name";
     label.textContent = p.name; label.title = p.name;
     label.onclick = () => setProjectCollapsed(p.id, !state.collapsedProjects.has(p.id));
+    // The checkout's size, filled by the project's thread list (spec SZ10).
+    const checkoutSize = document.createElement("span");
+    checkoutSize.dataset.sizePid = p.id;
+    paintWorkspaceSizeBadge(checkoutSize, state.checkoutSizes.get(String(p.id)), "Main checkout");
     const add = document.createElement("button"); add.className="project-add"; add.textContent="+";
     add.title="New thread";
     add.onclick = (e) => {
@@ -1237,7 +1259,7 @@ async function loadProjects() {
       closeThreadMenus();
       menu.hidden = !wasHidden;
     };
-    name.append(toggle, label, add, menuBtn, menu); d.append(name);
+    name.append(toggle, label, checkoutSize, add, menuBtn, menu); d.append(name);
     const threads = document.createElement("div");
     threads.id = "threads-"+p.id; threads.className = "project-threads";
     threads.hidden = collapsed;
@@ -1246,6 +1268,7 @@ async function loadProjects() {
     pending.push(loadThreads(p.id));
   }
   await Promise.all(pending);
+  renderDiskButton();
   restoreLastThread(listedProjectIds);
 }
 
@@ -1524,6 +1547,11 @@ function runProjectThreadRefresh(pid, refresh) {
       // A response describes membership as well as rows. If an invalidation raced the request,
       // applying it even briefly could resurrect a deleted thread or hide a new one.
       if (generation !== refresh.wantedGeneration) continue;
+      // Before the rows are reconciled, since rebuilt rows paint from the maps; but only from a
+      // list whose rows are valid, as reconciliation rejects the others whole.
+      if (response.threads.every(raw => validThreadProjection("summary", threadListSummary(raw)))) {
+        rememberWorkspaceSizes(pid, response);
+      }
       const reconciliation = rememberProjectThreads(
         pid, response.threads, refresh.conflictThreadIds, refresh.locallyDeletingThreadIds
       );
@@ -1536,6 +1564,9 @@ function runProjectThreadRefresh(pid, refresh) {
       for (const threadId of reconciliation.conflicts) {
         refresh.conflictThreadIds.add(threadId);
       }
+      // A rebuilt list painted its badges; a skipped one is updated in place.
+      if (!reconciliation.rebuilt) paintProjectWorkspaceSizes(pid);
+      renderDiskButton();
       refresh.appliedGeneration = generation;
       refresh.failureNoticed = false;
       if (reconciliation.stale) {
@@ -1556,6 +1587,9 @@ function runProjectThreadRefresh(pid, refresh) {
 
 function renderProjectThreads(pid) {
   const box = $("threads-"+pid); if (!box) return;
+  state.renderedThreadBoxes.add(String(pid));
+  state.threadListRebuilds++;
+  paintProjectCheckoutSize(pid);
   const renderedThreads = knownProjectThreads(pid);
   const quarantined = renderedThreads.filter(
     t => t.kind === "subagent" && !isManagedSubagentThread(t, renderedThreads)
@@ -1606,15 +1640,13 @@ function rememberProjectThreads(pid, threads, conflictThreadIds, locallyDeleting
     return { stale:false, malformed:true, conflicts:new Set() };
   }
   const projectId = String(pid);
-  const summaries = threads.map(raw => Object.assign({}, raw || {}, {
-    id:raw && raw.id !== undefined && raw.id !== null ? String(raw.id) : "",
-    parent_thread_id:raw && raw.parent_thread_id ? String(raw.parent_thread_id) : null,
-    spawned_by_turn_id:raw && raw.spawned_by_turn_id ? String(raw.spawned_by_turn_id) : null
-  }));
+  const summaries = threads.map(threadListSummary);
   if (summaries.some(summary => !validThreadProjection("summary", summary))) {
     return { stale:false, malformed:true, conflicts:new Set() };
   }
+  const deletionsBefore = projectThreadDeletionsKey(projectId);
   rememberProjectThreadDeletions(projectId, summaries);
+  const previousThreads = state.projectThreads.get(projectId);
   const previousThreadIds = new Set(knownProjectThreads(projectId).map(t => String(t.id)));
   let stale = false;
   let activeCommonChanged = false;
@@ -1642,6 +1674,14 @@ function rememberProjectThreads(pid, threads, conflictThreadIds, locallyDeleting
       activeCommonChanged = true;
     }
     normalized.push(composedThreadSummary(summary.id) || summary);
+  }
+  // A list that changed nothing but sizes leaves the rows, the Agents popover and the sub-agent
+  // link cache alone (spec SZ11): size changes come every few seconds, and a rebuild closes open
+  // row menus and throws away an inline rename. The caller updates the badges in place.
+  if (previousThreads && !activeCommonChanged && state.renderedThreadBoxes.has(projectId) &&
+      projectThreadDeletionsKey(projectId) === deletionsBefore &&
+      sameThreadProjection(previousThreads, normalized)) {
+    return { stale, malformed:false, conflicts, rebuilt:false };
   }
   state.projectThreads.set(projectId, normalized);
   reindexProjectThreads(projectId, normalized);
@@ -1682,7 +1722,15 @@ function rememberProjectThreads(pid, threads, conflictThreadIds, locallyDeleting
   renderSubagentsButton();
   renderProjectThreads(projectId);
   if (activeCommonChanged) renderCurrentThreadMetadata();
-  return { stale, malformed:false, conflicts };
+  return { stale, malformed:false, conflicts, rebuilt:true };
+}
+
+function threadListSummary(raw) {
+  return Object.assign({}, raw || {}, {
+    id:raw && raw.id !== undefined && raw.id !== null ? String(raw.id) : "",
+    parent_thread_id:raw && raw.parent_thread_id ? String(raw.parent_thread_id) : null,
+    spawned_by_turn_id:raw && raw.spawned_by_turn_id ? String(raw.spawned_by_turn_id) : null
+  });
 }
 
 function knownProjectThreads(pid) {
@@ -1826,6 +1874,330 @@ function setProjectCollapsed(pid, collapsed) {
   closeThreadMenus();
 }
 
+/* ---- Workspace sizes (spec SZ9–SZ12) ----
+   The thread list carries each worktree's and each checkout's disk usage. They are kept in
+   `state.worktreeSizes` and `state.checkoutSizes`, never in the thread projection: a size there
+   would be dropped by its whitelist, and a size change at an unchanged revision would read as a
+   conflicting snapshot. Rename and archive responses carry no size, so nothing but a list touches
+   the maps. */
+const WORKSPACE_SIZE_MIB = 1024 ** 2;
+const WORKSPACE_SIZE_GIB = 1024 ** 3;
+const WORKSPACE_SIZE_YELLOW_BYTES = 5 * WORKSPACE_SIZE_GIB;
+const WORKSPACE_SIZE_RED_BYTES = 10 * WORKSPACE_SIZE_GIB;
+const WORKSPACE_SIZE_TOOLTIP_DIRS = 5;
+const CHECKOUT_SIZE_CONTEXT =
+  "Main checkout, shared by this project's threads without a worktree of their own";
+
+function normalizedWorkspaceSize(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const count = value => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const text = value => typeof value === "string" && value ? value : null;
+  return {
+    path:text(raw.path),
+    bytes:raw.bytes === null || raw.bytes === undefined ? null : count(raw.bytes),
+    measured_at:text(raw.measured_at),
+    attempted_at:text(raw.attempted_at),
+    partial:!!raw.partial,
+    unreadable_dirs:count(raw.unreadable_dirs) || 0,
+    error:text(raw.error),
+    large_dirs:(Array.isArray(raw.large_dirs) ? raw.large_dirs : [])
+      .filter(dir => dir && typeof dir.path === "string" && count(dir.bytes) !== null)
+      .map(dir => ({ path:dir.path, bytes:Number(dir.bytes) }))
+  };
+}
+
+// The ids of the project's threads that carry a size: a row gains or loses its badge only in a
+// rebuild, so a change here forces one.
+function projectWorktreeSizeIds(projectId) {
+  const ids = [];
+  for (const [tid, entry] of state.worktreeSizes) if (entry.pid === projectId) ids.push(tid);
+  return ids.sort().join("\n");
+}
+
+function rememberWorkspaceSizes(pid, response) {
+  const projectId = String(pid);
+  const idsBefore = projectWorktreeSizeIds(projectId);
+  for (const [tid, entry] of state.worktreeSizes) {
+    if (entry.pid === projectId) state.worktreeSizes.delete(tid);
+  }
+  for (const raw of response.threads) {
+    const size = raw && raw.id !== undefined && raw.id !== null
+      ? normalizedWorkspaceSize(raw.worktree_size) : null;
+    if (size) state.worktreeSizes.set(String(raw.id), { pid:projectId, size });
+  }
+  const checkout = normalizedWorkspaceSize(response.checkout_size);
+  if (checkout) state.checkoutSizes.set(projectId, checkout);
+  else state.checkoutSizes.delete(projectId);
+  if (projectWorktreeSizeIds(projectId) !== idsBefore) state.renderedThreadBoxes.delete(projectId);
+}
+
+function forgetProjectWorkspaceSizes(projectId) {
+  for (const [tid, entry] of state.worktreeSizes) {
+    if (entry.pid === projectId) state.worktreeSizes.delete(tid);
+  }
+  state.checkoutSizes.delete(projectId);
+  state.renderedThreadBoxes.delete(projectId);
+}
+
+function workspaceSizeLevel(bytes) {
+  if (bytes >= WORKSPACE_SIZE_RED_BYTES) return "red";
+  return bytes >= WORKSPACE_SIZE_YELLOW_BYTES ? "yellow" : "green";
+}
+
+// Rounded down, so a size shown as 5.0G or 10.0G is never below the colour it carries.
+function workspaceSizeText(bytes) {
+  if (bytes < WORKSPACE_SIZE_GIB) return `${Math.floor(bytes / WORKSPACE_SIZE_MIB)}M`;
+  const gib = bytes / WORKSPACE_SIZE_GIB;
+  return gib >= 100 ? `${Math.floor(gib)}G` : `${(Math.floor(gib * 10) / 10).toFixed(1)}G`;
+}
+
+// Rounded down like the badge, so the tooltip never reads "5.00 GiB (under 5 GiB)".
+function workspaceSizeLongText(bytes) {
+  return bytes < WORKSPACE_SIZE_GIB
+    ? `${(Math.floor(bytes / WORKSPACE_SIZE_MIB * 10) / 10).toFixed(1)} MiB`
+    : `${(Math.floor(bytes / WORKSPACE_SIZE_GIB * 100) / 100).toFixed(2)} GiB`;
+}
+
+// Clock time, with the date when it is not today. Nothing repaints a badge whose values have not
+// changed, so a relative "3 min ago" would go stale.
+function workspaceSizeClock(value) {
+  const date = value ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return "an unknown time";
+  const time = date.toLocaleTimeString([], { hour:"2-digit", minute:"2-digit" });
+  if (date.toDateString() === new Date().toDateString()) return time;
+  return `${date.toLocaleDateString([], { year:"numeric", month:"short", day:"numeric" })} ${time}`;
+}
+
+// What a badge shows: `text` with its markers, `level` for the colour, and the lines of its
+// tooltip. A `partial` size is a lower bound (`+`); an `error` keeps the last size (`!`).
+function workspaceSizeView(size, label) {
+  const lines = [];
+  let text, level, markers = "";
+  if (size.bytes === null) {
+    level = "unknown";
+    text = size.error ? "?" : "…";
+    lines.push(size.error
+      ? `${label}: not measured. The attempt at ${workspaceSizeClock(size.attempted_at)} failed: ${size.error}`
+      : `${label}: not measured yet`);
+  } else {
+    level = workspaceSizeLevel(size.bytes);
+    text = workspaceSizeText(size.bytes);
+    const range = level === "red" ? "10 GiB or more" : (level === "yellow" ? "5 to 10 GiB" : "under 5 GiB");
+    lines.push(`${label}: ${workspaceSizeLongText(size.bytes)} (${range})`);
+    lines.push(`Measured ${workspaceSizeClock(size.measured_at)}`);
+    if (size.partial) {
+      markers += "+";
+      const n = size.unreadable_dirs;
+      lines.push(`At least this much: ${n} unreadable director${n === 1 ? "y was" : "ies were"} skipped`);
+    }
+    if (size.error) {
+      markers += "!";
+      lines.push(`The attempt at ${workspaceSizeClock(size.attempted_at)} failed: ${size.error}. ` +
+        `The size is from ${workspaceSizeClock(size.measured_at)}.`);
+    }
+  }
+  if (size.path) lines.push(size.path);
+  const dirs = size.large_dirs.slice(0, WORKSPACE_SIZE_TOOLTIP_DIRS);
+  if (dirs.length) {
+    lines.push("Large directories:");
+    for (const dir of dirs) lines.push(`  ${dir.path}  ${workspaceSizeText(dir.bytes)}`);
+  }
+  return { text:text + markers, level, tooltip:lines.join("\n") };
+}
+
+// Paints a sidebar badge; with no size it is hidden. `data-tid` / `data-size-pid` on the badge
+// itself let a size-only refresh find it while a rename has the row's title element detached.
+function paintWorkspaceSizeBadge(el, size, label) {
+  if (!size) {
+    el.hidden = true;
+    el.className = "size-badge";
+    el.textContent = "";
+    el.removeAttribute("title");
+    el.removeAttribute("aria-label");
+    return;
+  }
+  const view = workspaceSizeView(size, label);
+  el.hidden = false;
+  el.className = `size-badge mono size-${view.level}`;
+  el.textContent = view.text;
+  el.title = view.tooltip;
+  el.setAttribute("aria-label", view.tooltip.split("\n")[0]);
+}
+
+function paintProjectCheckoutSize(pid) {
+  const projectId = String(pid);
+  for (const el of document.querySelectorAll(".size-badge[data-size-pid]")) {
+    if (el.dataset.sizePid === projectId) {
+      paintWorkspaceSizeBadge(el, state.checkoutSizes.get(projectId), "Main checkout");
+    }
+  }
+}
+
+// After a list that changed only sizes: the rows stand, their badges are repainted in place.
+function paintProjectWorkspaceSizes(pid) {
+  const projectId = String(pid);
+  paintProjectCheckoutSize(projectId);
+  for (const el of document.querySelectorAll(".size-badge[data-tid]")) {
+    const entry = state.worktreeSizes.get(el.dataset.tid);
+    if (entry && entry.pid === projectId) paintWorkspaceSizeBadge(el, entry.size, "Worktree");
+  }
+}
+
+// The size of the workspace the open thread works in, and which workspace that is: its own
+// worktree; else the worktree of the listed thread it shares a root with (a sub-agent working in
+// its owner's); else the project's checkout. `currentThreadWorkspaceRoot()` is not used: its
+// fallback to the project's `dir` is not the server's `workspace_root ?? dir`. Null on a draft, for
+// a thread the list does not know yet, and when the list carries no sizes.
+function openThreadWorkspaceSize() {
+  const pid = state.projectId ? String(state.projectId) : "";
+  const tid = state.threadId ? String(state.threadId) : "";
+  if (!pid || !tid || isDraftThread() || !state.checkoutSizes.has(pid)) return null;
+  const own = state.worktreeSizes.get(tid);
+  if (own) return { size:own.size, context:"This thread's worktree", label:"Worktree" };
+  const meta = knownThreadForId(pid, tid);
+  if (!meta) return null;
+  const root = meta.workspace_root;
+  if (root) {
+    for (const thread of knownProjectThreads(pid)) {
+      const entry = state.worktreeSizes.get(String(thread.id));
+      if (!entry || thread.workspace_root !== root) continue;
+      const owner = String(thread.title || "").trim() || String(thread.id).slice(0, 8);
+      return { size:entry.size, context:`Worktree of ${owner}`, label:"Worktree" };
+    }
+  }
+  return { size:state.checkoutSizes.get(pid), context:CHECKOUT_SIZE_CONTEXT, label:"Main checkout" };
+}
+
+function renderDiskButton() {
+  const wrap = $("diskWrap");
+  if (!wrap) return;
+  const found = openThreadWorkspaceSize();
+  wrap.hidden = !found;
+  if (!found) {
+    $("diskMenu").hidden = true;
+    return;
+  }
+  const view = workspaceSizeView(found.size, found.label);
+  const btn = $("diskBtn");
+  btn.className = `badge disk-btn size-${view.level}`;
+  btn.title = view.tooltip;
+  btn.setAttribute("aria-label", `Workspace size: ${view.tooltip.split("\n")[0]}`);
+  $("diskSize").textContent = view.text;
+  if (!$("diskMenu").hidden) renderDiskMenu();
+}
+
+function diskRemeasureState(found) {
+  const pending = state.diskRemeasure;
+  if (!pending || pending.tid !== String(state.threadId || "")) return null;
+  // A requested walk always publishes, with a new `attempted_at` (spec SZ7).
+  if (pending.requested && pending.attemptedAt !== found.size.attempted_at) {
+    state.diskRemeasure = null;
+    return null;
+  }
+  return pending;
+}
+
+function renderDiskMenu() {
+  const menu = $("diskMenu");
+  const found = openThreadWorkspaceSize();
+  if (!found) { menu.hidden = true; return; }
+  const size = found.size;
+  const pending = diskRemeasureState(found);
+  const notMeasuredYet = size.bytes === null && !size.error;
+  // Rebuilt only when something shown changed, so a refresh does not take focus off the button.
+  const key = JSON.stringify([found, pending && pending.requested, !!pending]);
+  if (menu.dataset.key === key && menu.firstChild) return;
+  menu.dataset.key = key;
+  const view = workspaceSizeView(size, found.label);
+  let summary;
+  if (size.bytes === null) {
+    summary = size.error ? "Not measured: the first attempt failed." : "Not measured yet.";
+  } else {
+    summary = `${workspaceSizeLongText(size.bytes)} · measured ${workspaceSizeClock(size.measured_at)}`;
+  }
+  const notes = [];
+  if (size.partial) {
+    const n = size.unreadable_dirs;
+    notes.push(`At least this much: ${n} unreadable director${n === 1 ? "y was" : "ies were"} skipped.`);
+  }
+  if (size.error) {
+    notes.push(`The attempt at ${workspaceSizeClock(size.attempted_at)} failed: ${size.error}` +
+      (size.bytes === null ? "" : ` The size is from ${workspaceSizeClock(size.measured_at)}.`));
+  }
+  const dirs = size.large_dirs.map(dir => {
+    const depth = dir.path.split("/").length - 1;
+    return `<div class="disk-dir" style="padding-left:${Math.min(depth, 8) * 12}px" title="${escapeAttr(dir.path)}">
+      <span class="disk-dir-path mono">${escapeHtml(dir.path)}</span>
+      <span class="disk-dir-size mono">${escapeHtml(workspaceSizeText(dir.bytes))}</span>
+    </div>`;
+  }).join("");
+  const buttonText = pending && pending.requested ? "Re-measure requested" : "Re-measure";
+  const buttonTitle = notMeasuredYet
+    ? "The first measurement is already on its way."
+    : "Measure this workspace again now";
+  menu.innerHTML = `
+    <div class="disk-head">
+      <strong>Workspace size</strong>
+      <button id="diskClose" type="button">Close</button>
+    </div>
+    <div class="disk-context">${escapeHtml(found.context)}</div>
+    <div class="disk-summary size-${view.level}">${escapeHtml(summary)}</div>
+    ${size.path ? `<div class="disk-path mono">${escapeHtml(size.path)}</div>` : ""}
+    ${notes.map(note => `<div class="disk-note">${escapeHtml(note)}</div>`).join("")}
+    ${size.bytes === null ? "" : `<div class="disk-section">
+      <div class="disk-section-title">Large directories</div>
+      ${dirs || `<div class="muted">None large enough to list.</div>`}
+    </div>`}
+    <div class="disk-actions">
+      <button id="diskRemeasure" type="button" title="${escapeAttr(buttonTitle)}"
+        ${notMeasuredYet || pending ? "disabled" : ""}>${escapeHtml(buttonText)}</button>
+    </div>`;
+  $("diskClose").onclick = () => { $("diskMenu").hidden = true; };
+  $("diskRemeasure").onclick = requestDiskRemeasure;
+}
+
+async function requestDiskRemeasure() {
+  const pid = state.projectId ? String(state.projectId) : "";
+  const tid = state.threadId ? String(state.threadId) : "";
+  const found = openThreadWorkspaceSize();
+  if (!pid || !tid || !found) return;
+  // The baseline is taken before the request: the walk it asks for may publish before the answer
+  // is processed, and a later baseline would then wait for a walk that already came.
+  const pending = { tid, attemptedAt:found.size.attempted_at, requested:false };
+  state.diskRemeasure = pending;
+  renderDiskMenu();
+  try {
+    await api("POST",
+      `/api/projects/${encodeURIComponent(pid)}/threads/${encodeURIComponent(tid)}/workspace-size/refresh`);
+    if (state.diskRemeasure !== pending) return;
+    pending.requested = true;
+  } catch (e) {
+    // Reported even when the popover has moved on: the click still failed.
+    notice("Re-measure failed: " + apiFailureMessage(e), "error");
+    if (state.diskRemeasure !== pending) return;
+    state.diskRemeasure = null;
+  }
+  if (!$("diskMenu").hidden) renderDiskMenu();
+}
+
+function toggleDiskMenu() {
+  const menu = $("diskMenu");
+  menu.hidden = !menu.hidden;
+  if (!menu.hidden) {
+    $("tasksMenu").hidden = true;
+    $("subagentsMenu").hidden = true;
+    $("mcpMenu").hidden = true;
+    $("usageMenu").hidden = true;
+    // "Re-measure requested" lasts until the walk publishes or the popover closes.
+    state.diskRemeasure = null;
+    delete menu.dataset.key;
+    renderDiskMenu();
+  }
+}
+
 function threadRow(pid, t) {
   const deletion = state.threadDeletions.get(String(t.id));
   if (deletion) return deletingThreadRow(pid, t, deletion);
@@ -1840,6 +2212,14 @@ function threadRow(pid, t) {
   menuBtn.type = "button"; menuBtn.className = "thread-menu-btn";
   menuBtn.textContent = "..."; menuBtn.title = "Thread actions";
   menuBtn.setAttribute("aria-label", "Thread actions");
+  // The worktree's size, a sibling of the title element: renames rebuild that element's contents.
+  const worktreeSize = state.worktreeSizes.get(String(t.id));
+  let sizeBadge = null;
+  if (worktreeSize) {
+    sizeBadge = document.createElement("span");
+    sizeBadge.dataset.tid = t.id;
+    paintWorkspaceSizeBadge(sizeBadge, worktreeSize.size, "Worktree");
+  }
 
   const menu = document.createElement("div"); menu.className = "thread-menu"; menu.hidden = true;
   const rename = document.createElement("button");
@@ -1871,7 +2251,8 @@ function threadRow(pid, t) {
     closeThreadMenus();
     menu.hidden = !wasHidden;
   };
-  row.append(el, menuBtn, menu);
+  if (sizeBadge) row.append(el, sizeBadge, menuBtn, menu);
+  else row.append(el, menuBtn, menu);
   return row;
 }
 
@@ -1973,6 +2354,18 @@ function rememberProjectThreadDeletions(pid, summaries) {
   for (const [tid, entry] of state.threadDeletions) {
     if (entry.pid === projectId && !listed.has(tid)) state.threadDeletions.delete(tid);
   }
+}
+
+// The project's deletion records as its rows show them (when a record was last heard from shows
+// nowhere), so a list that changed nothing but sizes can tell it changed none of them either.
+function projectThreadDeletionsKey(projectId) {
+  const entries = [];
+  for (const [tid, entry] of state.threadDeletions) {
+    if (entry.pid !== projectId) continue;
+    entries.push([tid, entry.state, entry.deleted, entry.total, entry.error, entry.stale]);
+  }
+  entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return JSON.stringify(entries);
 }
 
 function expireThreadDeletionTombstones() {
@@ -2297,12 +2690,16 @@ function scheduleStaleThreadListRefresh() {
 
 async function refreshKnownThreadLists() {
   const ids = Array.from(state.projectThreads.keys());
+  const rebuildsBefore = state.threadListRebuilds;
   await Promise.all(ids.map(pid => loadThreads(pid)));
   // Ids this refresh resolved get their budget back, so a thread that later disappears and returns
   // is not permanently barred from triggering one.
   for (const tid of Array.from(staleThreadRefreshAttempts.keys())) {
     if (knownThreadMeta(tid)) staleThreadRefreshAttempts.delete(tid);
   }
+  // Lists that changed only sizes kept their rows, so their indicators and the Agents popover
+  // stand; repainting the popover would reset it while it is open.
+  if (state.threadListRebuilds === rebuildsBefore) return;
   renderAllThreadActivityIndicators();
   renderSubagentsButton();
 }
@@ -2609,6 +3006,7 @@ function applyThreadSummary(pid, summary) {
   renderProjectThreads(projectId);
   renderParentThreadButton();
   renderSubagentsButton();
+  renderDiskButton();
   if (state.threadId && String(state.threadId) === result.threadId) {
     renderCurrentThreadMetadata();
   }
@@ -3422,6 +3820,9 @@ function openDraftThread(pid) {
   $("subagentsMenu").hidden = true;
   $("mcpMenu").hidden = true;
   $("usageMenu").hidden = true;
+  $("diskMenu").hidden = true;
+  state.diskRemeasure = null;
+  renderDiskButton();
   renderMcpButton();
   renderSubagentsButton();
   loadProjectModels(pid);   // load this project's model list (config + discovery + Codex names)
@@ -3520,6 +3921,9 @@ async function openThread(pid, tid, title, opts) {
   $("subagentsMenu").hidden = true;
   $("mcpMenu").hidden = true;
   $("usageMenu").hidden = true;
+  $("diskMenu").hidden = true;
+  state.diskRemeasure = null;
+  renderDiskButton();
   renderMcpButton();
   renderSubagentsButton();
   loadGitStatus(pid);
@@ -4976,6 +5380,8 @@ function syncDerivedThreadCommon(tid) {
   }
   renderParentThreadButton();
   renderSubagentsButton();
+  // The header's "Worktree of ‹owner›" names a thread whose title this may have changed.
+  renderDiskButton();
 }
 
 function renderCurrentThreadMetadata() {
@@ -8795,6 +9201,7 @@ function toggleSubagentsMenu() {
     $("tasksMenu").hidden = true;
     $("mcpMenu").hidden = true;
     $("usageMenu").hidden = true;
+    $("diskMenu").hidden = true;
     renderSubagentsMenu();
   }
 }
@@ -8893,6 +9300,7 @@ function toggleTasksMenu() {
     $("subagentsMenu").hidden = true;
     $("mcpMenu").hidden = true;
     $("usageMenu").hidden = true;
+    $("diskMenu").hidden = true;
     renderTasksMenu();
   }
 }
@@ -8900,6 +9308,14 @@ $("tasksBtn").onclick = (e) => { e.stopPropagation(); toggleTasksMenu(); };
 $("tasksMenu").onclick = (e) => e.stopPropagation();
 $("subagentsBtn").onclick = (e) => { e.stopPropagation(); toggleSubagentsMenu(); };
 $("subagentsMenu").onclick = (e) => e.stopPropagation();
+$("diskBtn").onclick = (e) => { e.stopPropagation(); toggleDiskMenu(); };
+$("diskMenu").onclick = (e) => e.stopPropagation();
+document.addEventListener("click", (e) => {
+  const menu = $("diskMenu");
+  if (menu.hidden) return;
+  if (e.target.closest && e.target.closest(".disk-wrap")) return;
+  menu.hidden = true;
+});
 document.addEventListener("click", (e) => {
   const menu = $("subagentsMenu");
   if (menu.hidden) return;
@@ -10592,6 +11008,7 @@ function toggleMcpMenu() {
     $("tasksMenu").hidden = true;
     $("subagentsMenu").hidden = true;
     $("usageMenu").hidden = true;
+    $("diskMenu").hidden = true;
     renderMcpMenu();
     loadMcpServers({ announce:false });
   }
@@ -12565,7 +12982,7 @@ function setThreadTitle(t) {
     ? `<span class="crumb">${escapeHtml(proj)}</span> / ${escapeHtml(t)}`
     : escapeHtml(t);
 }
-const ESCAPABLE_MENUS = ["settingsMenu", "modelPickerMenu", "turnPickerMenu", "tasksMenu", "subagentsMenu", "mcpMenu", "usageMenu"];
+const ESCAPABLE_MENUS = ["settingsMenu", "modelPickerMenu", "turnPickerMenu", "tasksMenu", "subagentsMenu", "diskMenu", "mcpMenu", "usageMenu"];
 function escapableMenuOpen() {
   // The drawer class can outlive a resize from phone to desktop width, where the drawer isn't shown.
   // #mobileBar, not #btnMenu: the breakpoint hides the bar, and a hidden ancestor doesn't change a
@@ -12649,6 +13066,7 @@ function toggleUsageMenu() {
     $("tasksMenu").hidden = true;
     $("subagentsMenu").hidden = true;
     $("mcpMenu").hidden = true;
+    $("diskMenu").hidden = true;
     renderUsageMenu();
   }
 }

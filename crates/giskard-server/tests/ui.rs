@@ -4432,3 +4432,88 @@ fn has_bare_fr_track(value: &str) -> bool {
                 .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'))
         })
 }
+
+#[test]
+fn browser_keeps_workspace_sizes_beside_the_thread_projection() {
+    let source = app_js();
+    // Sizes are read off the list response in one place, into the side maps, after the generation
+    // check and whatever reconciliation decides; no summary field ever carries one.
+    assert_eq!(source.matches("worktree_size").count(), 1);
+    assert_eq!(source.matches("checkout_size").count(), 1);
+    let run = between(
+        source,
+        "function runProjectThreadRefresh(pid, refresh) {",
+        "function renderProjectThreads(pid) {",
+    );
+    assert_order(
+        run,
+        "if (generation !== refresh.wantedGeneration) continue;",
+        "rememberWorkspaceSizes(pid, response);",
+    );
+    assert_order(
+        run,
+        "rememberWorkspaceSizes(pid, response);",
+        "const reconciliation = rememberProjectThreads(",
+    );
+    assert!(run.contains("if (!reconciliation.rebuilt) paintProjectWorkspaceSizes(pid);"));
+
+    // A list that changed nothing but sizes returns before the rows, the Agents popover and the
+    // sub-agent link cache are touched.
+    let remember = between(
+        source,
+        "function rememberProjectThreads(pid, threads, conflictThreadIds, locallyDeletingThreadIds) {",
+        "function knownProjectThreads(pid) {",
+    );
+    assert!(
+        remember.contains("state.renderedThreadBoxes.has(projectId)")
+            && remember.contains("projectThreadDeletionsKey(projectId) === deletionsBefore")
+            && remember.contains("sameThreadProjection(previousThreads, normalized)")
+    );
+    assert_order(
+        remember,
+        "return { stale, malformed:false, conflicts, rebuilt:false };",
+        "state.projectThreads.set(projectId, normalized);",
+    );
+    assert_order(
+        remember,
+        "return { stale, malformed:false, conflicts, rebuilt:false };",
+        "renderSubagentsButton();",
+    );
+    let projects = between(
+        source,
+        "async function loadProjects() {",
+        "function restoreLastThread(listedProjectIds) {",
+    );
+    assert!(projects.contains("state.renderedThreadBoxes.clear();"));
+    let refresh_all = between(
+        source,
+        "async function refreshKnownThreadLists() {",
+        "function knownThreadForId(pid, tid) {",
+    );
+    assert_order(
+        refresh_all,
+        "if (state.threadListRebuilds === rebuildsBefore) return;",
+        "renderSubagentsButton();",
+    );
+
+    // The row badge is a sibling of the title element, which renames rebuild; a row being deleted
+    // shows none.
+    let row = between(
+        source,
+        "function threadRow(pid, t) {",
+        "function deletingThreadRow(",
+    );
+    assert!(row.contains("paintWorkspaceSizeBadge(sizeBadge, worktreeSize.size, \"Worktree\");"));
+    assert!(row.contains("row.append(el, sizeBadge, menuBtn, menu);"));
+    let deleting = between(
+        source,
+        "function deletingThreadRow(",
+        "function applyThreadTitleToElement(",
+    );
+    assert!(!deleting.contains("paintWorkspaceSizeBadge") && !deleting.contains("worktreeSizes"));
+
+    // Sizes come only from a list whose rows are all valid, as reconciliation rejects the others.
+    assert!(run.contains(
+        "if (response.threads.every(raw => validThreadProjection(\"summary\", threadListSummary(raw)))) {"
+    ));
+}

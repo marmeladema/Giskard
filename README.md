@@ -620,6 +620,12 @@ walked from its repository top level with the data directory left out.
   size until it is re-measured on request or the server restarts.
 - Results live in memory only, so a restart measures again. The thread list carries them
   (`docs/api-endpoints.md`), and a change makes connected browsers refetch it.
+- The browser shows each worktree's size on its thread's row in the sidebar, archived rows
+  included, and each checkout's on its project's row. The thread header's **Disk** badge shows the
+  size of the workspace the open thread works in (a sub-agent's is its owner's worktree); click it
+  for the large directories and a **Re-measure** button. Green is below 5 GiB, yellow below
+  10 GiB, red from 10 GiB; `+` marks a lower bound (unreadable directories were skipped) and `!` a failed
+  latest attempt, whose size is from the last success.
 - There is no setting, and nothing is ever deleted: it only reports.
 - Sizes can overlap, so their sum can exceed what the disk holds. A file hard-linked or reflinked
   into two workspaces counts in each. Two projects in subdirectories of one repository each measure

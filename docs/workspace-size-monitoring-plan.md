@@ -1,6 +1,6 @@
 # Workspace size monitoring — plan
 
-Status: in progress; M1 to M3 are implemented. Date: 2026-12-11. Revised after two independent
+Status: in progress; M1 to M4 are implemented. Date: 2026-12-11. Revised after two independent
 reviews against the code, and redesigned to serve sizes through the thread list (see §11).
 
 Show how much disk space each thread's workspace uses, so a full disk can be traced to the worktree
@@ -556,11 +556,16 @@ All of this is in `crates/giskard-server/static/` (`app.js`, `app.css`, `index.h
   an open popover's contents), and discards the project's sub-agent link cache. Size changes can
   now come every few seconds, so this would close an open row menu or Agents popover and throw away
   an inline rename (`beginRenameThread` swaps the title for an `<input>`) far more often than today.
-  - `rememberProjectThreads` skips all of that and returns early when all three hold:
+  - `rememberProjectThreads` skips all of that and returns early when all of these hold:
     - the reconciled list is deep-equal, in order, to the previous `state.projectThreads` entry;
     - the response changed none of the project's deletion records (`rememberProjectThreadDeletions`);
+    - the open thread's title and mode did not change (that path repaints the thread view);
     - the project's box has been rendered since the last `loadProjects()`, which rebuilds every
-      box empty while the cache still holds the lists (a per-project flag `loadProjects()` clears).
+      box empty while the cache still holds the lists (a per-project flag `loadProjects()` clears),
+      and the set of the project's threads carrying a size is unchanged (a row gains or loses its
+      badge only in a rebuild, so a change there clears the same flag).
+  - Sizes are taken only from a list whose rows are all valid: reconciliation rejects the others
+    whole, and the maps must not run ahead of the rows.
   - The caller then updates the badges in place (project row by project id, thread rows by a
     `data-tid` on the badge itself, since the `.thread[data-tid]` element is detached during a
     rename) and repaints the header badge.
@@ -881,7 +886,8 @@ each worktree's and each checkout's size, kept current by the existing invalidat
   - hidden on a draft, and everywhere when the list carries no sizes;
   - a size-only refetch keeps an open row menu, an open Agents popover and an in-progress rename,
     and updates the badges, including the renaming row's; a refetch with another change still
-    rebuilds; a badge survives a rename;
+    rebuilds; a badge survives a rename (the replay server's scripted harness gains the no-op
+    `set_thread_name` it lacked, so a rename can be committed there);
   - a size change at an unchanged `revision` logs no "Conflicting thread snapshots" error;
   - adding a project while lists are cached (`loadProjects()` rebuilds the sidebar) leaves every
     existing project with its rows and its checkout badge;
