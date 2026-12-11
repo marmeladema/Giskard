@@ -1223,6 +1223,15 @@ impl AgentHarness for ScriptedHarness {
         Ok(())
     }
 
+    // The scripted threads have no native name to keep in step; Giskard's record holds the title.
+    async fn set_thread_name(
+        &self,
+        _thread: &ThreadHandle,
+        _name: &str,
+    ) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
     async fn shutdown(&self) -> Result<(), HarnessError> {
         Ok(())
     }

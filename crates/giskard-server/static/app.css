@@ -296,6 +296,43 @@
   .subagent-card.waiting { border-color:#e3b341; background:rgba(227,179,65,.12); }
   .subagents-summary.waiting { color:#ffd97d; }
   .subagent-card-meta { color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  /* Workspace sizes: the sidebar badges (worktree rows, project rows) and the header's Disk badge.
+     Colour follows the size (green below 5 GiB, yellow to 10 GiB, red above); the text always
+     carries the number, so colour is never the only signal. */
+  .size-badge {
+    flex:none; white-space:nowrap; padding:0 5px; border:1px solid var(--border); border-radius:10px;
+    color:var(--muted); font-size:10px; font-weight:400; line-height:16px; cursor:default;
+  }
+  .size-badge[hidden] { display:none; }
+  .size-badge.size-green, .disk-btn.size-green { color:#7ee787; border-color:#238636; }
+  .size-badge.size-yellow, .disk-btn.size-yellow { color:#f0d98c; border-color:#9e6a03; }
+  .size-badge.size-red, .disk-btn.size-red { color:#ff9d96; border-color:#da3633; }
+  .disk-wrap { position:relative; flex:none; }
+  .disk-wrap[hidden] { display:none; }
+  .disk-btn { display:flex; align-items:center; gap:6px; white-space:nowrap; }
+  .disk-btn.size-unknown { color:var(--muted); }
+  .disk-popover {
+    position:absolute; left:0; top:34px; z-index:35; width:min(440px, calc(100vw - 24px));
+    max-height:70vh; overflow:auto; padding:10px; border:1px solid var(--border);
+    border-radius:8px; background:var(--panel); box-shadow:0 20px 48px rgba(0,0,0,.45);
+  }
+  .disk-popover[hidden] { display:none; }
+  .disk-head { display:flex; align-items:center; gap:8px; margin-bottom:8px; }
+  .disk-head strong { flex:1; }
+  .disk-head button, .disk-actions button { font-size:12px; padding:4px 8px; }
+  .disk-context { color:var(--muted); font-size:12px; margin-bottom:6px; }
+  .disk-summary { font-size:13px; }
+  .disk-summary.size-green { color:#7ee787; }
+  .disk-summary.size-yellow { color:#f0d98c; }
+  .disk-summary.size-red { color:#ff9d96; }
+  .disk-path { margin-top:4px; color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+  .disk-note { margin-top:6px; color:#f0d98c; font-size:12px; overflow-wrap:anywhere; }
+  .disk-section { margin-top:8px; padding-top:8px; border-top:1px solid var(--border); }
+  .disk-section-title { margin-bottom:6px; color:var(--fg); font-size:11px; font-weight:600; text-transform:uppercase; }
+  .disk-dir { display:flex; align-items:center; gap:8px; min-width:0; font-size:12px; }
+  .disk-dir-path { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .disk-dir-size { flex:none; color:var(--muted); }
+  .disk-actions { display:flex; justify-content:flex-end; margin-top:10px; }
   .usage-wrap { position:relative; margin-left:auto; }
   .usage-btn { display:flex; align-items:center; gap:6px; }
   .usage-popover {
@@ -1236,9 +1273,9 @@
     .git-line-body { padding-left:10px; padding-right:10px; }
 
     /* Header menus anchor to their button (right-aligned). Tasks/MCP sit near the left edge, so on
-       phones their wide popovers spilled off the left of the screen. Pin all three below the header
+       phones their wide popovers spilled off the left of the screen. Pin them all below the header
        spanning the viewport width, so they open fully on-screen regardless of which button. */
-    .tasks-popover, .mcp-popover, .usage-popover {
+    .tasks-popover, .mcp-popover, .usage-popover, .disk-popover {
       position:fixed; left:12px; right:12px; top:86px; width:auto; max-height:calc(100dvh - 150px);
     }
 

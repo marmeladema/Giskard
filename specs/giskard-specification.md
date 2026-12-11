@@ -9,7 +9,14 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.116
+**Version:** 1.117
+
+> **Amendment — workspace sizes in the browser (1.117).** The thread list shows each worktree's
+> size on its thread's row, archived rows included, and each project's checkout size on the project
+> row; the thread header shows the size of the workspace the open thread works in, with its large
+> directories and a Re-measure button one click away. Sizes are coloured green below 5 GiB, yellow
+> to 10 GiB and red from 10 GiB. A thread-list refresh that changes nothing but sizes updates the
+> badges in place instead of rebuilding the list. See the changelog (SZ9–SZ12).
 
 > **Amendment — workspace size monitoring (1.116).** The server measures how much disk each
 > thread's workspace uses (every worktree, archived threads' included, and every project's
@@ -443,6 +450,46 @@
 > the intended frontend for the foreseeable future; treat every Dioxus/WASM/`giskard-ui` reference
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
+
+**Changelog (1.116 → 1.117), workspace sizes in the browser:**
+- **SZ9:** The browser keeps sizes beside the thread projection, never in it: thread id → worktree
+  size and project id → checkout size, filled from every thread list it applies (after the
+  generation check, and only when all its rows are valid), whatever reconciliation decides about
+  each row, each project's entries replaced as a whole. Badges read only these maps. The projection's whitelist would drop a size, and a size
+  change at an unchanged `revision` would otherwise read as a conflicting snapshot. Rename, archive
+  and mode responses carry no size and leave the maps alone. There is no poll: lists are fetched
+  when they are today, and `thread_catalog_changed` now also follows size changes (SZ7).
+- **SZ10:** Badges. Text is binary-unit and rounded down: `850M` below 1 GiB, `12.4G` from 1 GiB
+  (`123G` from 100 GiB), `…` not measured yet, `?` failed before any measurement. A lower bound
+  (`partial`) adds `+`, and a failed latest attempt with an older size adds `!`. Colour comes from
+  `bytes`: green below 5 GiB, yellow from 5 GiB, red from 10 GiB. The tooltip names the range, the
+  clock time of the measurement (with the date when it is not today; never a relative time, since
+  nothing repaints an unchanged badge), the walked path, up to five large directories, and for an
+  error when the failed attempt was. A thread row whose thread carries a `worktree_size` shows a
+  badge after its title, archived rows included; threads working in the checkout show none, and
+  neither do rows being deleted. The project row shows the checkout's badge between its name and its
+  `+` button. A server running no monitor lists neither field, so no badge shows anywhere.
+- **SZ11:** A thread list that changes nothing but sizes does not rebuild the project's rows. When
+  the reconciled list equals, in order, the one already held, the response changed none of the
+  project's deletion records, the open thread's title and mode did not change, and the project's
+  rows have been drawn since the project list was last rebuilt, the rows, the Agents popover and the
+  sub-agent link cache stay as they are; open row menus, an open Agents popover and an inline rename
+  survive. The badges are repainted in place, found by a thread id or project id on the badge itself,
+  and the header badge is repainted. A refresh of every list repaints activity indicators and the
+  Agents button only when some list was rebuilt. A change of which threads carry a size, or any
+  other difference, rebuilds as before.
+- **SZ12:** The thread header shows `Disk` and the size of the workspace the open thread works in:
+  its own worktree's; else that of the listed thread which carries a size and shares the open
+  thread's `workspace_root` (a sub-agent working in its owner's worktree); else the project's
+  checkout's. It is hidden on a draft, for a thread the list does not know yet, and when the list
+  carries no `checkout_size`. Its popover shows which workspace it is ("This thread's worktree",
+  "Worktree of ‹owner›", or the main checkout shared by threads without a worktree), the walked
+  path, the total and its time, the large directories indented by depth, and a Re-measure button
+  that posts the open thread's refresh route (SZ8). Re-measure is disabled while the first
+  measurement is pending; after a `202` it reads "Re-measure requested" until the entry's
+  `attempted_at` changes or the popover closes; any other answer shows a notice and re-enables it.
+  The popover follows the other header popovers: one open at a time, closed by Escape or an outside
+  click, pinned across the screen on a phone.
 
 **Changelog (1.115 → 1.116), workspace size monitoring:**
 - **SZ1:** Report-only. The monitor measures and serves sizes; it deletes, caps and blocks nothing.
