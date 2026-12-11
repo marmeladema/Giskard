@@ -22,6 +22,7 @@ mod thread_metadata;
 pub mod thread_runtime;
 pub mod throttle;
 pub mod tokens;
+pub mod workspace_sizes;
 pub mod worktree;
 mod ws;
 
