@@ -1,7 +1,7 @@
 # Workspace size monitoring — plan
 
-Status: proposed, not implemented. Date: 2026-12-11. Revised after two independent reviews against
-the code, and redesigned to serve sizes through the thread list (see §11).
+Status: in progress; M1 and M2 are implemented. Date: 2026-12-11. Revised after two independent
+reviews against the code, and redesigned to serve sizes through the thread list (see §11).
 
 Show how much disk space each thread's workspace uses, so a full disk can be traced to the worktree
 or checkout that filled it. Worktrees live under Giskard's data directory
@@ -396,10 +396,14 @@ project, its checkout's `WorkspaceSize` and one per worktree owner (§6). `list_
 - **Busy and walking state are not published.** They change every few minutes on every busy root,
   and publishing them would send an invalidation for nothing but that. The header already shows
   whether a thread's turn is running.
-- **Catalog changes publish silently.** A new root enters the table as "not measured yet", which is
-  what `list_threads` shows for a worktree owner missing from the table anyway. A removed root
-  belongs to a thread or project that is already gone from the list, and the deletion sent its own
-  invalidation.
+- **Catalog changes mostly publish silently.** The table is rebuilt, but nothing is announced:
+  - a new root enters the table as "not measured yet", which is what `list_threads` shows for a
+    worktree owner missing from the table anyway;
+  - a removed root belongs to a thread or project that is already gone from the list, and the
+    deletion sent its own invalidation.
+  - The exception is a project joining a root already measured: a project created on a directory
+    another project's checkout covers. Its list showed "not measured yet" and now shows a size,
+    so it is announced like a finished walk.
 - **Invalidation.** After a change the monitor first replaces the table (a `watch` of an `Arc`),
   then calls `Hub::invalidate_thread_catalog` once, so a refetch the invalidation triggers sees the
   new values. The message names no project (the argument only labels a log line, so it gets one of
@@ -725,7 +729,7 @@ results, so no intermediate state walks disks without a way to see what it found
 
   | Level | `action` | Fields / when |
   |---|---|---|
-  | `debug` | `workspace_size_walk_started` | `path`, `lane` |
+  | `debug` | `workspace_size_walk_started` | `workspace_root`, `lane` (a checkout's walked path is only known on the walker thread) |
   | `debug` | `workspace_size_measured` | `project_id`, `thread_id` (worktrees), `path`, `bytes`, `entries`, `duration_ms`, `unreadable_dirs`, `lane`, `changed` |
   | `debug` | `workspace_size_published` | The projects invalidated, when the throttle sends. |
   | `warn` / `info` | `workspace_size_failed` / `workspace_size_recovered` | On transitions only, as `log_changes` in `disk_usage.rs` does. A root that left the catalog by the next tick (a worktree removed by thread deletion) is dropped without a `warn`. |
@@ -753,6 +757,8 @@ results, so no intermediate state walks disks without a way to see what it found
   queued request is a no-op;
 - a request for a root being walked (in either lane) is walked again after that walk, and the
   second walk publishes even when unchanged;
+- a failure keeps the last walked path when it got nowhere, and records the path it tried
+  otherwise;
 - a request consumed by the busy lane still publishes an unchanged result;
 - a root removed from the catalog is cancelled mid-walk and its result discarded, without a `warn`;
 - a root error keeps the previous bytes, logs once, and logs recovery;
@@ -766,14 +772,18 @@ results, so no intermediate state walks disks without a way to see what it found
   - a requested walk failing with the same error as before publishes a new `attempted_at` only,
     keeping `bytes` and `measured_at`;
   - a repeated identical error sends nothing; a new error text, and recovery, each send one;
-  - a catalog update that adds or removes roots sends nothing;
+  - a catalog update that adds or removes roots rebuilds the table and sends nothing (the monitor,
+    while its first walk is still blocked);
+  - a project joining an already-measured checkout is announced, one joining an unmeasured one
+    is not;
   - the table is replaced before the invalidation is sent;
   - the throttle: the first change goes out at once, and a burst within `PUBLISH_GAP` goes out
     once, when the gap ends, independent of `TICK` (the monitor's timer arm, with a long test
     tick);
 - the size table lookups: `None` when not running, "not measured yet" for an unknown owner;
 - shutdown returns promptly while a scripted walk blocks (as
-  `blocked_path_does_not_block_other_checks_or_shutdown` does);
+  `blocked_path_does_not_block_other_checks_or_shutdown` does), and the walk finds itself
+  cancelled;
 - only the walker thread's nice value changes (Linux);
 - `Default` is not running: lookups give `None`, and refresh gives `Stopped`.
 

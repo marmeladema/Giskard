@@ -494,6 +494,41 @@ pub struct DiskUsagePath {
     pub error: Option<String>,
 }
 
+/// Disk usage of one workspace: a thread's worktree, or a project's main checkout. Carried by the
+/// thread list (`ThreadSummary::worktree_size`, `ListThreadsResponse::checkout_size`). An entry
+/// with no `bytes` is not measured yet.
+///
+/// `bytes`, `measured_at`, `partial`, `unreadable_dirs` and `large_dirs` describe the last
+/// successful measurement and survive a later failure, which sets `error`. An entry changes only
+/// when one of its values does (or a requested re-measure completes), so a later walk that finds
+/// the same values leaves both times as they were.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSize {
+    /// The directory last walked, successfully or not: a worktree's whole checkout, or a
+    /// checkout's repository top level. `None` before the first walk gets that far.
+    pub path: Option<String>,
+    /// Disk usage in bytes, `du` style. `None` until the first successful measurement.
+    pub bytes: Option<u64>,
+    /// When the successful walk that produced `bytes` ended.
+    pub measured_at: Option<DateTime<Utc>>,
+    /// When the walk behind this entry's latest change ended, successful or not.
+    pub attempted_at: Option<DateTime<Utc>>,
+    /// The measurement skipped directories it could not read, so `bytes` is a lower bound.
+    pub partial: bool,
+    pub unreadable_dirs: u64,
+    /// Why the last attempt failed, if it did.
+    pub error: Option<String>,
+    /// The directories that explain most of `bytes`, largest first.
+    pub large_dirs: Vec<WorkspaceLargeDir>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceLargeDir {
+    /// Relative to the walked directory.
+    pub path: String,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectSummary {
     pub id: ProjectId,

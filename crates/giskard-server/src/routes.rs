@@ -40,7 +40,7 @@ use crate::AppState;
 use crate::auth::{SESSION_COOKIE, auth_middleware, create_session_cookie};
 use crate::thread_graph::{
     descendant_deletion_order, effective_thread_workspace_root as effective_workspace_root,
-    graph_issue, load_thread_graph,
+    graph_issue, load_thread_graph, project_workspace_root,
 };
 
 const PROJECT_LIFECYCLE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1722,11 +1722,6 @@ async fn workspace_for_query(
     Ok(PathBuf::from(
         effective_workspace_root(&state.store, project, &thread).await?,
     ))
-}
-
-/// The project's own workspace, which is what a draft reads before any thread exists.
-fn project_workspace_root(project: &ProjectConfig) -> &str {
-    project.workspace_root.as_deref().unwrap_or(&project.dir)
 }
 
 /// Unwind the worktree created for a thread whose startup then failed.

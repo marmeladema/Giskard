@@ -99,6 +99,34 @@ pub(crate) async fn inherited_git_workspace(
     Ok(None)
 }
 
+/// [`inherited_git_workspace`] over a project's already loaded threads, for a caller that resolves
+/// every thread at once: no store reads and no logging. Returns the owning thread with its
+/// workspace. Stops, answering `None`, on the same malformed chains — a parent that is not in the
+/// graph, or a cycle.
+pub(crate) fn resolve_git_workspace<'a>(
+    graph: &'a HashMap<ThreadId, ThreadFile>,
+    thread: &'a ThreadFile,
+) -> Option<(&'a ThreadFile, &'a ThreadGitWorkspace)> {
+    let mut seen = HashSet::from([thread.id]);
+    let mut current = thread;
+    loop {
+        if let Some(workspace) = current.git_workspace.as_ref() {
+            return Some((current, workspace));
+        }
+        let parent = graph.get(&current.parent_thread_id?)?;
+        if !seen.insert(parent.id) {
+            return None;
+        }
+        current = parent;
+    }
+}
+
+/// The project's own workspace: where a thread without a worktree works, and what a draft reads
+/// before any thread exists.
+pub(crate) fn project_workspace_root(project: &ProjectConfig) -> &str {
+    project.workspace_root.as_deref().unwrap_or(&project.dir)
+}
+
 /// Resolves the one effective workspace policy shared by every loaded-thread caller.
 pub(crate) async fn effective_thread_workspace_root(
     store: &PersistStore,
@@ -108,13 +136,7 @@ pub(crate) async fn effective_thread_workspace_root(
     Ok(inherited_git_workspace(store, project.id, thread)
         .await?
         .map(|workspace| workspace.workspace_root().to_owned())
-        .unwrap_or_else(|| {
-            project
-                .workspace_root
-                .as_deref()
-                .unwrap_or(&project.dir)
-                .to_owned()
-        }))
+        .unwrap_or_else(|| project_workspace_root(project).to_owned()))
 }
 
 pub(crate) fn classify_existing_link(
@@ -619,5 +641,70 @@ mod tests {
         assert_eq!(cycle_order.len(), graph.len());
         assert_eq!(cycle_order.last(), Some(&root));
         assert_eq!(cycle_order.iter().filter(|id| **id == child).count(), 1);
+    }
+
+    /// The workspace size monitor resolves every thread of a project at once over the loaded graph;
+    /// it must answer exactly what the store-reading walk answers for each of them.
+    #[tokio::test]
+    async fn resolving_over_the_graph_agrees_with_the_store_walk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = PersistStore::new(dir.path().to_path_buf());
+        let project_id = ProjectId::new();
+        store
+            .create_project(project_id, "agreement", "/repo", "codex")
+            .await
+            .unwrap();
+
+        let [
+            owner,
+            child,
+            grandchild,
+            own,
+            dangling,
+            cycle_a,
+            cycle_b,
+            plain,
+        ] = std::array::from_fn(|_| ThreadId::new());
+        let mut files = vec![
+            thread(owner, ThreadKind::Primary, None),
+            thread(child, ThreadKind::Subagent, Some(owner)),
+            thread(grandchild, ThreadKind::Subagent, Some(child)),
+            thread(own, ThreadKind::Subagent, Some(owner)),
+            thread(dangling, ThreadKind::Subagent, Some(ThreadId::new())),
+            thread(cycle_a, ThreadKind::Subagent, Some(cycle_b)),
+            thread(cycle_b, ThreadKind::Subagent, Some(cycle_a)),
+            thread(plain, ThreadKind::Primary, None),
+        ];
+        files[0].git_workspace = Some(worktree("/worktrees/owner"));
+        files[3].git_workspace = Some(worktree("/worktrees/own"));
+        for file in &files {
+            store.save_thread(project_id, file).await.unwrap();
+        }
+        let graph = load_thread_graph(&store, project_id).await.unwrap();
+
+        let expected_owner = [
+            Some(owner),
+            Some(owner),
+            Some(owner),
+            Some(own),
+            None,
+            None,
+            None,
+            None,
+        ];
+        for (file, expected_owner) in files.iter().zip(expected_owner) {
+            let walked = inherited_git_workspace(&store, project_id, file)
+                .await
+                .unwrap()
+                .map(|workspace| workspace.workspace_root().to_string());
+            let resolved = resolve_git_workspace(&graph, &graph[&file.id]);
+            assert_eq!(
+                resolved.map(|(_, workspace)| workspace.workspace_root().to_string()),
+                walked,
+                "disagreement for {}",
+                file.id
+            );
+            assert_eq!(resolved.map(|(owner, _)| owner.id), expected_owner);
+        }
     }
 }
