@@ -466,7 +466,7 @@ struct BackgroundCommand {
     command: String,
     description: Option<String>,
     /// When the item started, for its duration.
-    started_at_ms: Option<i64>,
+    started_at_ms: i64,
     /// The output file the `tool_result` text names ("Output is being written to: …"), for a
     /// completion that no `task_notification` carries a path for.
     output_file: Option<PathBuf>,
@@ -675,7 +675,7 @@ struct OpenTool {
     /// The item's human-readable title (`tool_description`), for every item the call produces.
     description: Option<String>,
     /// When its `ItemStarted` was emitted.
-    started_at_ms: Option<i64>,
+    started_at_ms: i64,
 }
 
 enum ToolKind {
@@ -1970,13 +1970,12 @@ impl ClaudeMapper {
         output: BackgroundOutput,
         out: &mut Out,
     ) {
-        let duration_ms = match (command.started_at_ms, command.end_time_ms) {
-            (Some(start), Some(end)) => i64::try_from(end)
+        let duration_ms = command.end_time_ms.and_then(|end| {
+            i64::try_from(end)
                 .ok()
-                .and_then(|end| end.checked_sub(start))
-                .filter(|duration| *duration >= 0),
-            _ => None,
-        };
+                .and_then(|end| end.checked_sub(command.started_at_ms))
+                .filter(|duration| *duration >= 0)
+        });
         out.push(self.event(AgentEvent::ItemCompleted {
             thread: command.thread,
             turn: command.turn,
@@ -3708,7 +3707,7 @@ impl ClaudeMapper {
             None
         };
         let id = self.resolve_item(route, &key);
-        let started_at_ms = Some(Utc::now().timestamp_millis());
+        let started_at_ms = Utc::now().timestamp_millis();
         let description = tool_description(&tool_use.name, &tool_use.input, &self.workspace_root);
         let call = classify_tool(&tool_use.name, tool_use.input);
         let item = match &call {

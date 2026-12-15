@@ -392,7 +392,7 @@ impl ScriptedHarness {
                         status: Some("in_progress".into()),
                         metadata: None,
                         subagent: None,
-                        started_at_ms: None,
+                        started_at_ms: chrono::Utc::now().timestamp_millis(),
                     }),
                 },
             });

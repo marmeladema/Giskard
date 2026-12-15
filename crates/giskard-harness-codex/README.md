@@ -656,7 +656,9 @@ result or its stored file reference, plus any local input images it read, and a 
 names the model and reasoning effort Codex resolved for it. Since 0.164.3 a `ThreadItem` wraps its
 type-tagged body in `payload` (`ThreadItemPayload`) beside optional `startedAtMs`/`completedAtMs`;
 the adapter matches on the payload and keeps taking its times from the `item/started` and
-`item/completed` notifications, which always carry them. Error classifications the release added
+`item/completed` notifications, which carry them as integers that default to 0 when absent. A start
+time is required on every command and tool start (the browser shows elapsed time from it), so a
+`startedAtMs` of 0 takes the adapter's clock. Error classifications the release added
 (`modelNotFound`, `policyCapacityUnavailable`, the scoped spend-limit codes, `inferenceHookDenied`,
 `bioPolicy`) reach the error message by their wire tag, as every other classification does.
 `initialize` leaves `requiredHumanApproval` unset, so Codex never sends `humanCommand` approvals,

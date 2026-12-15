@@ -2931,7 +2931,7 @@ pub struct CommandExecutionStart {
     pub cwd: String,                  // wire-safe display path
     pub status: Option<String>,       // e.g. in_progress
     pub process_id: Option<String>,   // enables terminate when present
-    pub started_at_ms: Option<i64>,   // Unix epoch ms when supplied by the harness
+    pub started_at_ms: i64,           // Unix epoch ms; required, see below
 }
 
 pub struct ToolCallStart {
@@ -2939,7 +2939,7 @@ pub struct ToolCallStart {
     pub input: serde_json::Value,
     pub server: Option<String>,
     pub status: Option<String>,       // e.g. in_progress
-    pub started_at_ms: Option<i64>,   // Unix epoch ms when supplied by the harness
+    pub started_at_ms: i64,           // Unix epoch ms; required, see below
 }
 
 pub enum TaskKind { Command, Tool }   // TK1: a running task is a shell command or a tool/MCP call
@@ -2955,7 +2955,8 @@ pub struct RunningTask {              // TK1: formerly `RunningCommand`; general
     pub server: Option<String>,       // MCP/tool server name when this is a tool call
     pub status: String,               // in_progress / running-like while present
     pub process_id: Option<String>,   // present for commands; None for tools (stop → turn interrupt)
-    pub started_at_ms: i64,           // server-observed fallback when harness omits it
+    pub started_at_ms: i64,           // the item's start time; server clock only for a task first
+                                      // seen by a running-status completion
     pub after_turn: bool,             // true when the turn ended but the command is still known
     pub terminating: bool,             // true while waiting for a terminal event after terminate
 }
@@ -5100,8 +5101,14 @@ events through the same event handler used for live WebSocket events.
   lazy output is unavailable until command amendments are implemented; a browser that observed
   the running stream may retain that local copy for the session.
   Running-task snapshots include `started_at_ms`; clients use it to render elapsed time and
-  refresh that display about once per second. Completed command payloads include `duration_ms`
-  when the harness supplies it; clients render terminal outcome text from the status plus duration.
+  refresh that display about once per second. Every command and tool start carries
+  `started_at_ms`: the adapter takes it from the provider when the provider reports one and from
+  its own clock when it does not. The browser has no clock of its own for a start. A running row
+  rebuilt from a persisted item, which has no start time (a command that outlived its turn, seen
+  again after reopening the thread), takes it from the running-task snapshot and shows no elapsed
+  time until that snapshot arrives, whichever of the two comes first. Completed command payloads
+  include `duration_ms` when the harness supplies it; clients render terminal outcome text from the
+  status plus duration.
 - **Auth:** the WS upgrade validates the session cookie (§12).
 
 ### 13.7 JavaScript glue policy

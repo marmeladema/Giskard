@@ -179,8 +179,7 @@ pub struct WireToolCallStart {
     pub metadata: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<WireSubagentLink>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at_ms: Option<i64>,
+    pub started_at_ms: i64,
 }
 
 /// Browser-safe sub-agent metadata. The harness-native thread id is intentionally omitted; link
@@ -1053,7 +1052,7 @@ mod tests {
                 status: Some("in_progress".into()),
                 metadata: None,
                 subagent: None,
-                started_at_ms: None,
+                started_at_ms: 1_700_000_000_000,
             }),
         }
         .into();
@@ -1375,7 +1374,7 @@ mod tests {
                     status: Some("in_progress".into()),
                     metadata: None,
                     subagent: Some(link.clone()),
-                    started_at_ms: None,
+                    started_at_ms: 1_700_000_000_000,
                 }),
             },
         })
