@@ -300,7 +300,9 @@ the item endpoint above returns its full text. A missing thread or turn is a 404
 the newest page — since a cursor only ever comes from this turn's snapshot or an earlier page.
 
 Process-local thread state is published separately: `ThreadRuntimeOverview { revision, threads }`
-is a global replacement snapshot (including an empty `threads` list),
+is a global replacement snapshot (including an empty `threads` list) listing each thread that has a
+turn, an outstanding request, or a shell command still running (`command_running`, which can
+outlive the turn),
 `ThreadDeletionProgress { project_id, thread_id, state, deleted, total, error? }` is the latest
 count of a background thread deletion, sent to every client and coalesced per root thread so a
 slow socket sees only the newest value (a `done` message is the last one; the catalog invalidation

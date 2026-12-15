@@ -888,7 +888,12 @@ impl ThreadRuntimeSupport {
             return false;
         };
         let mut entry = lock_unpoison(&entry, "thread runtime entry");
-        entry.tasks.remove_by_process(thread_id, process_id)
+        let removed = entry.tasks.remove_by_process(thread_id, process_id);
+        if removed {
+            // The caller publishes the overview; this keeps the stored one current.
+            self.refresh_overview(thread_id, &entry);
+        }
+        removed
     }
 
     pub(crate) fn apply_event(
@@ -1080,7 +1085,8 @@ impl ThreadRuntimeSupport {
             }),
             request_state,
             overview_if_changed: None,
-            overview_refresh_needed: request_changed,
+            // A command starting or ending changes whether the thread is working (`command_running`).
+            overview_refresh_needed: request_changed || tasks_changed,
         }
     }
 
@@ -1488,13 +1494,21 @@ fn runtime_summary(
 ) -> Option<ThreadRuntimeSummary> {
     let turn_state = entry.gate.turn_state();
     let outstanding_requests = entry.requests.outstanding();
-    if matches!(turn_state, RuntimeTurnState::Idle) && outstanding_requests.is_empty() {
+    // Only a thread with no turn needs it: a running turn already shows the thread working, and
+    // setting it then would republish the overview for every command the turn runs.
+    let command_running = matches!(turn_state, RuntimeTurnState::Idle)
+        && entry.tasks.has_running_command_for_thread(thread_id);
+    if matches!(turn_state, RuntimeTurnState::Idle)
+        && outstanding_requests.is_empty()
+        && !command_running
+    {
         return None;
     }
     Some(ThreadRuntimeSummary {
         thread_id,
         turn_state,
         outstanding_requests,
+        command_running,
     })
 }
 
@@ -2987,6 +3001,152 @@ mod tests {
             RuntimeTurnState::PersistenceBlocked { .. }
         ));
         assert!(!runtime.is_busy(&authority));
+    }
+
+    /// The thread list shows a thread with no turn as working while one of its commands runs: the
+    /// overview keeps the thread, flagged `command_running`, and publishes when that changes. While
+    /// a turn runs the flag stays clear, so the turn's commands publish nothing.
+    #[tokio::test]
+    async fn overview_lists_a_thread_whose_command_outlived_its_turn() {
+        use giskard_core::item::{CommandExecutionStart, ItemKind, ItemStart, ToolCallStart};
+        let runtime = ThreadRuntimeSupport::new();
+        let thread_id = ThreadId::new();
+        let authority = test_authority(thread_id);
+        let summary = |runtime: &ThreadRuntimeSupport| {
+            runtime
+                .current_overview()
+                .threads
+                .into_iter()
+                .find(|summary| summary.thread_id == thread_id)
+        };
+        let start = |turn, id, process: &str| AgentEvent::ItemStarted {
+            thread: thread_id,
+            turn,
+            item: ItemStart {
+                id,
+                harness_item_id: process.into(),
+                kind: ItemKind::CommandExecution,
+                command: Some(CommandExecutionStart {
+                    description: None,
+                    command: "cargo build".into(),
+                    cwd: "/tmp".into(),
+                    status: Some("in_progress".into()),
+                    process_id: Some(process.into()),
+                    started_at_ms: 1_785_000_000_000,
+                }),
+                tool: None,
+            },
+        };
+        let completed = |turn| AgentEvent::TurnCompleted {
+            thread: thread_id,
+            turn,
+            usage: Default::default(),
+            status: TurnStatus {
+                kind: TurnStatusKind::Interrupted,
+                message: None,
+            },
+        };
+        let mut lease = runtime
+            .reserve_turn(
+                &authority,
+                TurnReservation {
+                    project_id: ProjectId::new(),
+                    harness_thread_id: "native".into(),
+                    mode: TurnMode::Known(Mode::Build),
+                    model: TurnModel::Unknown,
+                    context_kind: "user",
+                },
+            )
+            .unwrap();
+        let turn_id = TurnId::new();
+        let _ = lease.acknowledge_turn(turn_id);
+
+        // A tool call cannot outlive its turn and does not count.
+        let applied = runtime.apply_event(
+            &authority,
+            &AgentEvent::ItemStarted {
+                thread: thread_id,
+                turn: turn_id,
+                item: ItemStart {
+                    id: ItemId::new(),
+                    harness_item_id: "tool".into(),
+                    kind: ItemKind::ToolCall,
+                    command: None,
+                    tool: Some(ToolCallStart {
+                        name: "lookup".into(),
+                        description: None,
+                        input: serde_json::json!({}),
+                        server: None,
+                        status: Some("in_progress".into()),
+                        metadata: None,
+                        subagent: None,
+                        started_at_ms: 1_785_000_000_000,
+                    }),
+                },
+            },
+            false,
+        );
+        assert!(applied.overview_if_changed.is_none());
+        assert!(!summary(&runtime).unwrap().command_running);
+
+        // A running turn already shows the thread working: commands it runs publish nothing.
+        let (first, second) = (ItemId::new(), ItemId::new());
+        for (id, process) in [(first, "p1"), (second, "p2")] {
+            let applied = runtime.apply_event(&authority, &start(turn_id, id, process), false);
+            assert!(applied.overview_if_changed.is_none());
+        }
+        assert!(!summary(&runtime).unwrap().command_running);
+
+        // The turn ends with both commands still running.
+        let applied = runtime.apply_event(&authority, &completed(turn_id), false);
+        assert!(
+            applied.overview_if_changed.is_none(),
+            "the turn's owner is still held"
+        );
+        let published = lease.release().expect("releasing the turn is published");
+        let idle = published
+            .threads
+            .iter()
+            .find(|s| s.thread_id == thread_id)
+            .expect("the commands keep the thread listed");
+        assert!(matches!(idle.turn_state, RuntimeTurnState::Idle));
+        assert!(idle.command_running);
+
+        // The harness no longer manages one: the other keeps the thread listed.
+        assert!(runtime.remove_task_by_process(&authority, "p1"));
+        assert!(summary(&runtime).unwrap().command_running);
+
+        // The last one ends the usual way, by a late completion after its turn was saved.
+        let applied = runtime.apply_event(
+            &authority,
+            &AgentEvent::ItemCompleted {
+                thread: thread_id,
+                turn: turn_id,
+                item: Item {
+                    id: second,
+                    harness_item_id: "p2".into(),
+                    payload: ItemPayload::CommandExecution {
+                        description: None,
+                        command: "cargo build".into(),
+                        cwd: "/tmp".into(),
+                        output: String::new(),
+                        output_truncated: false,
+                        output_original_bytes: None,
+                        output_original_lines: None,
+                        exit_code: Some(0),
+                        status: Some("completed".into()),
+                        process_id: Some("p2".into()),
+                        duration_ms: None,
+                    },
+                    created_at: Utc::now(),
+                },
+            },
+            false,
+        );
+        let published = applied
+            .overview_if_changed
+            .expect("the thread stopping work is published");
+        assert!(published.threads.iter().all(|s| s.thread_id != thread_id));
     }
 
     #[tokio::test]

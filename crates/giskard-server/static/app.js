@@ -4912,12 +4912,14 @@ function handleThreadRuntimeOverview(overview) {
     // user; a responding one has already been answered and must not raise a badge or notification.
     const waiting = requests.find(request => !request.responding);
     const turnState = summary.turn_state || { state:"idle" };
+    // A command that outlived its turn keeps the thread working with no turn: it looks like one.
+    const working = turnState.state !== "idle" || !!summary.command_running;
     let activity = null;
     if (waiting) {
       const approval = waiting.kind === "approval";
       activity = {
         kind: approval ? "approval_requested" : "server_request_received",
-        active_turn: turnState.state !== "idle",
+        active_turn: working,
         approval_id: approval ? waiting.request_id : null,
         server_request_id: approval ? null : waiting.request_id,
         summary: approval ? "Approval requested" : "Waiting for your input",
@@ -4928,6 +4930,8 @@ function handleThreadRuntimeOverview(overview) {
       activity = { kind:"error", active_turn:true, summary:turnState.error || "Turn persistence blocked", source:"runtime_overview", unread:true };
     } else if (turnState.state === "active") {
       activity = { kind:"progress", active_turn:true, summary:"Turn running", source:"runtime_overview", unread:false };
+    } else if (summary.command_running) {
+      activity = { kind:"progress", active_turn:true, summary:"Command running", source:"runtime_overview", unread:false };
     }
     if (activity) {
       replacement.set(tid, activity);

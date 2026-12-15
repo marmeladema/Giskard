@@ -285,6 +285,16 @@ impl RunningTaskState {
             .values()
             .any(|cmd| cmd.thread_id == thread_id && command_status_is_running(&cmd.status))
     }
+
+    /// Like [`Self::has_running_for_thread`], counting shell commands only: a tool call cannot
+    /// outlive its turn, so only a command keeps a thread with no turn working.
+    pub fn has_running_command_for_thread(&self, thread_id: ThreadId) -> bool {
+        self.tasks.values().any(|task| {
+            task.thread_id == thread_id
+                && task.kind == TaskKind::Command
+                && command_status_is_running(&task.status)
+        })
+    }
 }
 
 /// Normalized fields extracted from a completed command or tool item before the shared
