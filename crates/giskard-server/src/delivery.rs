@@ -446,6 +446,7 @@ mod tests {
                 thread_id,
                 turn_state: giskard_proto::RuntimeTurnState::Active { turn_id: None },
                 outstanding_requests: Vec::new(),
+                command_running: false,
             }],
         }));
         assert!(delivery.publish_runtime_overview(ThreadRuntimeOverview {
@@ -484,6 +485,7 @@ mod tests {
                 thread_id,
                 turn_state: giskard_proto::RuntimeTurnState::Active { turn_id: None },
                 outstanding_requests: Vec::new(),
+                command_running: false,
             }],
         }));
 

@@ -1273,6 +1273,8 @@ async fn handle_client_msg(
                     let removed = runtime.remove_task_by_process(&process_id_for_state);
                     if removed {
                         broadcast_running_commands(state, thread_id).await;
+                        // The thread may have stopped working (`command_running`).
+                        state.registry.publish_runtime_overview().await;
                     }
                     warn!(
                         %thread_id,

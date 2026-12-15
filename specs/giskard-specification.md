@@ -4889,7 +4889,9 @@ held while awaiting harness, persistence, runtime publication, or owner shutdown
 `InputAssigned { thread_id, request_id, input_id }` (direct reply to the connection that sent a
 `SendInput` or `SteerInput`, ahead of every event for that input, IN2),
 `ThreadRuntimeOverview { revision, threads }` (authoritative cross-thread replacement state,
-broadcast globally even when empty),
+broadcast globally even when empty; each entry is `{ thread_id, turn_state, outstanding_requests,
+command_running? }`, listing a thread while it has a turn, a request outstanding, or a shell
+command still running after its turn),
 `RequestState { thread_id, request_id, revision, payload, status }` (authoritative per-request
 replacement; `revision` orders transitions for that request and `status` is `pending`, `responding`,
 or `resolved`),
@@ -4995,7 +4997,11 @@ events through the same event handler used for live WebSocket events.
 - **Runtime overview:** the browser replaces its complete cross-thread runtime map from each newer
   `ThreadRuntimeOverview`; it never merges entries additively. Pending/responding requests determine
   waiting badges, active turns determine running badges, and an empty `threads` array clears all
-  stale runtime badges. Notifications are emitted from request transitions and deduplicated by
+  stale runtime badges. A thread with no turn whose shell command is still running, one that
+  outlived its turn, is still working: the server lists it with `command_running`, set only while
+  the thread has no turn and republished when it changes, and the browser shows it exactly as a
+  running turn (its tooltip says "Command running"). Tool calls end with their turn and do not
+  count. Notifications are emitted from request transitions and deduplicated by
   `(thread_id, request_id)`, but notification state is not used to reconstruct runtime state.
 - **Activity for threads with no sidebar row (SB1–SB4):** managed sub-agent threads are hidden from
   the sidebar but still appear in the runtime overview, so the browser must not derive thread

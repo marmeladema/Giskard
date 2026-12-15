@@ -472,6 +472,37 @@ test("a reopened after-turn command keeps the server's start time", async ({ pag
   expect(labels.snapshotFirst).toBe("still running for 5 minutes");
 });
 
+// A thread whose turn ended but whose command still runs is still working: its row in the thread
+// list looks like a running turn's.
+test("a thread with only a command running shows as running in the thread list", async ({ page }) => {
+  await openCommandOutputTestThread(page);
+  const row = page.locator(".thread.active");
+  const threadId = await row.getAttribute("data-tid");
+  const overview = async (revision: number, threads: unknown[]) => {
+    await page.evaluate(({ revision, threads }) => {
+      const app = window as unknown as {
+        handleThreadRuntimeOverview: (overview: Record<string, unknown>) => void;
+      };
+      app.handleThreadRuntimeOverview({ revision, threads });
+    }, { revision, threads });
+  };
+
+  await overview(10_000, [{
+    thread_id: threadId,
+    turn_state: { state: "idle" },
+    outstanding_requests: [],
+    command_running: true,
+  }]);
+  await expect(row).toHaveClass(/\bactivity-running\b/);
+  await expect(row.locator(".thread-status")).toHaveText("o");
+  await expect(row.locator(".thread-status")).toHaveAttribute("title", "Command running");
+
+  // The command ended: the server drops the thread from the overview.
+  await overview(10_001, []);
+  await expect(row).not.toHaveClass(/\bactivity-running\b/);
+  await expect(row.locator(".thread-status")).toHaveText("");
+});
+
 test("after-turn task loads its owning history before opening output", async ({ page }) => {
   await openCommandOutputTestThread(page);
   const targetTurn = "01M0WH00000000000000000000";

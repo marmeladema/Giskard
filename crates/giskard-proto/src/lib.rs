@@ -220,6 +220,10 @@ pub struct ThreadRuntimeSummary {
     pub thread_id: ThreadId,
     pub turn_state: RuntimeTurnState,
     pub outstanding_requests: Vec<OutstandingRequest>,
+    /// The thread has no turn but one of its shell commands, which outlived its turn, is still
+    /// running: the thread is still working. Never set while a turn runs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub command_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
