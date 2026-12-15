@@ -3302,6 +3302,30 @@ fn browser_scopes_running_command_completion_identity_to_turn() {
     }
     assert!(!snapshot.contains("registerRenderedItemBody"));
     assert!(!snapshot.contains("commandBodyFor"));
+    // The snapshot corrects the start time of a row already drawn (a reopened thread draws a
+    // command that outlived its turn from the saved item, which has none), but never draws one.
+    assert!(snapshot.contains("adoptRunningTaskState(key, cmd);"));
+    let adopt = between(
+        body,
+        "function adoptRunningTaskState(key, task) {",
+        "function commandFromParts(parts) {",
+    );
+    assert!(adopt.contains("if (body) renderCommandBody(body, cmd);"));
+    for forbidden in [
+        "taskBubble",
+        "bubble(",
+        "addItem(",
+        "registerRenderedItemBody",
+        "state.runningCommands.set",
+        "ElsByItemId.set",
+        "createElement",
+        "document.",
+    ] {
+        assert!(
+            !adopt.contains(forbidden),
+            "a running-task snapshot must not synthesize a row: `{forbidden}`"
+        );
+    }
 
     let start = between(
         body,

@@ -1039,7 +1039,7 @@ mod tests {
                 cwd: "/tmp/project".into(),
                 status: Some("in_progress".into()),
                 process_id: Some("proc_1".into()),
-                started_at_ms: Some(1_700_000_000_000),
+                started_at_ms: 1_700_000_000_000,
             }),
             tool: None,
         }

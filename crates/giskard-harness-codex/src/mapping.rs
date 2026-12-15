@@ -2665,6 +2665,13 @@ fn map_thread_item_start(
     Option<CommandExecutionStart>,
     Option<ToolCallStart>,
 ) {
+    // Codex reports 0 when it has no start time; the adapter's clock is the next best, and a start
+    // time is required (`CommandExecutionStart::started_at_ms`).
+    let started_at_ms = if started_at_ms > 0 {
+        started_at_ms
+    } else {
+        Utc::now().timestamp_millis()
+    };
     let kind = match &item.payload {
         codex_codes::ThreadItemPayload::UserMessage { .. } => ItemKind::UserMessage,
         codex_codes::ThreadItemPayload::AgentMessage { .. }
@@ -2700,11 +2707,10 @@ fn map_thread_item_start(
             cwd: json_display(cwd),
             status: Some(command_status_string(status)),
             process_id: process_id.clone(),
-            started_at_ms: (started_at_ms > 0).then_some(started_at_ms),
+            started_at_ms,
         }),
         _ => None,
     };
-    let started_at_ms = (started_at_ms > 0).then_some(started_at_ms);
     let tool = match &item.payload {
         codex_codes::ThreadItemPayload::McpToolCall {
             server,
@@ -5835,6 +5841,38 @@ mod tests {
         }
     }
 
+    /// A start time is required: when Codex reports none (0), the adapter's clock stands in.
+    #[test]
+    fn command_start_without_a_reported_time_takes_the_adapters_clock() {
+        let mut mapper = CodexMapper::new(PathBuf::from("/tmp"));
+        let thread = ThreadId::new();
+        let start = Notification::ItemStarted(
+            serde_json::from_value(serde_json::json!({
+                "threadId": "th1",
+                "turnId": "t1",
+                "startedAtMs": 0,
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd1",
+                    "command": "sleep 60",
+                    "cwd": "/tmp/project",
+                    "commandActions": [],
+                    "status": "inProgress"
+                },
+            }))
+            .unwrap(),
+        );
+        let before = Utc::now().timestamp_millis();
+        let started_at_ms = match mapper.map_notification(&start, thread).unwrap() {
+            AgentEvent::ItemStarted { item, .. } => {
+                item.command.expect("command metadata").started_at_ms
+            }
+            other => panic!("expected command item start, got {other:?}"),
+        };
+        let after = Utc::now().timestamp_millis();
+        assert!((before..=after).contains(&started_at_ms), "{started_at_ms}");
+    }
+
     #[test]
     fn command_item_preserves_running_metadata() {
         let mut mapper = CodexMapper::new(PathBuf::from("/tmp"));
@@ -5858,7 +5896,7 @@ mod tests {
                 assert_eq!(command.cwd, "/tmp/project");
                 assert_eq!(command.status.as_deref(), Some("in_progress"));
                 assert_eq!(command.process_id.as_deref(), Some("proc_1"));
-                assert_eq!(command.started_at_ms, Some(500));
+                assert_eq!(command.started_at_ms, 500);
                 item_id
             }
             other => panic!("expected command item start, got {other:?}"),
@@ -6724,7 +6762,7 @@ mod tests {
                 assert_eq!(tool.server.as_deref(), Some("cf-tools"));
                 assert_eq!(tool.status.as_deref(), Some("in_progress"));
                 assert_eq!(tool.input["mr_iid"], 1534);
-                assert_eq!(tool.started_at_ms, Some(500));
+                assert_eq!(tool.started_at_ms, 500);
             }
             other => panic!("expected item start, got {other:?}"),
         }

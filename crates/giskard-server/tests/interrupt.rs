@@ -114,7 +114,7 @@ impl Script for InterruptScript {
                     cwd: "/tmp/project".into(),
                     status: Some("in_progress".into()),
                     process_id: Some("proc_1".into()),
-                    started_at_ms: Some(Utc::now().timestamp_millis()),
+                    started_at_ms: Utc::now().timestamp_millis(),
                 }),
                 tool: None,
             },

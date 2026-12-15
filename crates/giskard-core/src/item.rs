@@ -91,8 +91,10 @@ pub struct CommandExecutionStart {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at_ms: Option<i64>,
+    /// When the command started, in Unix milliseconds. Every harness supplies one, from the
+    /// provider when it reports it and from the adapter's clock when it does not: the browser
+    /// shows a running item's elapsed time from it and has no clock of its own to fall back on.
+    pub started_at_ms: i64,
 }
 
 /// Tool-call metadata available when a tool item starts.
@@ -111,8 +113,9 @@ pub struct ToolCallStart {
     pub metadata: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<SubagentLink>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at_ms: Option<i64>,
+    /// When the call started, in Unix milliseconds; required for the same reason as
+    /// [`CommandExecutionStart::started_at_ms`].
+    pub started_at_ms: i64,
 }
 
 /// Harness-neutral link from a transcript item to a related agent thread.
@@ -665,7 +668,7 @@ mod tests {
                 status: Some("in_progress".into()),
                 metadata: None,
                 subagent: None,
-                started_at_ms: Some(1_700_000_000_000),
+                started_at_ms: 1_700_000_000_000,
             }),
         };
         let json = serde_json::to_string(&start).unwrap();

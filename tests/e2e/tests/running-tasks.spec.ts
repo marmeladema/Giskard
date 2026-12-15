@@ -422,6 +422,56 @@ test("failed command and tool stops clear stop-requested presentation state", as
     .toHaveCount(2);
 });
 
+// Reopening a thread draws a command that outlived its turn from the saved item, which has no start
+// time; the elapsed time is the server's, whichever of the item and the task snapshot comes first.
+test("a reopened after-turn command keeps the server's start time", async ({ page }) => {
+  await openCommandOutputTestThread(page);
+  const labels = await page.evaluate(() => {
+    const app = window as unknown as {
+      resetTranscriptForAuthoritativeSnapshot: () => void;
+      renderRunningCommandSnapshot: (tasks: unknown[]) => void;
+      addItem: (item: unknown, turnId: string, fromHistory: boolean) => void;
+    };
+    const startedAtMs = Date.now() - 5 * 60 * 1000;
+    const savedItem = (itemId: string) => ({
+      id: itemId,
+      harness_item_id: `native-${itemId}`,
+      payload: {
+        kind: "command_execution", command: "sleep 600", cwd: "/tmp/project",
+        output: "", exit_code: null, status: "in_progress", process_id: `proc-${itemId}`,
+        duration_ms: null,
+      },
+    });
+    const task = (turnId: string, itemId: string) => ({
+      kind: "command", thread_id: "browser-thread", turn_id: turnId, item_id: itemId,
+      harness_item_id: `native-${itemId}`, command: "sleep 600", cwd: "/tmp/project",
+      status: "in_progress", process_id: `proc-${itemId}`, started_at_ms: startedAtMs,
+      after_turn: true, terminating: false,
+    });
+    const status = (turnId: string, itemId: string) =>
+      document.querySelector(`[data-command-item-id="${turnId}:${itemId}"] .cmd-status > span:last-child`)
+        ?.textContent || "";
+
+    app.resetTranscriptForAuthoritativeSnapshot();
+    // The saved item first: no start time is known yet, so none is shown.
+    app.addItem(savedItem("cmd-item-first"), "turn-item-first", true);
+    const beforeSnapshot = status("turn-item-first", "cmd-item-first");
+    app.renderRunningCommandSnapshot([task("turn-item-first", "cmd-item-first")]);
+    const itemFirst = status("turn-item-first", "cmd-item-first");
+
+    app.resetTranscriptForAuthoritativeSnapshot();
+    // The task snapshot first.
+    app.renderRunningCommandSnapshot([task("turn-snapshot-first", "cmd-snapshot-first")]);
+    app.addItem(savedItem("cmd-snapshot-first"), "turn-snapshot-first", true);
+    const snapshotFirst = status("turn-snapshot-first", "cmd-snapshot-first");
+    return { beforeSnapshot, itemFirst, snapshotFirst };
+  });
+
+  expect(labels.beforeSnapshot).toBe("running");
+  expect(labels.itemFirst).toBe("still running for 5 minutes");
+  expect(labels.snapshotFirst).toBe("still running for 5 minutes");
+});
+
 test("after-turn task loads its owning history before opening output", async ({ page }) => {
   await openCommandOutputTestThread(page);
   const targetTurn = "01M0WH00000000000000000000";

@@ -7633,7 +7633,7 @@ function startRunningCommand(item, turnId) {
     cwd:command.cwd || "",
     status:command.status || "in_progress",
     processId:command.process_id || "",
-    startedAtMs:normalizeTimestampMs(command.started_at_ms, existing ? existing.startedAtMs : Date.now()),
+    startedAtMs:normalizeTimestampMs(command.started_at_ms, existing ? existing.startedAtMs : runningTaskStartedAtMs(key)),
     output:existing ? existing.output : "",
     afterTurn:existing ? existing.afterTurn : false,
     terminating:existing ? existing.terminating : false
@@ -7648,6 +7648,33 @@ function startRunningCommand(item, turnId) {
   renderCommandBody(body, cmd);
   renderRunningCommands();
 }
+// When a task started, as the server's running-task snapshot has it, or null before the snapshot
+// lists it. A row rebuilt from a saved item has no start time of its own (a command that outlived
+// its turn), and the browser never makes one up: a guessed one restarts the elapsed time whenever
+// the thread is reopened.
+function runningTaskStartedAtMs(key) {
+  const task = state.runningTasks.get(key);
+  return task ? normalizeTimestampMs(task.startedAtMs, null) : null;
+}
+function runningTaskAfterTurn(key) {
+  const task = state.runningTasks.get(key);
+  return !!(task && task.afterTurn);
+}
+// A transcript row can be drawn before the snapshot that knows when its command started and that
+// it outlived its turn: reopening such a thread draws the row from the saved item, which has
+// neither. The server's values are the ones to show. It re-renders an existing row and never draws
+// one: task state does not synthesize transcript rows.
+function adoptRunningTaskState(key, task) {
+  const cmd = state.runningCommands.get(key);
+  if (!cmd) return;
+  const startedAtMs = task.startedAtMs || cmd.startedAtMs;
+  const afterTurn = cmd.afterTurn || task.afterTurn;
+  if (cmd.startedAtMs === startedAtMs && cmd.afterTurn === afterTurn) return;
+  cmd.startedAtMs = startedAtMs;
+  cmd.afterTurn = afterTurn;
+  const body = commandBodyFor(key);
+  if (body) renderCommandBody(body, cmd);
+}
 function commandFromParts(parts) {
   return {
     id:parts.id,
@@ -7660,7 +7687,7 @@ function commandFromParts(parts) {
     server:parts.server || "",
     status:parts.status || "in_progress",
     processId:parts.processId || "",
-    startedAtMs:normalizeTimestampMs(parts.startedAtMs, Date.now()),
+    startedAtMs:normalizeTimestampMs(parts.startedAtMs, null),
     output:parts.output || "",
     afterTurn:!!parts.afterTurn,
     terminating:!!parts.terminating
@@ -7694,9 +7721,9 @@ function commandFromItem(item, p, turnId, key, existing) {
     cwd:p.cwd || "",
     status:p.status || "in_progress",
     processId:p.process_id || (existing && existing.processId) || "",
-    startedAtMs:existing ? existing.startedAtMs : Date.now(),
+    startedAtMs:(existing && existing.startedAtMs) || runningTaskStartedAtMs(key),
     output:mergeRunningOutput(existing && existing.output, p.output),
-    afterTurn:existing ? existing.afterTurn : false,
+    afterTurn:existing ? existing.afterTurn : runningTaskAfterTurn(key),
     terminating:existing ? existing.terminating : false
   });
 }
@@ -8019,7 +8046,7 @@ function renderCommandBody(body, cmd) {
   msg.className = `msg cmd running-command state-${stateName}`;
   if (state.selectedCommandId === cmd.id) msg.classList.add("selected");
   msg.dataset.commandItemId = cmd.id;
-  msg.dataset.commandStartedAtMs = String(cmd.startedAtMs || Date.now());
+  setCommandStartedAtMs(msg, cmd.startedAtMs);
   body.replaceChildren();
 
   const { head } = makeCommandHead();
@@ -8054,11 +8081,18 @@ function renderCommandBody(body, cmd) {
 function commandStopUnsupportedTitle() {
   return `Not supported by ${state.threadHarness || "this harness"}; stop the turn instead`;
 }
+function setCommandStartedAtMs(msg, startedAtMs) {
+  if (startedAtMs) msg.dataset.commandStartedAtMs = String(startedAtMs);
+  else delete msg.dataset.commandStartedAtMs;
+}
+// Without a start time (a rebuilt row before the running-task snapshot arrives) the label leaves
+// the elapsed time out rather than counting from now.
 function commandStatusLabel(cmd) {
-  const elapsed = formatDuration(Date.now() - (cmd.startedAtMs || Date.now()));
-  if (cmd.terminating) return `stop requested after ${elapsed}`;
-  if (cmd.afterTurn) return `still running for ${elapsed}`;
-  return commandIsRunningStatus(cmd.status) ? `running for ${elapsed}` : (cmd.status || "running");
+  const elapsed = cmd.startedAtMs ? formatDuration(Date.now() - cmd.startedAtMs) : null;
+  if (cmd.terminating) return elapsed ? `stop requested after ${elapsed}` : "stop requested";
+  if (cmd.afterTurn) return elapsed ? `still running for ${elapsed}` : "still running";
+  if (!commandIsRunningStatus(cmd.status)) return cmd.status || "running";
+  return elapsed ? `running for ${elapsed}` : "running";
 }
 function commandVisualStateFromCommand(cmd) {
   if (!cmd) return "running";
@@ -8216,7 +8250,7 @@ function renderRunningCommandSnapshot(commands) {
       server:info.server || "",
       status:info.status || "in_progress",
       processId:info.process_id || "",
-      startedAtMs:normalizeTimestampMs(info.started_at_ms, existing ? existing.startedAtMs : Date.now()),
+      startedAtMs:normalizeTimestampMs(info.started_at_ms, existing ? existing.startedAtMs : null),
       output:"",
       afterTurn:!!info.after_turn,
       terminating:info.terminating !== undefined ? !!info.terminating : !!(existing && existing.terminating)
@@ -8228,6 +8262,7 @@ function renderRunningCommandSnapshot(commands) {
     // will only ever reach us late. Remember it: this map is our own, not a projection of the
     // snapshot, because it has to survive the disconnect that loses the snapshot.
     if (cmd.afterTurn) state.lateItemWatch.set(key, { turnId:cmd.turnId, itemId:info.item_id });
+    adoptRunningTaskState(key, cmd);
   }
 
   for (const [id] of Array.from(state.runningTasks.entries())) {
@@ -8286,13 +8321,13 @@ function renderEndedCommandBody(body, cmd, status, opts) {
   msg.className = `msg cmd state-${stateName}`;
   if (state.selectedCommandId === cmd.id) msg.classList.add("selected");
   msg.dataset.commandItemId = cmd.id;
-  msg.dataset.commandStartedAtMs = String(cmd.startedAtMs || Date.now());
+  setCommandStartedAtMs(msg, cmd.startedAtMs);
   body.replaceChildren();
   const { head } = makeCommandHead();
   const title = detailTitleNode(msg, cmd.description, commandLineText(cmd.command));
   const meta = document.createElement("div");
   meta.className = "meta cmd-meta";
-  const durationMs = Date.now() - (cmd.startedAtMs || Date.now());
+  const durationMs = cmd.startedAtMs ? Date.now() - cmd.startedAtMs : null;
   if (cmd.cwd) appendCommandMetaPart(meta, `cwd: ${cmd.cwd}`);
   if (status) {
     appendCommandMetaPart(meta, commandStatusNode(terminalCommandStatus(status, durationMs, opts), stateName));
@@ -9551,7 +9586,8 @@ function startToolCall(item, turnId) {
   state.toolBodyElsByItemId.set(key, body);
   state.commandMsgElsByItemId.set(key, body.parentElement);
   body.parentElement.dataset.toolItemId = key;
-  body.parentElement.dataset.toolStartedAtMs = String(normalizeTimestampMs(tool.started_at_ms, Date.now()));
+  const toolStartedAtMs = normalizeTimestampMs(tool.started_at_ms, runningTaskStartedAtMs(key));
+  if (toolStartedAtMs) body.parentElement.dataset.toolStartedAtMs = String(toolStartedAtMs);
   registerRenderedItemBody(body, item, turnId);
   renderItemBody(body, {
     kind:"tool_call",

@@ -2913,7 +2913,7 @@ mod tests {
                         cwd: "/tmp".into(),
                         status: Some("in_progress".into()),
                         process_id: Some("proc_1".into()),
-                        started_at_ms: None,
+                        started_at_ms: 1_785_000_000_000,
                     }),
                     tool: None,
                 },
