@@ -441,6 +441,10 @@ pub enum ServerMessage {
         thread_id: ThreadId,
         revision: u64,
         tasks: Vec<RunningTask>,
+        /// The server's clock when the message was sent, in Unix milliseconds. A task's
+        /// `started_at_ms` is on this clock, so the browser counts elapsed time from it and not
+        /// from a device clock that may be off.
+        server_time_ms: i64,
     },
     Error {
         #[serde(flatten)]
@@ -1649,9 +1653,11 @@ mod tests {
                     terminating: false,
                 },
             ],
+            server_time_ms: 1_785_000_000_000,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["type"], "running_tasks");
+        assert_eq!(json["server_time_ms"], 1_785_000_000_000_i64);
         assert_eq!(json["thread_id"], tid.to_string());
         assert_eq!(json["tasks"][0]["kind"], "command");
         assert!(json["tasks"][0].get("output").is_none());

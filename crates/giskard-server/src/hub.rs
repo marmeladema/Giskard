@@ -386,6 +386,7 @@ impl Hub {
                 thread_id,
                 revision,
                 tasks,
+                server_time_ms: chrono::Utc::now().timestamp_millis(),
             },
         )
         .await;

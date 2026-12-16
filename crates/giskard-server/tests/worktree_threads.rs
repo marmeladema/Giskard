@@ -288,6 +288,7 @@ impl Script for RecordingScript {
                             message: None,
                         }),
                         error: None,
+                        duration_ms: None,
                     },
                     created_at: chrono::Utc::now(),
                 },

@@ -257,6 +257,8 @@ pub enum WireItemPayload {
         subagent: Option<WireSubagentLink>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<i64>,
     },
     Activity {
         title: String,
@@ -571,6 +573,7 @@ impl WireItem {
             metadata,
             subagent,
             error,
+            duration_ms,
         } = payload
         else {
             return Self::from_item_with_command_output(
@@ -596,6 +599,7 @@ impl WireItem {
                 metadata,
                 subagent: subagent.map(Into::into),
                 error,
+                duration_ms,
             },
             created_at,
         }
@@ -736,6 +740,7 @@ impl From<ItemPayload> for WireItemPayload {
                 metadata,
                 subagent,
                 error,
+                duration_ms,
             } => {
                 let output = output.and_then(|value| {
                     let terminal = status
@@ -759,6 +764,7 @@ impl From<ItemPayload> for WireItemPayload {
                     metadata,
                     subagent: subagent.map(Into::into),
                     error,
+                    duration_ms,
                 }
             }
             ItemPayload::Activity {
@@ -1088,6 +1094,7 @@ mod tests {
                 metadata: Some(serde_json::json!({"meta": true})),
                 subagent: None,
                 error: None,
+                duration_ms: None,
             },
             created_at: Utc::now(),
         };
@@ -1114,6 +1121,7 @@ mod tests {
                 metadata: None,
                 subagent: None,
                 error: None,
+                duration_ms: None,
             },
             created_at: Utc::now(),
         };
@@ -1142,6 +1150,7 @@ mod tests {
                 metadata: None,
                 subagent: None,
                 error: None,
+                duration_ms: None,
             })
         };
         let WireItemPayload::ToolCall { output, .. } = project(Some(serde_json::Value::Null))

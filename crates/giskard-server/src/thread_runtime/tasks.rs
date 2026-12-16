@@ -432,6 +432,7 @@ mod tests {
                     metadata: None,
                     subagent: None,
                     error: None,
+                    duration_ms: None,
                 },
                 created_at: Utc::now(),
             },

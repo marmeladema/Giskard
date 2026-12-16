@@ -684,6 +684,7 @@ impl Script for ActivityScript {
                         message: Some("Recovered terminal child output".into()),
                     }),
                     error: None,
+                    duration_ms: None,
                 },
                 created_at: chrono::Utc::now(),
             };

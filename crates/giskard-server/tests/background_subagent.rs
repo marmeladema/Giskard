@@ -79,6 +79,7 @@ impl Script for BackgroundDelegation {
                         metadata: None,
                         subagent: Some(link(SubagentAction::Spawned, SubagentStatus::Running)),
                         error: None,
+                        duration_ms: None,
                     },
                     created_at: chrono::Utc::now(),
                 },

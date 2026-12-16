@@ -16,7 +16,7 @@ use giskard_core::ids::{ApprovalId, InputId, ItemId, ServerRequestId, ThreadId, 
 use giskard_core::item::{
     CommandExecutionStart, FileChangeEntry, FileChangeKind, Item, ItemDelta, ItemKind, ItemPayload,
     ItemStart, SubagentAction, SubagentLink, SubagentStatus, ToolCallStart, command_description,
-    command_status_is_running, normalized_command_status,
+    command_status_is_running, normalized_command_status, tool_status_is_running,
 };
 use giskard_core::model::ModelRef;
 use giskard_core::server_request::ServerRequest as GiskardServerRequest;
@@ -86,6 +86,9 @@ struct NativeTurnState {
 ///   `file_change_previews`;
 /// - one running command, removed when the command ends, which may be after its turn:
 ///   `running_commands`, `running_command_turns`;
+/// - one started command or tool call, removed when the item ends, or with its turn
+///   (`turn/completed`, `clear_active_turn`) unless it is a command still running:
+///   `item_started_at_ms`;
 /// - one pending request, removed when answered: `pending_approval_responses`,
 ///   `pending_server_requests`.
 ///
@@ -146,6 +149,16 @@ pub struct CodexMapper {
     // Synchronization: The single Codex background task owns and mutates the mapper.
     // Invalidation/removal: Command completion removes entries; shutdown drops remaining entries.
     running_commands: HashSet<NativeItemKey>,
+    /// The start time reported for each command or tool call, so a completion Codex sends without
+    /// `durationMs` still gets one.
+    // ENTITY-AUTHORITY-EXCEPTION:
+    // Role: Remember when each native command or tool call item started.
+    // Source of truth: Codex `item/started` notifications, as reported in `ItemStarted`.
+    // Structural reason: Codex completions carry only their own end time.
+    // Synchronization: The single Codex background task owns and mutates the mapper.
+    // Invalidation/removal: Item completion with an ended status removes entries; the end of the
+    // item's turn removes the rest but a running command's; shutdown drops remaining entries.
+    item_started_at_ms: HashMap<NativeItemKey, i64>,
     /// File-change items arrive before approval requests, whose payloads only identify the item.
     /// Retain their structured changes so the approval card can name what it will modify.
     // ENTITY-AUTHORITY-EXCEPTION:
@@ -171,6 +184,7 @@ impl CodexMapper {
             active_turns: HashMap::new(),
             running_command_turns: HashMap::new(),
             running_commands: HashSet::new(),
+            item_started_at_ms: HashMap::new(),
             file_change_previews: HashMap::new(),
             pending_approval_responses: HashMap::new(),
             pending_server_requests: HashMap::new(),
@@ -195,6 +209,8 @@ impl CodexMapper {
         self.turns.retain(|key, _| key.thread_id != thread);
         self.file_change_previews
             .retain(|key, _| key.thread_id != thread);
+        self.item_started_at_ms
+            .retain(|key, _| key.thread_id != thread || self.running_commands.contains(key));
     }
 
     /// Register the native turn id returned by `turn/start` before notifications start streaming.
@@ -432,6 +448,12 @@ impl CodexMapper {
                 let completed_turn = self.resolve_turn(thread, &turn.id);
                 self.file_change_previews
                     .retain(|key, _| key.thread_id != thread || key.turn_id != completed_turn);
+                // A command that outlives its turn keeps its start for the completion that ends it.
+                self.item_started_at_ms.retain(|key, _| {
+                    key.thread_id != thread
+                        || key.turn_id != completed_turn
+                        || self.running_commands.contains(key)
+                });
                 let status = map_turn_status(turn);
                 Some(AgentEvent::TurnCompleted {
                     thread,
@@ -532,6 +554,20 @@ impl CodexMapper {
                 }
                 let id = self.resolve_item(thread, turn, &harness_item_id);
                 self.track_command_start(&harness_item_id, command.as_ref(), thread, turn, turn_id);
+                let started_at_ms = command
+                    .as_ref()
+                    .map(|command| command.started_at_ms)
+                    .or(tool.as_ref().map(|tool| tool.started_at_ms));
+                if let Some(started_at_ms) = started_at_ms {
+                    self.item_started_at_ms.insert(
+                        NativeItemKey::new(
+                            thread,
+                            turn,
+                            NativeItemId::new(harness_item_id.clone()),
+                        ),
+                        started_at_ms,
+                    );
+                }
                 Some(AgentEvent::ItemStarted {
                     thread,
                     turn,
@@ -556,8 +592,15 @@ impl CodexMapper {
                 let turn = self.resolve_turn(thread, turn_id);
                 let harness_item_id = thread_item_id(item);
                 let id = self.resolve_item(thread, turn, &harness_item_id);
-                let giskard_item =
+                let start_key =
+                    NativeItemKey::new(thread, turn, NativeItemId::new(harness_item_id.clone()));
+                let mut giskard_item =
                     map_thread_item_complete(item, id, harness_item_id, *completed_at_ms);
+                let started_at_ms = self.item_started_at_ms.get(&start_key).copied();
+                if fill_missing_duration(&mut giskard_item.payload, started_at_ms, *completed_at_ms)
+                {
+                    self.item_started_at_ms.remove(&start_key);
+                }
                 if let Some(link) = completed_item_subagent_link(&giskard_item) {
                     self.track_native_parentage(thread_id, &link.harness_thread_id);
                 }
@@ -2885,6 +2928,7 @@ fn map_thread_item_complete(
             result,
             error,
             status,
+            duration_ms,
             ..
         } => ItemPayload::ToolCall {
             description: None,
@@ -2896,6 +2940,7 @@ fn map_thread_item_complete(
             metadata: None,
             subagent: None,
             error: error.as_ref().map(|e| e.message.clone()),
+            duration_ms: *duration_ms,
         },
         codex_codes::ThreadItemPayload::DynamicToolCall {
             tool,
@@ -2904,6 +2949,7 @@ fn map_thread_item_complete(
             status,
             namespace,
             success,
+            duration_ms,
             ..
         } => ItemPayload::ToolCall {
             description: None,
@@ -2918,6 +2964,7 @@ fn map_thread_item_complete(
             metadata: None,
             subagent: None,
             error: None,
+            duration_ms: *duration_ms,
         },
         codex_codes::ThreadItemPayload::CollabAgentToolCall {
             tool,
@@ -2945,6 +2992,8 @@ fn map_thread_item_complete(
                 prompt.as_deref(),
             ),
             error: None,
+            // Codex reports no duration for collab-agent calls; the item's start fills it in.
+            duration_ms: None,
         },
         codex_codes::ThreadItemPayload::HookPrompt { fragments, .. } => ItemPayload::Activity {
             title: "Hook prompt".into(),
@@ -3069,6 +3118,8 @@ fn map_thread_item_complete(
             metadata: None,
             subagent: None,
             error: None,
+            // An injected result, not a call that ran here: it never started.
+            duration_ms: None,
         },
     };
 
@@ -3081,6 +3132,46 @@ fn map_thread_item_complete(
         payload,
         created_at,
     }
+}
+
+/// Give a finished command or tool call a duration when Codex sent none: the time between the start
+/// the adapter reported and Codex's completion time.
+///
+/// Returns whether the item ended. A command that outlives its turn first completes still
+/// running; its start is kept for the completion that ends it.
+fn fill_missing_duration(
+    payload: &mut ItemPayload,
+    started_at_ms: Option<i64>,
+    completed_at_ms: i64,
+) -> bool {
+    let (duration_ms, running) = match payload {
+        ItemPayload::CommandExecution {
+            duration_ms,
+            status,
+            ..
+        } => (
+            duration_ms,
+            status.as_deref().is_some_and(command_status_is_running),
+        ),
+        ItemPayload::ToolCall {
+            duration_ms,
+            status,
+            ..
+        } => (
+            duration_ms,
+            status.as_deref().is_some_and(tool_status_is_running),
+        ),
+        _ => return true,
+    };
+    if running {
+        return false;
+    }
+    if duration_ms.is_none() && completed_at_ms > 0 {
+        *duration_ms = started_at_ms
+            .and_then(|started| completed_at_ms.checked_sub(started))
+            .filter(|duration| *duration >= 0);
+    }
+    true
 }
 
 /// Render a `functionCallOutput` body as the opaque tool result Giskard stores.
@@ -6766,6 +6857,136 @@ mod tests {
             }
             other => panic!("expected item start, got {other:?}"),
         }
+    }
+
+    fn completed_duration(mapper: &mut CodexMapper, thread: ThreadId, item: Value) -> Option<i64> {
+        match mapper
+            .map_notification(&completed_item(item), thread)
+            .unwrap()
+        {
+            AgentEvent::ItemCompleted { item, .. } => match item.payload {
+                ItemPayload::ToolCall { duration_ms, .. }
+                | ItemPayload::CommandExecution { duration_ms, .. } => duration_ms,
+                other => panic!("expected a command or tool call, got {other:?}"),
+            },
+            other => panic!("expected item completion, got {other:?}"),
+        }
+    }
+
+    /// Every finished command or tool call has a duration: Codex's own `durationMs` when it sends
+    /// one, otherwise its completion time less the start the adapter reported.
+    #[test]
+    fn finished_items_keep_codexs_duration_or_take_it_from_their_start() {
+        let mut mapper = CodexMapper::new(PathBuf::from("/tmp"));
+        let thread = ThreadId::new();
+        let mcp = serde_json::json!({
+            "type": "mcpToolCall",
+            "id": "tool1",
+            "server": "cf-tools",
+            "tool": "wiki_search",
+            "arguments": {},
+            "status": "inProgress"
+        });
+        mapper.map_notification(&started_item(mcp), thread).unwrap();
+        let duration = completed_duration(
+            &mut mapper,
+            thread,
+            serde_json::json!({
+                "type": "mcpToolCall",
+                "id": "tool1",
+                "server": "cf-tools",
+                "tool": "wiki_search",
+                "arguments": {},
+                "status": "completed",
+                "durationMs": 42
+            }),
+        );
+        assert_eq!(duration, Some(42));
+
+        let dynamic = |status: &str| {
+            serde_json::json!({
+                "type": "dynamicToolCall",
+                "id": "tool2",
+                "tool": "lookup",
+                "arguments": {},
+                "status": status
+            })
+        };
+        mapper
+            .map_notification(&started_item(dynamic("inProgress")), thread)
+            .unwrap();
+        // Started at 500, completed at 1000.
+        let duration = completed_duration(&mut mapper, thread, dynamic("completed"));
+        assert_eq!(duration, Some(500));
+
+        // A command that outlives its turn first completes still running: no duration yet, and
+        // the start is kept for the completion that ends it.
+        let command = |status: &str| {
+            serde_json::json!({
+                "type": "commandExecution",
+                "id": "cmd1",
+                "command": "sleep 60",
+                "cwd": "/tmp/project",
+                "commandActions": [],
+                "status": status
+            })
+        };
+        mapper
+            .map_notification(&started_item(command("inProgress")), thread)
+            .unwrap();
+        let duration = completed_duration(&mut mapper, thread, command("inProgress"));
+        assert_eq!(duration, None);
+        let duration = completed_duration(&mut mapper, thread, command("completed"));
+        assert_eq!(duration, Some(500));
+        assert!(mapper.item_started_at_ms.is_empty());
+    }
+
+    /// A start whose item never completes goes with its turn, except a command still running,
+    /// whose completion may come after the turn.
+    #[test]
+    fn item_starts_are_dropped_with_their_turn_except_running_commands() {
+        let mut mapper = CodexMapper::new(PathBuf::from("/tmp"));
+        let thread = ThreadId::new();
+        mapper
+            .map_notification(
+                &started_item(serde_json::json!({
+                    "type": "dynamicToolCall",
+                    "id": "tool1",
+                    "tool": "lookup",
+                    "arguments": {},
+                    "status": "inProgress"
+                })),
+                thread,
+            )
+            .unwrap();
+        mapper
+            .map_notification(
+                &started_item(serde_json::json!({
+                    "type": "commandExecution",
+                    "id": "cmd1",
+                    "command": "sleep 60",
+                    "cwd": "/tmp/project",
+                    "commandActions": [],
+                    "status": "inProgress"
+                })),
+                thread,
+            )
+            .unwrap();
+        assert_eq!(mapper.item_started_at_ms.len(), 2);
+
+        mapper
+            .map_notification(&turn_completed("t1"), thread)
+            .unwrap();
+        let kept: Vec<String> = mapper
+            .item_started_at_ms
+            .keys()
+            .map(|key| key.native_item_id.to_string())
+            .collect();
+        assert_eq!(kept, vec!["cmd1"]);
+
+        mapper.running_commands.clear();
+        mapper.clear_active_turn(thread);
+        assert!(mapper.item_started_at_ms.is_empty());
     }
 
     #[test]

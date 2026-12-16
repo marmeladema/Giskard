@@ -674,7 +674,9 @@ struct OpenTool {
     call: ToolKind,
     /// The item's human-readable title (`tool_description`), for every item the call produces.
     description: Option<String>,
-    /// When its `ItemStarted` was emitted.
+    /// When the call started: its `tool_use` frame's `timestamp` (the CLI's clock), else the
+    /// adapter's clock when that frame had none. Reported in `ItemStarted`, and the start of the
+    /// call's `duration_ms`.
     started_at_ms: i64,
 }
 
@@ -1970,12 +1972,12 @@ impl ClaudeMapper {
         output: BackgroundOutput,
         out: &mut Out,
     ) {
-        let duration_ms = command.end_time_ms.and_then(|end| {
-            i64::try_from(end)
-                .ok()
-                .and_then(|end| end.checked_sub(command.started_at_ms))
-                .filter(|duration| *duration >= 0)
-        });
+        // The CLI's end time when it sent one, else the adapter's clock as the task ends here.
+        let ended_at_ms = command
+            .end_time_ms
+            .and_then(|end| i64::try_from(end).ok())
+            .unwrap_or_else(|| Utc::now().timestamp_millis());
+        let duration_ms = elapsed_ms(command.started_at_ms, ended_at_ms);
         out.push(self.event(AgentEvent::ItemCompleted {
             thread: command.thread,
             turn: command.turn,
@@ -3109,8 +3111,14 @@ impl ClaudeMapper {
                 .routes
                 .get(&tool_use_id)
                 .map(|nested| nested.link(nested.outcome_action()));
-            let payload =
-                interrupted_payload(open.call, open.description, &self.workspace_root, link);
+            let duration_ms = elapsed_ms(open.started_at_ms, Utc::now().timestamp_millis());
+            let payload = interrupted_payload(
+                open.call,
+                open.description,
+                &self.workspace_root,
+                link,
+                duration_ms,
+            );
             out.push(self.event(AgentEvent::ItemCompleted {
                 thread,
                 turn: turn.id,
@@ -3394,6 +3402,7 @@ impl ClaudeMapper {
         let Some(turn) = self.frame_turn(&route, "assistant", out) else {
             return;
         };
+        let frame_ms = frame_time_ms(message.timestamp.as_deref());
         let message_id = message.message.id;
         if let Route::Task(id) = &route {
             if message.message.model == SYNTHETIC_MODEL {
@@ -3443,7 +3452,9 @@ impl ClaudeMapper {
                     thinking.thinking,
                     out,
                 ),
-                ContentBlock::ToolUse(tool_use) => self.start_tool(&route, turn, tool_use, out),
+                ContentBlock::ToolUse(tool_use) => {
+                    self.start_tool(&route, turn, tool_use, frame_ms, out)
+                }
                 other => debug!(
                     thread_id = %self.thread_of(&route),
                     harness_thread_id = %self.harness_thread_id,
@@ -3682,7 +3693,15 @@ impl ClaudeMapper {
         }));
     }
 
-    fn start_tool(&mut self, route: &Route, turn: TurnId, tool_use: ToolUseBlock, out: &mut Out) {
+    /// `frame_ms` is when the CLI wrote the `assistant` frame carrying the call (its `timestamp`).
+    fn start_tool(
+        &mut self,
+        route: &Route,
+        turn: TurnId,
+        tool_use: ToolUseBlock,
+        frame_ms: Option<i64>,
+        out: &mut Out,
+    ) {
         let key = NativeItemKey::ToolUse(tool_use.id.clone());
         let thread = self.thread_of(route);
         if self
@@ -3707,7 +3726,9 @@ impl ClaudeMapper {
             None
         };
         let id = self.resolve_item(route, &key);
-        let started_at_ms = Utc::now().timestamp_millis();
+        // The CLI's own time for the call, with the duration measured to its `tool_result` frame's
+        // on the same clock; the adapter's clock when a frame carries none.
+        let started_at_ms = frame_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
         let description = tool_description(&tool_use.name, &tool_use.input, &self.workspace_root);
         let call = classify_tool(&tool_use.name, tool_use.input);
         let item = match &call {
@@ -3811,6 +3832,7 @@ impl ClaudeMapper {
             .then_some(message.tool_use_result.as_ref())
             .flatten();
         let meta = message.tool_result_meta.as_deref().unwrap_or_default();
+        let frame_ms = frame_time_ms(message.timestamp.as_deref());
         // The two flags are independent: `isReplay` marks a frame the CLI echoes of its input,
         // `isSynthetic` one it wrote itself (a compaction summary).
         let synthetic = message.is_synthetic == Some(true);
@@ -3837,7 +3859,7 @@ impl ClaudeMapper {
         for (index, block) in message.message.content.into_iter().enumerate() {
             match block {
                 ContentBlock::ToolResult(result) => {
-                    self.complete_tool(&route, turn, result, tool_use_result, meta, out)
+                    self.complete_tool(&route, turn, result, tool_use_result, meta, frame_ms, out)
                 }
                 ContentBlock::Text(text) if results == 0 && !bookkeeping => {
                     let harness_item_id = format!(
@@ -4777,6 +4799,8 @@ impl ClaudeMapper {
         }));
     }
 
+    /// `frame_ms` is when the CLI wrote the `user` frame carrying the result (its `timestamp`).
+    #[allow(clippy::too_many_arguments)]
     fn complete_tool(
         &mut self,
         route: &Route,
@@ -4784,6 +4808,7 @@ impl ClaudeMapper {
         result: ToolResultBlock,
         tool_use_result: Option<&Value>,
         meta: &[ToolResultMeta],
+        frame_ms: Option<i64>,
         out: &mut Out,
     ) {
         let thread = self.thread_of(route);
@@ -4845,6 +4870,12 @@ impl ClaudeMapper {
                 )
             })
             .flatten();
+        // Measured here, on the clock the start was taken on, so the browser never measures it on
+        // a device clock that may be off.
+        let duration_ms = elapsed_ms(
+            open.started_at_ms,
+            frame_ms.unwrap_or_else(|| Utc::now().timestamp_millis()),
+        );
         let description = open.description;
         let payload = match open.call {
             ToolKind::Command { command } if background_task.is_some() => {
@@ -4886,7 +4917,7 @@ impl ClaudeMapper {
                 exit_code: None,
                 status: Some(status.into()),
                 process_id: None,
-                duration_ms: None,
+                duration_ms,
             },
             ToolKind::FileChange { path } => {
                 let created = tool_use_result
@@ -4924,6 +4955,7 @@ impl ClaudeMapper {
                 metadata: None,
                 subagent,
                 error: is_error.then(|| tool_result_text(result.content.as_ref())),
+                duration_ms,
             },
         };
         out.push(self.event(AgentEvent::ItemCompleted {
@@ -5304,13 +5336,28 @@ fn assistant_token_usage(usage: &AssistantUsage) -> TokenUsage {
     TokenUsage::new(input, u64::from(usage.output_tokens))
 }
 
+/// A frame's `timestamp` (RFC 3339, the CLI's clock) in Unix milliseconds, when it has a valid one.
+fn frame_time_ms(timestamp: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(timestamp?)
+        .ok()
+        .map(|time| time.timestamp_millis())
+}
+
+/// How long an item ran from `started_at_ms` to `ended_at_ms`, when the clocks agree it ran at all.
+fn elapsed_ms(started_at_ms: i64, ended_at_ms: i64) -> Option<i64> {
+    ended_at_ms
+        .checked_sub(started_at_ms)
+        .filter(|duration| *duration >= 0)
+}
+
 /// The completion of a tool call whose turn ended before its `tool_result`: `interrupted`, with
-/// no output. An `Agent` call carries its route's link.
+/// no output and the time it ran until then. An `Agent` call carries its route's link.
 fn interrupted_payload(
     call: ToolKind,
     description: Option<String>,
     workspace_root: &std::path::Path,
     subagent: Option<SubagentLink>,
+    duration_ms: Option<i64>,
 ) -> ItemPayload {
     const INTERRUPTED: &str = "interrupted";
     match call {
@@ -5325,7 +5372,7 @@ fn interrupted_payload(
             exit_code: None,
             status: Some(INTERRUPTED.into()),
             process_id: None,
-            duration_ms: None,
+            duration_ms,
         },
         ToolKind::FileChange { path } => ItemPayload::FileChange {
             path: path.clone(),
@@ -5352,6 +5399,7 @@ fn interrupted_payload(
             metadata: None,
             subagent,
             error: None,
+            duration_ms,
         },
     }
 }
@@ -6438,6 +6486,57 @@ mod tests {
         assert_eq!(token_usage(&usage), TokenUsage::new(10 + 7149 + 14811, 53));
     }
 
+    /// A command's start and duration are the CLI's own: its `tool_use` frame's `timestamp`, and
+    /// the `tool_result` frame's minus it. The browser never measures them on its device's clock.
+    #[test]
+    fn a_command_is_timed_by_the_clis_frame_timestamps() {
+        let outputs = run_fixture("tool-allowed", TurnKind::User);
+        let at = |time: &str| frame_time_ms(Some(time)).unwrap();
+
+        let started: Vec<_> = started_items(&outputs)
+            .into_iter()
+            .filter_map(|item| item.command.as_ref())
+            .map(|command| command.started_at_ms)
+            .collect();
+        assert_eq!(started, vec![at("2026-09-30T23:10:01.878Z")]);
+        let completions = command_completions(&outputs);
+        assert_eq!(completions.len(), 1);
+        assert!(matches!(
+            completions[0].1.payload,
+            ItemPayload::CommandExecution {
+                duration_ms: Some(372),
+                ..
+            }
+        ));
+    }
+
+    /// A tool call is timed the same way: `ToolSearch`'s `tool_use` at 23:14:26.300, its
+    /// `tool_result` at 23:14:26.335.
+    #[test]
+    fn a_tool_call_is_timed_by_the_clis_frame_timestamps() {
+        let outputs = run_fixture("plan-exit-denied", TurnKind::User);
+        let duration = completed_items(&outputs)
+            .into_iter()
+            .find_map(|item| match &item.payload {
+                ItemPayload::ToolCall {
+                    name, duration_ms, ..
+                } if name == "ToolSearch" => Some(*duration_ms),
+                _ => None,
+            })
+            .expect("no completed ToolSearch call");
+        assert_eq!(duration, Some(35));
+    }
+
+    #[test]
+    fn a_frame_timestamp_is_read_as_unix_milliseconds() {
+        assert_eq!(
+            frame_time_ms(Some("2026-12-15T15:07:52.039Z")),
+            Some(1_797_347_272_039)
+        );
+        assert_eq!(frame_time_ms(None), None);
+        assert_eq!(frame_time_ms(Some("not a time")), None);
+    }
+
     #[test]
     fn an_allowed_bash_call_is_a_command_item_that_completes() {
         let outputs = run_fixture("tool-allowed", TurnKind::User);
@@ -6863,6 +6962,16 @@ mod tests {
             descriptions,
             vec![Some("Background sleep command".to_owned()); 2]
         );
+        // Timed on the CLI's clock: its `tool_use` frame to the task's `end_time`. The running
+        // completion has no duration yet.
+        let durations: Vec<_> = command_completions(&all)
+            .into_iter()
+            .map(|(_, item)| match &item.payload {
+                ItemPayload::CommandExecution { duration_ms, .. } => *duration_ms,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(durations, vec![None, Some(15_306)]);
 
         let outputs: Vec<MapperOutput> = per_line[results[0] + 1..]
             .iter()

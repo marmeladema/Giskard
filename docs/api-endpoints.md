@@ -309,8 +309,10 @@ slow socket sees only the newest value (a `done` message is the last one; the ca
 that follows removes the row), `RequestState` carries a
 per-request revision and the authoritative pending/responding/resolved status for each approval or
 server request, and
-`RunningTasks { thread_id, revision, tasks }` owns only the Tasks menu and its controls. Tasks carry
-identity and lifecycle metadata but no command or tool output. Task-card navigation and the command
+`RunningTasks { thread_id, revision, tasks, server_time_ms }` owns only the Tasks menu and its
+controls. Tasks carry identity and lifecycle metadata but no command or tool output;
+`server_time_ms` is the server's clock when the message was sent, from which the browser measures
+elapsed times against tasks' `started_at_ms` whatever its device's clock says. Task-card navigation and the command
 `Open` action resolve the matching transcript row, paging the existing authenticated history API
 when an `after_turn` command's owning turn is not loaded. Output remains owned by ordered events,
 history, and `LiveTurnSnapshot`. Approval decisions and

@@ -3009,6 +3009,7 @@ pub enum ItemPayload {
         server: Option<String>,
         status: Option<String>,
         error: Option<String>,
+        duration_ms: Option<i64>,     // ended call's run time, from the adapter (absent on old turns)
     },
     Activity {
         title: String,
@@ -4915,9 +4916,9 @@ already available on both ends. Approval resolution lives only in browser memory
 `answered_approvals` a reload would replay an answered approval as pending and answering it again
 routes a stale id to the harness, which errors — and `answered_server_requests` for the same reason
 (SR6), since a harness's own resolved event may be late or absent),
-`RunningTasks { thread_id, revision, tasks: [RunningTask] }` (output-free identity, lifecycle and
-control state for commands and tool/MCP calls still known to be running, including commands that
-outlived an interrupted turn),
+`RunningTasks { thread_id, revision, tasks: [RunningTask], server_time_ms }` (output-free identity,
+lifecycle and control state for commands and tool/MCP calls still known to be running, including
+commands that outlived an interrupted turn, and the server's clock when the message was sent),
 `Error { code, severity, message, detail?, thread_id?, action? }`, `Pong`.
 
 `OpenThreadResponse` and `StartThreadResponse` carry `turn_steering`, sampled from the attached
@@ -5112,9 +5113,20 @@ events through the same event handler used for live WebSocket events.
   its own clock when it does not. The browser has no clock of its own for a start. A running row
   rebuilt from a persisted item, which has no start time (a command that outlived its turn, seen
   again after reopening the thread), takes it from the running-task snapshot and shows no elapsed
-  time until that snapshot arrives, whichever of the two comes first. Completed command payloads
-  include `duration_ms` when the harness supplies it; clients render terminal outcome text from the
-  status plus duration.
+  time until that snapshot arrives, whichever of the two comes first. Start times are on the
+  server's clock, and the device running the browser may be on another: every elapsed time the
+  browser measures from a start uses the server's clock, estimated as its own monotonic clock
+  (`performance.now()`, which a step of the device's wall clock never moves) plus an offset taken
+  from `RunningTasks.server_time_ms` (the largest `server_time_ms` minus arrival time seen on the
+  socket, since delivery delay only makes a sample smaller; a new socket's first sample replaces
+  it, the old one staying in use until then; the device's wall clock stands in before any
+  sample). Completed command and tool-call payloads carry `duration_ms`, measured by the adapter:
+  the provider's own duration when it reports one (Codex's `durationMs`), else the end minus the
+  start the adapter reported, both on the provider's clock where it supplies them (Claude Code's
+  frame timestamps; Codex's `completedAtMs` and `startedAtMs`) and on the adapter's, on the same
+  host, where it does not; a negative difference gives none. A tool-call `duration_ms` is optional on disk, so turns saved before it read back
+  without one. The browser measures a duration only when the payload has none (an old turn), and
+  clients render terminal outcome text from the status plus duration.
 - **Auth:** the WS upgrade validates the session cookie (§12).
 
 ### 13.7 JavaScript glue policy
