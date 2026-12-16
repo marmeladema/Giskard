@@ -234,6 +234,7 @@ A `functionCallOutput` item is mapped to a Giskard `ToolCall`. Codex emits it fo
 client supplied on `turn/start`, so the item carries the tool name, its optional namespace, and the
 output, but never the arguments — the recorded input is `null` rather than an invented object. A
 text body is kept as a JSON string so the transcript shows the tool's own text instead of a wrapper.
+It never started here, so it has no `duration_ms`.
 
 ## Sub-agent links
 
@@ -658,7 +659,12 @@ type-tagged body in `payload` (`ThreadItemPayload`) beside optional `startedAtMs
 the adapter matches on the payload and keeps taking its times from the `item/started` and
 `item/completed` notifications, which carry them as integers that default to 0 when absent. A start
 time is required on every command and tool start (the browser shows elapsed time from it), so a
-`startedAtMs` of 0 takes the adapter's clock. Error classifications the release added
+`startedAtMs` of 0 takes the adapter's clock. A command, MCP or dynamic tool call keeps Codex's
+`durationMs`; a command or tool call that ended without one (a collab-agent call never has one)
+gets `completedAtMs` minus the start the adapter reported, unless `completedAtMs` is 0 or the
+difference is negative. The adapter keeps the start from `item/started` until the item ends (a
+command's first completion while it still runs keeps it), dropping it with the item's turn when no
+completion came, unless it is a command still running. Error classifications the release added
 (`modelNotFound`, `policyCapacityUnavailable`, the scoped spend-limit codes, `inferenceHookDenied`,
 `bioPolicy`) reach the error message by their wire tag, as every other classification does.
 `initialize` leaves `requiredHumanApproval` unset, so Codex never sends `humanCommand` approvals,

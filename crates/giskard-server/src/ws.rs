@@ -1663,11 +1663,6 @@ async fn run_subscribe_bootstrap(
     let (revision, tasks) = runtime
         .as_ref()
         .map_or((0, Vec::new()), |runtime| runtime.tasks_snapshot());
-    let running_tasks = ServerMessage::RunningTasks {
-        thread_id,
-        revision,
-        tasks,
-    };
     bail_if_cancelled!("send_history");
     let _ = tx.send(history_message).await;
     if let Some(snap) = live.snapshot {
@@ -1685,7 +1680,15 @@ async fn run_subscribe_bootstrap(
         })
         .await;
     bail_if_cancelled!("send_running_tasks");
-    let _ = tx.send(running_tasks).await;
+    // Stamped as it is sent, after the history: the browser takes the server's clock from it.
+    let _ = tx
+        .send(ServerMessage::RunningTasks {
+            thread_id,
+            revision,
+            tasks,
+            server_time_ms: Utc::now().timestamp_millis(),
+        })
+        .await;
     bail_if_cancelled!("before_request_states");
     for request in runtime
         .as_ref()

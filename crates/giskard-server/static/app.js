@@ -202,7 +202,7 @@ let state = {
   threadActiveTurn:null,
   streamElsByItemId:new Map(), renderedItemIds:new Set(), renderedHarnessItemIds:new Set(), renderedItemBodyByKey:new Map(), itemKindsByItemId:new Map(),
   pendingApprovals:new Map(), answeredApprovals:new Map(), answeredApprovalsById:new Map(), renderedApprovalStateKeys:new Set(), pendingServerRequests:new Map(), answeredServerRequests:new Set(), requestStates:new Map(), runtimeOverviewRevision:-1, appStatus:null, appStatusTimer:null, appStatusPoll:0, appStatusSequence:0, appStatusApplied:0,
-  runningCommands:new Map(), runningTasks:new Map(), runningTasksRevision:-1, lateItemWatch:new Map(), commandBodyElsByItemId:new Map(), commandMsgElsByItemId:new Map(), commandStopRequestedByItemId:new Set(), selectedCommandId:null, pendingTaskNavigation:null, pendingTaskOpen:null, taskIntentSeq:0, taskHistoryLoading:false, taskHistoryOwner:0,
+  runningCommands:new Map(), runningTasks:new Map(), runningTasksRevision:-1, serverClockOffsetMs:null, serverClockSampled:false, lateItemWatch:new Map(), commandBodyElsByItemId:new Map(), commandMsgElsByItemId:new Map(), commandStopRequestedByItemId:new Set(), selectedCommandId:null, pendingTaskNavigation:null, pendingTaskOpen:null, taskIntentSeq:0, taskHistoryLoading:false, taskHistoryOwner:0,
   commandPayloadsByItemId:new Map(), endedCommandsByItemId:new Map(),
   toolPayloadsByItemId:new Map(), toolBodyElsByItemId:new Map(),
   activeTaskGroup:null, taskGroupSeq:0, taskItemSeq:0, taskGroupsById:new Map(), taskGroupsByItemId:new Map(),
@@ -4152,6 +4152,9 @@ async function connectWs(opts) {
     // server numbers from zero again, and holding the old high-water mark would make us discard
     // its first snapshot — and with it the running-task set the late-item reconciliation reads.
     state.runningTasksRevision = -1;
+    // The new socket may reach a server on another clock: its first sample replaces the estimate,
+    // which stays in use until then.
+    state.serverClockSampled = false;
     // The same for event sequences (spec RS1, RS3): a new socket starts a new bootstrap, and a
     // floor or frames held from the old socket may come from a server process that has since
     // restarted. Its bootstrap sets the floor again.
@@ -4186,9 +4189,12 @@ async function connectWs(opts) {
   ws.onmessage = (m) => {
     if (state.ws !== ws) return;
     ws._giskardLastMessageAtMs = browserNowMs();
+    const receivedAtMs = browserNowMs();
     markWsForegroundRecovered(ws);
     try {
-      handleServer(JSON.parse(m.data), ws);
+      const msg = JSON.parse(m.data);
+      if (msg && msg.type === "running_tasks") noteServerClock(msg.server_time_ms, receivedAtMs);
+      handleServer(msg, ws);
     } catch (e) {
       notice("Invalid WebSocket message from server: "+e.message, "error");
     }
@@ -8092,7 +8098,7 @@ function setCommandStartedAtMs(msg, startedAtMs) {
 // Without a start time (a rebuilt row before the running-task snapshot arrives) the label leaves
 // the elapsed time out rather than counting from now.
 function commandStatusLabel(cmd) {
-  const elapsed = cmd.startedAtMs ? formatDuration(Date.now() - cmd.startedAtMs) : null;
+  const elapsed = cmd.startedAtMs ? formatDuration(serverNowMs() - cmd.startedAtMs) : null;
   if (cmd.terminating) return elapsed ? `stop requested after ${elapsed}` : "stop requested";
   if (cmd.afterTurn) return elapsed ? `still running for ${elapsed}` : "still running";
   if (!commandIsRunningStatus(cmd.status)) return cmd.status || "running";
@@ -8140,6 +8146,27 @@ function commandStatusKey(status) {
 function commandIsRunningStatus(status) {
   const s = commandStatusKey(status);
   return s==="in_progress" || s==="inprogress" || s==="running";
+}
+// The server's clock, as this device's clock plus the offset between them. Every start time the
+// server sends (`started_at_ms`) is on the server's clock, so an elapsed time measured from one
+// against `Date.now()` is off by however far this device's clock is: a device ten minutes fast
+// showed every command as taking ten minutes. `running_tasks` carries the server's clock.
+// The offset is kept against the browser's monotonic clock (`browserNowMs`), which a step of the
+// device's wall clock (an NTP sync, a hand correction) never moves; the wall clock stands in only
+// until the first sample.
+function serverNowMs() {
+  return state.serverClockOffsetMs === null ? Date.now() : browserNowMs() + state.serverClockOffsetMs;
+}
+// A sample is the server's clock when it sent the message minus our monotonic clock when it
+// arrived (`browserNowMs`). Delivery delay only ever makes a sample smaller than the true offset,
+// so the largest seen on this socket is the best estimate; a monotonic clock that stood still
+// while the device slept makes later samples larger, and the largest heals that too.
+function noteServerClock(serverTimeMs, receivedAtMs) {
+  const serverTime = Number(serverTimeMs);
+  if (!Number.isFinite(serverTime) || serverTime <= 0) return;
+  const sample = serverTime - receivedAtMs;
+  state.serverClockOffsetMs = state.serverClockSampled ? Math.max(state.serverClockOffsetMs, sample) : sample;
+  state.serverClockSampled = true;
 }
 function normalizeTimestampMs(value, fallback) {
   const n = Number(value);
@@ -8317,31 +8344,6 @@ async function reconcileLateItem(key, watch) {
   } finally {
     watch.pending = false;
   }
-}
-function renderEndedCommandBody(body, cmd, status, opts) {
-  state.endedCommandsByItemId.set(cmd.id, { command:cmd, status, opts:opts || {} });
-  const msg = body.parentElement;
-  const stateName = commandVisualStateFromStatus(status);
-  msg.className = `msg cmd state-${stateName}`;
-  if (state.selectedCommandId === cmd.id) msg.classList.add("selected");
-  msg.dataset.commandItemId = cmd.id;
-  setCommandStartedAtMs(msg, cmd.startedAtMs);
-  body.replaceChildren();
-  const { head } = makeCommandHead();
-  const title = detailTitleNode(msg, cmd.description, commandLineText(cmd.command));
-  const meta = document.createElement("div");
-  meta.className = "meta cmd-meta";
-  const durationMs = cmd.startedAtMs ? Date.now() - cmd.startedAtMs : null;
-  if (cmd.cwd) appendCommandMetaPart(meta, `cwd: ${cmd.cwd}`);
-  if (status) {
-    appendCommandMetaPart(meta, commandStatusNode(terminalCommandStatus(status, durationMs, opts), stateName));
-  }
-  head.append(title);
-  body.append(head);
-  if (meta.childNodes.length) body.append(meta);
-  renderCommandOutputBlock(body, { itemId:cmd.id, output:cmd.output || "", phase:"completed" });
-  syncTaskGroupItem(cmd.id);
-  refreshOutputOverlay(cmd.id);
 }
 function renderRunningCommands() {
   const cmds = Array.from(state.runningTasks.values());
@@ -10092,9 +10094,9 @@ function renderItemBodyForItem(body, item, turnId) {
 }
 function normalizeCommandDuration(durationMs, startedAtMs) {
   const provided = Number(durationMs);
-  if (Number.isFinite(provided) && provided >= 0) return provided;
+  if (durationMs != null && Number.isFinite(provided) && provided >= 0) return provided;
   const started = Number(startedAtMs);
-  if (Number.isFinite(started) && started > 0) return Date.now() - started;
+  if (Number.isFinite(started) && started > 0) return serverNowMs() - started;
   return null;
 }
 // A failed steer's reason, under its text (spec SO1). A child of the row, not of the body, which
@@ -10578,7 +10580,7 @@ function renderToolBody(body, p) {
   head.append(detailTitleNode(msg, p.description, toolNameText(p.server, p.name)));
   body.append(head);
 
-  const statusLabel = toolStatusLabel(p.status, p.error, msg, stateName);
+  const statusLabel = toolStatusLabel(p.status, p.error, p.duration_ms, msg, stateName);
   if (statusLabel) {
     const meta = document.createElement("div");
     meta.className = "meta cmd-meta";
@@ -10690,21 +10692,25 @@ function toolVisualStateFromStatus(status, error) {
   if (commandIsRunningStatus(status)) return "running";
   return s ? "failed" : "running";
 }
-function toolStatusLabel(status, error, msg, stateName) {
+function toolStatusLabel(status, error, durationMs, msg, stateName) {
   const startedAtMs = normalizeTimestampMs(msg && msg.dataset.toolStartedAtMs, null);
   if (stateName === "running") {
-    return startedAtMs ? `running for ${formatDuration(Date.now() - startedAtMs)}` : "running";
+    return startedAtMs ? `running for ${formatDuration(serverNowMs() - startedAtMs)}` : "running";
   }
-  const durationMs = toolTerminalDurationMs(msg, startedAtMs);
-  return terminalCommandStatus(error && !status ? "failed" : status, durationMs, null);
+  const terminalMs = toolTerminalDurationMs(durationMs, msg, startedAtMs);
+  return terminalCommandStatus(error && !status ? "failed" : status, terminalMs, null);
 }
-function toolTerminalDurationMs(msg, startedAtMs) {
+// The harness's own duration when it reported one; a call saved before durations were recorded
+// falls back to its start on the server's clock, measured once and kept on the row.
+function toolTerminalDurationMs(durationMs, msg, startedAtMs) {
+  const provided = Number(durationMs);
+  if (durationMs != null && Number.isFinite(provided) && provided >= 0) return provided;
   if (!msg || !startedAtMs) return null;
   const stored = normalizeTimestampMs(msg.dataset.toolDurationMs, null);
   if (stored !== null) return stored;
-  const durationMs = Date.now() - startedAtMs;
-  msg.dataset.toolDurationMs = String(durationMs);
-  return durationMs;
+  const measured = serverNowMs() - startedAtMs;
+  msg.dataset.toolDurationMs = String(measured);
+  return measured;
 }
 function renderActivity(p) {
   if (isImageViewActivity(p)) return renderImageViewActivity(p);

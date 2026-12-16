@@ -301,6 +301,11 @@ pub enum ItemPayload {
         subagent: Option<SubagentLink>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// How long the call ran, on the harness's clock: the adapters report it for every call
+        /// that ended after they saw it start. Absent from a call still running, from a result
+        /// the harness injected without a start, and from turns saved before it was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<i64>,
     },
     Activity {
         title: String,
@@ -633,6 +638,33 @@ mod tests {
                 output_original_bytes: None,
                 output_original_lines: None,
                 description: None,
+                ..
+            }
+        ));
+    }
+
+    /// A tool call saved before durations were recorded reads back without one, and a call
+    /// without one is saved without the field, so an older binary reads it too.
+    #[test]
+    fn a_tool_call_duration_is_optional_on_disk() {
+        let json = r#"{"kind":"tool_call","name":"Read","input":{}}"#;
+        let payload: ItemPayload = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            payload,
+            ItemPayload::ToolCall {
+                duration_ms: None,
+                ..
+            }
+        ));
+        let saved = serde_json::to_value(&payload).unwrap();
+        assert!(saved.get("duration_ms").is_none(), "{saved}");
+
+        let json = r#"{"kind":"tool_call","name":"Read","input":{},"duration_ms":35}"#;
+        let payload: ItemPayload = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            payload,
+            ItemPayload::ToolCall {
+                duration_ms: Some(35),
                 ..
             }
         ));

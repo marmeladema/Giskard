@@ -132,7 +132,7 @@ so a block's index matches the `content_block_*.index` of the stream events for 
 | --- | --- | --- | --- |
 | `text` block | `content_block_start` (text) → `AgentMessage`; without stream events, the `assistant` frame starts it | `text_delta` → `Text` | the `assistant` frame with the block → `AgentMessage { text }`; empty text still completes |
 | `thinking` block | only once a non-empty `thinking_delta` or a non-empty block arrives → `Reasoning` | `thinking_delta` → `Text` | `assistant` frame → `Reasoning { text }`; an empty thought emits nothing at all |
-| `tool_use` `Bash` | `assistant` frame → `CommandExecution` with `command`, `cwd` = workspace root, `status: in_progress` | none (Claude streams no command output) | the `tool_result` → `CommandExecution` with `output` = `tool_use_result.stdout` then `stderr`, else the result text; `exit_code: None`. A **background** call (a `local_bash` task names it) completes `in_progress` with `process_id` = the task id and no output, then completes again on its original turn when the task ends (*Background commands*) |
+| `tool_use` `Bash` | `assistant` frame → `CommandExecution` with `command`, `cwd` = workspace root, `status: in_progress` | none (Claude streams no command output) | the `tool_result` → `CommandExecution` with `output` = `tool_use_result.stdout` then `stderr`, else the result text; `exit_code: None`; `duration_ms` = the `tool_result` frame's `timestamp` minus the `tool_use` frame's (the item's `started_at_ms`), on the CLI's clock, the adapter's clock standing in for a frame without one. A **background** call (a `local_bash` task names it) completes `in_progress` with `process_id` = the task id and no output, then completes again on its original turn when the task ends (*Background commands*) |
 | `tool_use` `Write`, `Edit`, `NotebookEdit` | `FileChange` | none | `FileChange { path: input.file_path, change }`, `Created` when `tool_use_result.type == "create"`, else `Modified`; no diff |
 | `tool_use` `Agent` | `ToolCall { name: "Agent", subagent }` with the route's link (`task:<id>`, `initial_prompt` = `input.prompt`, `Spawned`, `Pending`), preceded by `MapperOutput::RouteOpened` | none | `ToolCall { output: the result content, subagent }` with the link as the route stands: `Completed` (or `Interrupted`) for an ended route, `Started` / `Running` for one still running (a backgrounded delegation) |
 | the turn's `system/init` (else, as a backstop, its first answer frame: a primary `assistant`, `stream_event`, non-replayed `user`, `result` or `can_use_tool`) | `UserMessage` started and completed together, `text` = the text the adapter wrote for the turn (`note_prompt`), `input_id` = the prompt's input id (`note_command`): the turn's acknowledgement. Not for a compaction turn, and once per turn | | |
@@ -150,7 +150,12 @@ so a block's index matches the `content_block_*.index` of the stream events for 
 
 A tool item completes with `status` `declined` when the result's `tool_result_meta` gives a
 `non_execution_kind` or the ask was denied (the mapper's own plan-mode denial, or a
-`system/permission_denied`), `failed` when `is_error`, else `completed`.
+`system/permission_denied`), `failed` when `is_error`, else `completed`. A `CommandExecution` or
+`ToolCall` that ended carries `duration_ms`: the `tool_result` frame's `timestamp` minus the
+`tool_use` frame's, as for `Bash` (the adapter's clock standing in for a frame without one); for a
+call a sub-agent route's end completes `interrupted`, the adapter's clock at that moment minus the
+start. A negative difference (clocks that disagree) gives none, and the browser then measures one.
+The time includes any wait for the user's approval between the two frames.
 
 Asks and other control traffic:
 
@@ -558,7 +563,8 @@ keeps and whose Stop the browser enables because it has a process id.
   which names the output file. The item then completes a second time, with the same `ItemId` and
   `harness_item_id`, on its **original thread and turn**: `completed`, `failed`, or `terminated`
   for `killed` / `stopped`; `output` and `exit_code` from the output file; `duration_ms` from
-  `end_time` minus the item's start; `process_id` still the task id (`task_notification` at `info`
+  `end_time` minus the item's start (the adapter's clock standing in for a missing `end_time`);
+  `process_id` still the task id (`task_notification` at `info`
   with `status`, `exit_code` and `output_bytes`). A notification whose terminal update was not
   seen completes the item from its own status, with a `warn`. The CLI then runs its own
   continuation turn after a completion or a failure (an external turn), none after a kill.

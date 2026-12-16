@@ -503,6 +503,62 @@ test("a thread with only a command running shows as running in the thread list",
   await expect(row.locator(".thread-status")).toHaveText("");
 });
 
+// Start times are on the server's clock. A device whose clock is off must still show how long a
+// command has run, and ran, from the server's clock (`running_tasks` carries it).
+test("elapsed and finished durations follow the server's clock, not the device's", async ({ page }) => {
+  await openCommandOutputTestThread(page);
+  const labels = await page.evaluate(() => {
+    const app = window as unknown as {
+      noteServerClock: (serverTimeMs: number, receivedAtMs: number) => void;
+      renderRunningCommandSnapshot: (tasks: unknown[]) => void;
+      addItem: (item: unknown, turnId: string, fromHistory: boolean) => void;
+    };
+    // The server's clock is ten minutes ahead of this device's.
+    const skew = 10 * 60 * 1000;
+    // A sample pairs the server's clock with the browser's monotonic one.
+    app.noteServerClock(Date.now() + skew, performance.now());
+    const startedAtMs = Date.now() + skew - 3000;
+    const turnId = "turn-skewed-clock";
+    const itemId = "cmd-skewed-clock";
+    const payload = (status: string) => ({
+      kind: "command_execution", command: "sleep 3", cwd: "/tmp/project", output: "",
+      exit_code: status === "completed" ? 0 : null, status, process_id: "proc-skewed-clock",
+      duration_ms: null,
+    });
+    const status = () =>
+      document.querySelector(`[data-command-item-id="${turnId}:${itemId}"] .cmd-status > span:last-child`)
+        ?.textContent || "";
+    app.renderRunningCommandSnapshot([{
+      kind: "command", thread_id: "browser-thread", turn_id: turnId, item_id: itemId,
+      harness_item_id: "native-skewed-clock", command: "sleep 3", cwd: "/tmp/project",
+      status: "in_progress", process_id: "proc-skewed-clock", started_at_ms: startedAtMs,
+      after_turn: true, terminating: false,
+    }]);
+    app.addItem({ id: itemId, harness_item_id: "native-skewed-clock", payload: payload("in_progress") }, turnId, true);
+    const running = status();
+    // A completion that carries no duration of its own is measured on the server's clock too.
+    app.addItem({ id: itemId, harness_item_id: "native-skewed-clock", payload: payload("completed") }, turnId, false);
+    const finished = status();
+    // A call whose harness reported its duration shows that one, whatever either clock says.
+    const toolId = "tool-skewed-clock";
+    app.addItem({
+      id: toolId, harness_item_id: "native-tool-skewed-clock",
+      payload: {
+        kind: "tool_call", name: "Read", input: {}, output: null, server: null,
+        status: "completed", metadata: null, subagent: null, error: null, duration_ms: 1500,
+      },
+    }, turnId, false);
+    const tool =
+      document.querySelector(`[data-tool-item-id="${turnId}:${toolId}"] .cmd-status > span:last-child`)
+        ?.textContent || "";
+    return { running, finished, tool };
+  });
+
+  expect(labels.running).toBe("still running for 3 seconds");
+  expect(labels.finished).toBe("Succeeded after 3 seconds");
+  expect(labels.tool).toBe("Succeeded after 2 seconds");
+});
+
 test("after-turn task loads its owning history before opening output", async ({ page }) => {
   await openCommandOutputTestThread(page);
   const targetTurn = "01M0WH00000000000000000000";

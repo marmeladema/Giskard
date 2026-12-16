@@ -950,7 +950,7 @@ async fn index_page_is_served_and_public() {
     let running_snapshot = between(
         &body,
         "function renderRunningCommandSnapshot(commands) {",
-        "function renderEndedCommandBody(body, cmd, status, opts)",
+        "function renderRunningCommands() {",
     );
     assert!(
         !running_snapshot.contains("renderItemBody")
@@ -1003,7 +1003,7 @@ async fn index_page_is_served_and_public() {
     );
     assert!(
         body.contains("No longer tracked"),
-        "UI has a non-terminal fallback for stale stopped command snapshots"
+        "UI labels a command the harness reports as `unknown`"
     );
     assert!(
         !body.contains("terminatedByUser && p.status"),
@@ -1286,7 +1286,7 @@ async fn index_page_is_served_and_public() {
         "UI maps tool-call success and failure statuses to distinct visual states"
     );
     assert!(
-        body.contains("toolStatusLabel(p.status, p.error, msg, stateName)")
+        body.contains("toolStatusLabel(p.status, p.error, p.duration_ms, msg, stateName)")
             && body.contains("terminalCommandStatus(error && !status ? \"failed\" : status"),
         "tool-call rows use the same terminal status wording as command rows"
     );
@@ -1485,7 +1485,7 @@ async fn index_page_is_served_and_public() {
     let task_snapshot = between(
         &body,
         "function renderRunningCommandSnapshot(commands) {",
-        "function renderEndedCommandBody(body, cmd, status, opts)",
+        "function renderRunningCommands() {",
     );
     assert!(
         body.contains("function mergeRunningOutput(prev, next)")
@@ -2488,7 +2488,7 @@ fn browser_reconciles_an_item_that_settled_while_it_was_away() {
     let reconcile = between(
         body,
         "async function reconcileLateItem(key, watch) {",
-        "function renderEndedCommandBody(",
+        "function renderRunningCommands() {",
     );
     assert!(
         reconcile.contains("fetch(turnItemUrl(projectId, threadId, watch.turnId, watch.itemId))"),
@@ -3286,7 +3286,7 @@ fn browser_scopes_running_command_completion_identity_to_turn() {
     let snapshot = between(
         body,
         "function renderRunningCommandSnapshot(commands) {",
-        "function renderEndedCommandBody(body, cmd, status, opts)",
+        "function renderRunningCommands() {",
     );
     for expected in [
         "const key = scopedItemKey(info.turn_id, info.item_id);",
@@ -3576,7 +3576,19 @@ fn browser_backgrounded_socket_recovery_restores_foreground_errors() {
     assert_order(
         onmessage,
         "markWsForegroundRecovered(ws);",
-        "handleServer(JSON.parse(m.data), ws);",
+        "handleServer(msg, ws);",
+    );
+    // The server's clock is sampled on arrival, before handling can delay it, against the
+    // monotonic clock, which a step of the device's wall clock never moves.
+    assert_order(
+        onmessage,
+        "const receivedAtMs = browserNowMs();",
+        "noteServerClock(msg.server_time_ms, receivedAtMs);",
+    );
+    assert_order(
+        onmessage,
+        "noteServerClock(msg.server_time_ms, receivedAtMs);",
+        "handleServer(msg, ws);",
     );
 }
 

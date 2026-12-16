@@ -118,6 +118,7 @@ impl LateScript {
                 metadata: None,
                 subagent: None,
                 error: None,
+                duration_ms: None,
             },
             LateKind::SubagentOutcome => ItemPayload::Activity {
                 title: "Read data.txt".into(),
