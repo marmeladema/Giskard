@@ -5295,6 +5295,32 @@ async fn route_rejects_native_child_with_a_different_parent() {
     assert_eq!(foreign.parent_thread_id, None);
 }
 
+/// Waits until none of `threads` is live as archiving and deletion judge it: no active turn, no
+/// live turn state, no running command.
+async fn wait_until_not_live(state: &AppState, threads: &[ThreadId]) {
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
+    loop {
+        let mut live = Vec::new();
+        for &thread_id in threads {
+            let runtime = state.registry.thread_runtime(thread_id).await;
+            if state.registry.thread_has_active_turn(thread_id).await
+                || runtime.as_ref().is_some_and(|runtime| {
+                    runtime.live_is_active() || !runtime.tasks_snapshot().1.is_empty()
+                })
+            {
+                live.push(thread_id);
+            }
+        }
+        if live.is_empty() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("threads still live: {live:?}");
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn parent_deletion_cascades_to_all_descendants_leaf_first() {
     let harness = FakeHarness::new(ActivityScript::default());
@@ -5380,14 +5406,9 @@ async fn parent_deletion_cascades_to_all_descendants_leaf_first() {
     harness.core.complete_turn(child_id, child_turn);
     harness.core.complete_turn(parent_id, parent_turn);
     harness.core.wait_for_reader_count(child_id, 1).await;
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
-    while state.registry.thread_has_active_turn(parent_id).await {
-        if tokio::time::Instant::now() >= deadline {
-            panic!("parent spawn turn did not complete");
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(!state.registry.thread_has_active_turn(parent_id).await);
+    // Each thread's completion lands on its own, in no set order: the deletion refuses the whole
+    // subtree while any of them is still live.
+    wait_until_not_live(state, &[parent_id, child_id, grandchild_id]).await;
     assert_eq!(state.store.list_threads(project_id).await.unwrap().len(), 3);
 
     let deletion = client
