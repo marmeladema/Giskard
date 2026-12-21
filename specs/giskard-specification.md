@@ -883,7 +883,9 @@
   is not reaped while the sub-agent runs. A background sub-agent is stopped from its own thread.
 - **BS3:** The turn the CLI runs once a background task ended (its `result` carries
   `origin.kind: "task-notification"`) is an external turn on the parent, classified and persisted
-  as any external turn. Nothing waits for it: it may or may not follow a stopped sub-agent.
+  as any external turn. Nothing waits for it: it may or may not follow a stopped sub-agent. The
+  empty `result` a resumed CLI writes for background work its earlier process left unfinished ran
+  nothing and is no turn; if that process died, the open's warning names the work.
 - **BS4:** The sub-agent's outcome row (an `Activity` with `harness_item_id =
   task_updated:<task_id>`, or `task_updated:<task_id>:<run_id>` for a resumed run (1.104),
   carrying the sub-agent link and its final status) belongs to the delegating turn. When that turn is still active it is an ordinary item; once the turn was

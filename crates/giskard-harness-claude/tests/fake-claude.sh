@@ -4,7 +4,9 @@
 # `sed`, `grep`, `cut`, `head`, `wc` and `cat`. Behaviour by argv and environment:
 #
 # - `--resume <id>`: the missing-transcript failure (stderr sentence, the recorded result, exit 1);
-#   with `FAKE_CLAUDE_RESUME_OK=1`, a successful resume that behaves as a fresh child.
+#   with `FAKE_CLAUDE_RESUME_OK=1`, a successful resume that behaves as a fresh child, first
+#   writing what the recorded scenario `FAKE_CLAUDE_RESUME_FIXTURE` names, if set, holds ahead of
+#   its prompt (its handshake answers left out).
 # - `--permission-mode bogus`: the commander usage error, exit 1.
 # - `--permission-mode bypassPermissions` with `FAKE_CLAUDE_REFUSE_BYPASS=1`: the root refusal
 #   sentence on stderr, exit 1.
@@ -90,6 +92,11 @@ if [ -n "$resume" ] && [ -z "$FAKE_CLAUDE_RESUME_OK" ]; then
     echo "No conversation found with session ID: $resume" >&2
     cat "$fixtures/resume-missing.out.jsonl"
     exit 1
+fi
+
+if [ -n "$resume" ] && [ -n "$FAKE_CLAUDE_RESUME_FIXTURE" ]; then
+    sed -e '/"type": "command_lifecycle"/,$d' -e '/"type": "control_response"/d' \
+        "$fixtures/$FAKE_CLAUDE_RESUME_FIXTURE.out.jsonl"
 fi
 
 respond() {

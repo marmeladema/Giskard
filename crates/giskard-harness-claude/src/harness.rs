@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use claude_codes::TaskEndReason;
 use giskard_core::approval::ApprovalDecision;
 use giskard_core::error::HarnessError;
 use giskard_core::ids::{ApprovalId, InputId, ServerRequestId, ThreadId, TurnId};
@@ -63,6 +64,8 @@ const COMMAND_QUEUE: usize = 16;
 /// What the thread is told when its transcript was gone and a fresh session took its place.
 const RESUME_FAILED_MESSAGE: &str =
     "Agent context was lost; started a fresh Claude Code session. History is intact.";
+/// The code of that notice, and of its log line.
+const RESUME_FAILED_CODE: &str = "claude_resume_failed";
 
 /// Starts children. The production spawner runs `claude`; tests install a scripted one.
 #[async_trait]
@@ -326,8 +329,8 @@ impl ClaudeHarness {
 
     /// `enqueue`, respawning a reaped child first. A child reaped between that check and the
     /// enqueue was sent nothing, so it is respawned once more: this is not a retry of a hand-off,
-    /// which can never reach a reaping child. `make` gets the lost-transcript notice a respawn
-    /// reported, for the turn to carry.
+    /// which can never reach a reaping child. `make` gets the notice a respawn reported (a
+    /// lost transcript, unfinished background tasks), for the turn to carry.
     async fn enqueue_respawning<T>(
         &self,
         thread: ThreadId,
@@ -755,10 +758,10 @@ impl ClaudeHarness {
         context.resume = resuming;
         match self.spawn_child_for(target, session).await {
             Ok((child, handshake, launch_mode)) => Ok(Spawned {
+                notice: unfinished_tasks_notice(&handshake.early_lines, &context),
                 child,
                 handshake,
                 launch_mode,
-                notice: None,
                 context,
             }),
             Err((
@@ -801,7 +804,7 @@ impl ClaudeHarness {
                     handshake,
                     launch_mode,
                     notice: Some(HarnessNotice {
-                        code: "claude_resume_failed".into(),
+                        code: RESUME_FAILED_CODE.into(),
                         message: RESUME_FAILED_MESSAGE.into(),
                         detail,
                     }),
@@ -1009,7 +1012,7 @@ impl ClaudeHarness {
             thread_id = %thread,
             harness_thread_id = %session_id,
             action = "respawn",
-            resume_fallback = notice.is_some(),
+            resume_fallback = is_resume_fallback(notice.as_ref()),
             launch_mode = launch_mode.as_str(),
             live_children = self.live_children(),
             loaded_threads = self.loaded_threads(),
@@ -1237,6 +1240,46 @@ struct Refused {
 }
 
 /// What `ensure_child` found or did: the thread's model, and what a respawn learned when one ran.
+/// Whether an open or respawn found the transcript gone and started afresh.
+fn is_resume_fallback(notice: Option<&HarnessNotice>) -> bool {
+    notice.is_some_and(|notice| notice.code == RESUME_FAILED_CODE)
+}
+
+/// What to tell the user when a resumed session's earlier process ended before its background
+/// tasks did. The CLI reports each in a `task_notification` during the handshake, and nothing in
+/// the new process stands for them. It goes out with the open or the turn, not as an event: at an
+/// open the browser is not subscribed yet, so an event would reach nobody.
+fn unfinished_tasks_notice(
+    early_lines: &[String],
+    context: &ChildLogContext,
+) -> Option<HarnessNotice> {
+    let mut summaries = Vec::new();
+    for line in early_lines {
+        let Ok(Frame::TaskNotification(task)) = Frame::parse(line) else {
+            continue;
+        };
+        if task.reason != Some(TaskEndReason::UnfinishedAtResume) {
+            continue;
+        }
+        info!(
+            thread_id = display_opt(context.thread_id),
+            harness_thread_id = display_opt(context.harness_thread_id.as_deref()),
+            task_id = %task.task_id,
+            task_type = display_opt(task.task_type.as_deref()),
+            action = "task_unfinished_at_resume",
+            "an earlier process ended before this background task did"
+        );
+        if !task.summary.is_empty() {
+            summaries.push(task.summary);
+        }
+    }
+    (!summaries.is_empty()).then(|| HarnessNotice {
+        code: "claude_tasks_unfinished".into(),
+        message: format!("{}.", summaries.join("; ")),
+        detail: None,
+    })
+}
+
 struct Respawned {
     /// The model the thread's child holds.
     model: ModelRef,
@@ -2031,7 +2074,7 @@ impl AgentHarness for ClaudeHarness {
             harness_thread_id = %session_id,
             action = "thread_opened",
             resume = resuming,
-            resume_fallback = warning.is_some(),
+            resume_fallback = is_resume_fallback(warning.as_ref()),
             launch_mode = launch_mode.as_str(),
             live_children = self.live_children(),
             loaded_threads = self.loaded_threads(),
@@ -3177,6 +3220,59 @@ mod tests {
         }
         assert!(!spawns[1].iter().any(|arg| arg == "--resume"));
         assert!(logs_contain("action=\"claude_resume_failed\""));
+        harness.shutdown().await.unwrap();
+    }
+
+    /// A resumed child's handshake, with what `scenario` recorded ahead of the first prompt.
+    fn resumed_with(scenario: &str) -> Vec<Step> {
+        let early = fixture_lines(scenario)
+            .into_iter()
+            .take_while(|line| !line.contains(r#""type": "command_lifecycle""#))
+            .filter(|line| !line.contains(r#""type": "control_response""#))
+            .collect();
+        let mut steps = handshake_steps("sonnet");
+        let Step::OnStdin(_, actions) = &mut steps[0];
+        actions.insert(0, Action::Emit(early));
+        steps
+    }
+
+    const UNFINISHED: &str = "Background agent \"Run countdown loop command\" didn't finish before \
+                              the previous session ended.";
+
+    #[tokio::test]
+    #[traced_test]
+    async fn an_open_tells_of_the_background_tasks_an_earlier_process_left_unfinished() {
+        let (killed, _) = scripted(resumed_with("resume-unfinished-killed"), Vec::new());
+        // The user had stopped that one: nothing to tell.
+        let (stopped, _) = scripted(resumed_with("resume-unfinished-stopped"), Vec::new());
+        let (harness, _) = harness(vec![killed, stopped]);
+        let (options, _updates) = open_options(ThreadId::new(), Some(RESUME_ID), "sonnet");
+        let handle = harness.open_thread(options).await.unwrap();
+        let mut stream = harness.subscribe(&handle);
+        let warning = handle.warning.unwrap();
+        assert_eq!(warning.code, "claude_tasks_unfinished");
+        assert_eq!(warning.message, UNFINISHED);
+        tokio::task::yield_now().await;
+        assert!(stream.try_recv().is_none(), "no event, no empty turn");
+        logs_assert(a_line_with(&[
+            " INFO ",
+            "action=\"task_unfinished_at_resume\"",
+        ]));
+        logs_assert(a_line_with(&[
+            "action=\"thread_opened\"",
+            "resume_fallback=false",
+        ]));
+
+        let other = "11111111-2222-4333-8444-555555555555";
+        let (options, _updates) = open_options(ThreadId::new(), Some(other), "sonnet");
+        assert!(
+            harness
+                .open_thread(options)
+                .await
+                .unwrap()
+                .warning
+                .is_none()
+        );
         harness.shutdown().await.unwrap();
     }
 
@@ -8231,6 +8327,35 @@ mod tests {
             "action=\"respawn\"",
             "resume_fallback=true",
         ]));
+        harness.shutdown().await.unwrap();
+    }
+
+    /// A respawn is made for a message, whose turn carries the notice.
+    #[tokio::test(start_paused = true)]
+    async fn a_respawn_tells_of_unfinished_background_tasks_on_the_turn() {
+        let (first, first_record) = one_turn_child(handshake_steps("sonnet"));
+        let (second, _) = one_turn_child(resumed_with("resume-unfinished-killed"));
+        let (harness, _) = harness_with(reaping(), vec![first, second]);
+        let (options, _updates) = open_options(ThreadId::new(), None, "sonnet");
+        let handle = harness.open_thread(options).await.unwrap();
+        let mut stream = harness.subscribe(&handle);
+        tokio::time::sleep(IDLE).await;
+        reaped(&harness, &first_record).await;
+
+        let turn = harness
+            .start_turn(&handle, text("again"), overrides())
+            .await
+            .unwrap();
+        let events = until_completed(&mut stream).await;
+        assert_eq!(turns_started(&events), [turn]);
+        let notices: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Notice { turn, message, .. } => Some((*turn, message.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices, [(Some(turn), UNFINISHED)]);
         harness.shutdown().await.unwrap();
     }
 
