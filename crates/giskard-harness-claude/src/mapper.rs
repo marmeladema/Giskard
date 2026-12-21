@@ -9,14 +9,15 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use claude_codes::io::{AssistantMessage, AssistantUsage, ResultMessage, UserMessage};
 use claude_codes::{
-    ApiKeySource, ApiRetryMessage, CommandLifecycleMessage, CommandLifecycleState,
-    CompactBoundaryMessage, ContentBlock, InitMessage, PermissionDeniedMessage, RateLimitEvent,
-    RateLimitStatus, StatusMessage, TaskNotificationMessage, TaskStartedMessage, TaskStatus,
-    TaskType, TaskUpdatedMessage, ToolPermissionRequest, ToolResultBlock, ToolResultContent,
-    ToolResultMeta, ToolUseBlock, UsageInfo,
+    ApiKeySource, ApiRetryMessage, ApiRetryUsageLimit, CommandLifecycleMessage,
+    CommandLifecycleState, CompactBoundaryMessage, ContentBlock, InitMessage,
+    PermissionDeniedMessage, RateLimitEvent, RateLimitStatus, StatusMessage,
+    TaskNotificationMessage, TaskStartedMessage, TaskStatus, TaskType, TaskUpdatedMessage,
+    ToolPermissionRequest, ToolResultBlock, ToolResultContent, ToolResultMeta, ToolUseBlock,
+    UsageInfo,
 };
 use giskard_core::approval::{ApprovalDecision, ApprovalKind, ApprovalMetadata, ApprovalRequest};
 use giskard_core::error::HarnessError;
@@ -41,6 +42,39 @@ use crate::frame::{
 };
 use crate::ids::{NativeItemKey, TASK_ID_PREFIX};
 use crate::log_fields::display_opt;
+
+/// The notice of a retry that waits for a usage limit. The attempt count would say nothing there:
+/// one wait lasts hours, and a retry before the reset is refused again.
+fn usage_limit_wait(limit: &ApiRetryUsageLimit, now: DateTime<Utc>) -> String {
+    let name = match limit.rate_limit_type.as_deref() {
+        Some(kind) => format!(
+            "{} usage limit",
+            kind.replace("five_hour", "five-hour")
+                .replace("seven_day", "seven-day")
+                .replace('_', " ")
+        ),
+        None => "usage limit".to_owned(),
+    };
+    let mut message = format!("waiting for the {name} to reset");
+    let resets_at = i64::try_from(limit.resets_at)
+        .ok()
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+    if let Some(resets_at) = resets_at {
+        // Rounded up: a wait is never announced as shorter than it is.
+        let seconds = (resets_at - now).num_seconds().max(0);
+        let minutes = (seconds + 59) / 60;
+        if minutes > 0 {
+            let (days, hours, minutes) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+            message.push_str(&match (days, hours) {
+                (0, 0) => format!(", in {minutes} min"),
+                (0, _) => format!(", in {hours} h {minutes} min"),
+                _ => format!(", in {days} d {hours} h"),
+            });
+        }
+        message.push_str(&resets_at.format(" (%b %-d, %H:%M UTC)").to_string());
+    }
+    message
+}
 
 /// What the mapper answers an `ExitPlanMode` / `EnterPlanMode` ask with: Giskard owns the mode.
 const PLAN_MODE_DENIAL: &str =
@@ -1456,15 +1490,26 @@ impl ClaudeMapper {
             attempt = retry.attempt,
             max_retries = retry.max_retries,
             error_status = display_opt(retry.error_status),
+            usage_limit = display_opt(
+                retry
+                    .usage_limit
+                    .as_ref()
+                    .map(|limit| limit.rate_limit_type.as_deref().unwrap_or("unnamed"))
+            ),
+            usage_limit_resets_at =
+                display_opt(retry.usage_limit.as_ref().map(|limit| limit.resets_at)),
             "Claude Code is retrying an API request"
         );
         out.push(self.event(AgentEvent::Notice {
             thread: self.thread,
             turn: self.active_turn(),
-            message: format!(
-                "retrying after {} (attempt {} of {})",
-                retry.error, retry.attempt, retry.max_retries
-            ),
+            message: match &retry.usage_limit {
+                Some(limit) => usage_limit_wait(limit, Utc::now()),
+                None => format!(
+                    "retrying after {} (attempt {} of {})",
+                    retry.error, retry.attempt, retry.max_retries
+                ),
+            },
         }));
     }
 
@@ -8237,6 +8282,83 @@ mod tests {
             notices[0].contains("five-hour window 93% used"),
             "{}",
             notices[0]
+        );
+    }
+
+    /// A retry that waits for a usage limit says which one and until when, not which attempt it is.
+    /// No recording: the frame needs an exhausted account. Its shape is the crate's.
+    #[test]
+    #[traced_test]
+    fn a_usage_limit_retry_says_when_the_limit_resets() {
+        let mut mapper = new_mapper();
+        let retry = |extra: Value| {
+            let mut frame = json!({
+                "type": "system",
+                "subtype": "api_retry",
+                "attempt": 1,
+                "max_retries": 10,
+                "retry_delay_ms": 500,
+                "error_status": 429,
+                "error": "rate_limit",
+                "session_id": "s",
+                "uuid": "u"
+            });
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            frame.to_string()
+        };
+
+        let plain = mapper.map_line(&retry(json!({})));
+        assert_eq!(
+            notices(&plain),
+            ["retrying after rate_limit (attempt 1 of 10)"]
+        );
+
+        // Past, so the message holds no remaining time and is fixed.
+        let limited = mapper.map_line(&retry(json!({
+            "usage_limit": {"rate_limit_type": "five_hour", "resets_at": 1_766_341_800}
+        })));
+        assert_eq!(
+            notices(&limited),
+            ["waiting for the five-hour usage limit to reset (Dec 21, 18:30 UTC)"]
+        );
+        logs_assert(a_line_with(&[
+            "action=\"api_retry\"",
+            "usage_limit=five_hour",
+            "usage_limit_resets_at=1766341800",
+        ]));
+    }
+
+    #[test]
+    fn a_usage_limit_wait_names_the_limit_and_the_time_left() {
+        let resets_at = 1_766_341_800;
+        let wait = |kind: Option<&str>, seconds_left: i64| {
+            usage_limit_wait(
+                &ApiRetryUsageLimit {
+                    rate_limit_type: kind.map(str::to_owned),
+                    resets_at,
+                },
+                DateTime::from_timestamp(resets_at as i64 - seconds_left, 0).unwrap(),
+            )
+        };
+        let at = "(Dec 21, 18:30 UTC)";
+        assert_eq!(
+            wait(Some("five_hour"), 2 * 3600 + 14 * 60),
+            format!("waiting for the five-hour usage limit to reset, in 2 h 14 min {at}")
+        );
+        assert_eq!(
+            wait(Some("seven_day_opus"), 3 * 86_400 + 5 * 3600),
+            format!("waiting for the seven-day opus usage limit to reset, in 3 d 5 h {at}")
+        );
+        assert_eq!(
+            wait(None, 61),
+            format!("waiting for the usage limit to reset, in 2 min {at}")
+        );
+        assert_eq!(
+            wait(None, 0),
+            format!("waiting for the usage limit to reset {at}")
         );
     }
 
