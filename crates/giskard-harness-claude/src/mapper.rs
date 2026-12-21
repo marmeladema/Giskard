@@ -569,6 +569,9 @@ struct RouteState {
     run: Option<String>,
     /// `input.description` of the `Agent` call, the outcome activity's title.
     description: Option<String>,
+    /// The current run's outcome row on the parent, once reported: what follows on the task's
+    /// `task_notification` completes the same row (`note_turn_limit`).
+    outcome: Option<OutcomeRow>,
     /// `input.effort` of the `Agent` call: the effort the sub-agent runs at. Its frames name only
     /// the model, so every model the route reports carries it.
     effort: Option<Effort>,
@@ -581,6 +584,13 @@ struct RouteState {
     // Synchronization: The single adapter task that owns the child process owns the mapper.
     // Invalidation/removal: Dropped with the route.
     counted_messages: HashSet<String>,
+}
+
+/// A sub-agent's outcome row as `report_background_outcome` emitted it.
+struct OutcomeRow {
+    thread: ThreadId,
+    turn: TurnId,
+    item: Item,
 }
 
 impl RouteState {
@@ -1809,6 +1819,7 @@ impl ClaudeMapper {
         if is_terminal(&task.status) {
             self.drop_pending_resume(&task.task_id);
         }
+        let turn_limit = task.turn_limit.as_ref().map(|limit| limit.turns);
         let entry = self.session.tasks.get(&task.task_id);
         if is_terminal(&task.status)
             && entry.is_some_and(|entry| entry.kind == TaskType::LocalAgent)
@@ -1831,6 +1842,13 @@ impl ClaudeMapper {
             if let Some(id) = route {
                 self.end_route(&id, &task.task_id, None, &task.status, out);
             }
+            if let Some(turns) = turn_limit {
+                self.note_turn_limit(&task.task_id, turns, out);
+            }
+            return;
+        }
+        if let Some(turns) = turn_limit {
+            self.note_turn_limit(&task.task_id, turns, out);
             return;
         }
         let command = entry.is_some_and(|entry| entry.command.is_some());
@@ -2565,6 +2583,7 @@ impl ClaudeMapper {
         route.call_open = false;
         route.stop_sent = false;
         route.status = SubagentStatus::Pending;
+        route.outcome = None;
         route.run = Some(
             task.run_id
                 .clone()
@@ -2880,6 +2899,7 @@ impl ClaudeMapper {
             turn_ended: false,
             run: None,
             description: seed.description,
+            outcome: None,
             effort: seed.effort.clone(),
             turn: None,
             counted_messages: HashSet::new(),
@@ -3091,7 +3111,7 @@ impl ClaudeMapper {
             action = "subagent_outcome",
             "sub-agent outcome reported on the spawning turn"
         );
-        let id = ItemId::new();
+        let item_id = ItemId::new();
         // A resumed run's row is its run's: one turn may report several runs of one task.
         let harness_item_id = match &run {
             Some(run) => format!("task_updated:{task_id}:{run}"),
@@ -3103,7 +3123,7 @@ impl ClaudeMapper {
                 thread,
                 turn,
                 item: ItemStart {
-                    id,
+                    id: item_id,
                     harness_item_id: harness_item_id.clone(),
                     kind: ItemKind::Activity,
                     command: None,
@@ -3111,21 +3131,63 @@ impl ClaudeMapper {
                 },
             }));
         }
-        out.push(self.event(AgentEvent::ItemCompleted {
-            thread,
-            turn,
-            item: Item {
-                id,
-                harness_item_id,
-                payload: ItemPayload::Activity {
-                    title,
-                    detail: Some(detail),
-                    metadata: None,
-                    subagent: Some(link),
-                },
-                created_at: Utc::now(),
+        let item = Item {
+            id: item_id,
+            harness_item_id,
+            payload: ItemPayload::Activity {
+                title,
+                detail: Some(detail),
+                metadata: None,
+                subagent: Some(link),
             },
-        }));
+            created_at: Utc::now(),
+        };
+        if let Some(route) = self.session.routes.get_mut(id) {
+            route.outcome = Some(OutcomeRow {
+                thread,
+                turn,
+                item: item.clone(),
+            });
+        }
+        out.push(self.event(AgentEvent::ItemCompleted { thread, turn, item }));
+    }
+
+    /// The CLI reports a sub-agent it stopped at its turn limit as `completed`; only the
+    /// notification that follows the terminal update says the work is unfinished. The outcome row
+    /// is out by then, and its route usually dropped, so the row completes again, under the same
+    /// id, saying so. A foreground run has no row: its call's `tool_result` holds the CLI's note.
+    fn note_turn_limit(&mut self, task_id: &str, turns: u64, out: &mut Out) {
+        let session = &mut self.session;
+        let row = session
+            .routes
+            .values_mut()
+            .chain(session.ended_routes.values_mut())
+            .find(|route| route.task_id.as_deref() == Some(task_id))
+            .and_then(|route| route.outcome.as_mut());
+        info!(
+            thread_id = %row.as_ref().map_or(self.thread, |row| row.thread),
+            harness_thread_id = %self.harness_thread_id,
+            turn_id = display_opt(row.as_ref().map(|row| row.turn)),
+            item_id = display_opt(row.as_ref().map(|row| row.item.id)),
+            task_id = %task_id,
+            turns,
+            action = "subagent_turn_limit",
+            "a sub-agent stopped at its turn limit"
+        );
+        let Some(row) = row else {
+            return;
+        };
+        if let ItemPayload::Activity { detail, .. } = &mut row.item.payload {
+            *detail = Some(format!(
+                "stopped at its {turns}-turn limit before finishing"
+            ));
+        }
+        let event = AgentEvent::ItemCompleted {
+            thread: row.thread,
+            turn: row.turn,
+            item: row.item.clone(),
+        };
+        out.push(self.event(event));
     }
 
     /// Complete route `id`'s turn with `status`: open tool calls end `interrupted` (no
@@ -9194,6 +9256,100 @@ mod tests {
         assert_eq!(primary_completions.len(), 1);
         assert_eq!(primary_completions[0].0, turn);
         assert_eq!(primary_completions[0].2.kind, TurnStatusKind::Completed);
+    }
+
+    /// `turn_limit` comes on the notification, after the update that reported the outcome: the row
+    /// completes again under its own id, on a turn still running as on one already over.
+    #[test]
+    #[traced_test]
+    fn a_background_sub_agent_stopped_at_its_turn_limit_says_so_on_its_outcome_row() {
+        let rows = |outputs: &[MapperOutput]| -> Vec<(TurnId, Item)> {
+            events(outputs)
+                .into_iter()
+                .filter_map(|event| match event {
+                    AgentEvent::ItemCompleted { turn, item, .. }
+                        if item.harness_item_id.starts_with("task_updated:") =>
+                    {
+                        Some((*turn, item.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // The spawning turn's `result` is line 13; without it that turn is still running when the
+        // sub-agent ends. Without line 21, the update, the notification ends the task itself.
+        for (turn_over, with_update) in [(true, true), (false, true), (true, false)] {
+            let mut mapper = new_mapper();
+            let turn = TurnId::new();
+            let mut outputs = mapper.begin_turn(turn, TurnKind::User);
+            let (mut updated, mut notified) = (Vec::new(), Vec::new());
+            for (index, line) in out_lines("subagent-turn-limit-background")
+                .iter()
+                .enumerate()
+                .take(22)
+            {
+                if (index == 12 && !turn_over) || (index == 20 && !with_update) {
+                    continue;
+                }
+                let mapped = mapper.map_line(line);
+                match index {
+                    20 => updated = rows(&mapped),
+                    21 => notified = rows(&mapped),
+                    _ => {}
+                }
+                outputs.extend(mapped);
+            }
+            assert_eq!(mapper.active_turn().is_none(), turn_over);
+            updated.append(&mut notified);
+            assert_eq!(updated.len(), 2);
+            let details = [&updated[0], &updated[1]].map(|(on, item)| {
+                assert_eq!(*on, turn);
+                assert_eq!(item.id, updated[0].1.id);
+                assert_eq!(item.harness_item_id, updated[0].1.harness_item_id);
+                match &item.payload {
+                    ItemPayload::Activity {
+                        detail,
+                        subagent: Some(link),
+                        ..
+                    } => {
+                        assert_eq!(link.status, Some(SubagentStatus::Completed));
+                        detail.clone().unwrap()
+                    }
+                    other => panic!("{other:?}"),
+                }
+            });
+            assert_eq!(
+                details,
+                ["completed", "stopped at its 2-turn limit before finishing"]
+            );
+            assert_eq!(rows(&outputs).len(), 2);
+        }
+        logs_assert(lines_with(
+            3,
+            &[" INFO ", r#"action="subagent_turn_limit""#, "turns=2"],
+        ));
+    }
+
+    /// A foreground run reports no outcome row: the CLI's note is in its call's own result.
+    #[test]
+    fn a_foreground_sub_agent_stopped_at_its_turn_limit_says_so_in_its_call_s_output() {
+        let outputs = run_fixture("subagent-turn-limit", TurnKind::User);
+        assert!(outcome_rows(&outputs).is_empty());
+        let output = completed_items(&outputs)
+            .into_iter()
+            .find_map(|item| match &item.payload {
+                ItemPayload::ToolCall {
+                    output,
+                    subagent: Some(_),
+                    ..
+                } => output.clone(),
+                _ => None,
+            })
+            .expect("the Agent call completed");
+        assert!(
+            output.to_string().contains("stopped at its 2-turn limit"),
+            "{output}"
+        );
     }
 
     /// Every outcome row on `outputs`: `(turn, harness_item_id, title, detail, link)`.

@@ -889,7 +889,8 @@
   carrying the sub-agent link and its final status) belongs to the delegating turn. When that turn is still active it is an ordinary item; once the turn was
   persisted it arrives as a late `ItemCompleted`, which the server amends into the turn's payload
   (LA1, LA5), broadcasts to open clients, and passes through the sub-agent link admission like an
-  owned item's link. A late `Activity` without a link is not amended. The browser places a new
+  owned item's link. A sub-agent stopped at its turn limit completes the row a second time, under
+  the same item id, its detail saying so: the CLI reports the limit only after the outcome. A late `Activity` without a link is not amended. The browser places a new
   item for a turn that already ended with that turn's rows, not at the live end of the
   transcript, when the turn is on screen.
 

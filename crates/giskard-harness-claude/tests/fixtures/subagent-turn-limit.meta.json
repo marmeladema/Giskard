@@ -1,0 +1,30 @@
+{
+ "scenario": "subagent-turn-limit",
+ "argv": [
+  "claude",
+  "-p",
+  "--input-format",
+  "stream-json",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--permission-prompt-tool",
+  "stdio",
+  "--setting-sources",
+  "",
+  "--model",
+  "haiku",
+  "--permission-mode",
+  "default",
+  "--forward-subagent-text",
+  "--agents",
+  "{\"looper\": {\"description\": \"Reads files one at a time\", \"prompt\": \"Read the files one per turn, never several at once.\", \"maxTurns\": 2}, \"broken\": {\"description\": \"Reads a file\", \"prompt\": \"Read the file.\", \"model\": \"claude-nonexistent-9-9\"}}",
+  "--session-id",
+  "390ccec7-a402-4f5a-ae15-d60eae17eb58"
+ ],
+ "cwd": "/work/project",
+ "exit": 0,
+ "results": 1,
+ "asks": 0,
+ "elapsed_s": 15.9
+}

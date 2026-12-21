@@ -809,6 +809,12 @@ route's thread and turn and recorded with the route's thread and the primary as 
   ignores for a persisted turn), which the server amends into the persisted turn (spec LA5). A
   route the mapper knows no spawning turn for, with no active turn on its parent, reports no row
   (`debug`).
+- **Turn limit.** The CLI ends a sub-agent that reached its definition's `maxTurns` as `completed`,
+  and only the `task_notification` that follows the terminal update carries `turn_limit`. The
+  outcome row, kept on the route (dropped ones included), then completes a second time under the
+  same item id with the detail `stopped at its <n>-turn limit before finishing` (`info`, `action =
+  "subagent_turn_limit"`); the link's status stays `Completed`, as the CLI's. A foreground run has
+  no row and needs none: the CLI's note is in its call's `tool_result`, as is a forked skill's.
 - **Close.** A route lives from its delegating call until its task has ended **and** its spawning
   turn has ended, or the child exits; the mapper drops it at whichever comes last (`RouteClosed`:
   the supervisor stops appending to its log and drops its asks; `info`, `action =
