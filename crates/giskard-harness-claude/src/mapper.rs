@@ -1241,7 +1241,7 @@ impl ClaudeMapper {
                     payload,
                 });
             }
-            Frame::TaskNotification(task) => self.on_task_notification(task, &mut out),
+            Frame::TaskNotification(task) => self.on_task_notification(*task, &mut out),
             Frame::CommandLifecycle(message) => self.on_command_lifecycle(message, &mut out),
             frame @ (Frame::SessionTitleChanged(_) | Frame::Ignored { .. }) => {
                 let (frame_type, subtype) = frame.kind();

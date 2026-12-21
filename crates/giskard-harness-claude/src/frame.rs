@@ -29,7 +29,7 @@ pub enum Frame {
     Status(StatusMessage),
     TaskStarted(TaskStartedMessage),
     TaskUpdated(TaskUpdatedMessage),
-    TaskNotification(TaskNotificationMessage),
+    TaskNotification(Box<TaskNotificationMessage>),
     CompactBoundary(Box<CompactBoundaryMessage>),
     ApiRetry(ApiRetryMessage),
     PermissionDenied(PermissionDeniedMessage),
@@ -222,7 +222,9 @@ impl Frame {
             "status" => typed(value, "system", sub).map(Frame::Status),
             "task_started" => typed(value, "system", sub).map(Frame::TaskStarted),
             "task_updated" => typed(value, "system", sub).map(Frame::TaskUpdated),
-            "task_notification" => typed(value, "system", sub).map(Frame::TaskNotification),
+            "task_notification" => {
+                typed(value, "system", sub).map(|m| Frame::TaskNotification(Box::new(m)))
+            }
             "compact_boundary" => {
                 typed(value, "system", sub).map(|m| Frame::CompactBoundary(Box::new(m)))
             }
