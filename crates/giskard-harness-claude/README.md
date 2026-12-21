@@ -177,9 +177,10 @@ Session-level frames: `system/init` stores the model and emits a `Notice` once p
 `action = "permission_mode_drift"` (one check, `check_mode`, serves both: a re-emitted `init` after
 a backgrounded task is the frame most likely to show a mode Giskard did not set); a
 `rate_limit_event` is a `Notice` only when its status is not `allowed` or a window is at least 90%
-used; `api_retry` and `permission_denied` are `Notice`s. `note_denied(thread, tool_use_id)` marks a
-tool use the adapter denied on the turn of `thread` (the primary's or a route's), so its
-`tool_result` completes the item as `declined`.
+used; `api_retry` and `permission_denied` are `Notice`s, and a retry that waits for a usage limit
+(`usage_limit`) names the limit and when it resets instead of the attempt.
+`note_denied(thread, tool_use_id)` marks a tool use the adapter denied on the turn of `thread` (the
+primary's or a route's), so its `tool_result` completes the item as `declined`.
 
 ## Item lifecycle
 
