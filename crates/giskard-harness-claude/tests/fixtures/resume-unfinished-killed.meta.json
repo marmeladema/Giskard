@@ -1,0 +1,30 @@
+{
+ "scenario": "resume-unfinished-killed",
+ "argv": [
+  "claude",
+  "-p",
+  "--input-format",
+  "stream-json",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--permission-prompt-tool",
+  "stdio",
+  "--setting-sources",
+  "",
+  "--model",
+  "haiku",
+  "--permission-mode",
+  "default",
+  "--forward-subagent-text",
+  "--agents",
+  "{\"looper\": {\"description\": \"Reads files one at a time\", \"prompt\": \"Read the files one per turn, never several at once.\", \"maxTurns\": 2}, \"broken\": {\"description\": \"Reads a file\", \"prompt\": \"Read the file.\", \"model\": \"claude-nonexistent-9-9\"}}",
+  "--resume",
+  "ff93d56f-a771-4376-8175-c0c169f2eab7"
+ ],
+ "cwd": "/work/project",
+ "exit": 0,
+ "results": 1,
+ "asks": 0,
+ "elapsed_s": 11.1
+}

@@ -1,0 +1,5 @@
+{"type": "control_request", "request_id": "hs-0", "request": {"subtype": "initialize"}}
+{"type": "control_request", "request_id": "hs-1", "request": {"subtype": "set_permission_mode", "mode": "default"}}
+{"type": "control_request", "request_id": "hs-2", "request": {"subtype": "get_settings"}}
+{"type": "control_request", "request_id": "hs-3", "request": {"subtype": "get_context_usage"}}
+{"type": "user", "uuid": "e49f6989-cfa7-4329-93fb-590b07fcffb7", "message": {"role": "user", "content": [{"type": "text", "text": "Reply with the single word pong."}]}}

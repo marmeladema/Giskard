@@ -9,6 +9,7 @@
 
 mod approval_reconnect;
 mod background_subagent;
+mod claude_resume;
 mod claude_steering;
 mod code_overlay;
 mod diff_accumulation;

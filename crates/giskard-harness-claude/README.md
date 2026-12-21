@@ -217,6 +217,12 @@ naming `parent_tool_use_id` and the frame type, never attributed to the primary 
   (`action = "result_origin"`); none is an error. A continuation may follow a stopped background
   agent or not (`delegation-background-stop` has one, `delegation-interrupted` none): nothing
   waits for it, and it has no noted prompt, so it acknowledges no `UserMessage`.
+- **Unfinished background work at a resume.** A child resumed on a session whose earlier process
+  ended with a background task open writes, during the handshake, a `task_notification` for the task
+  and then a `result` with the same origin and `num_turns: 0`, having run nothing
+  (`resume-unfinished-killed`, `resume-unfinished-stopped`). With no active turn that `result` opens
+  none (`debug`, `action = "empty_continuation"`), unless it is an error, which is a failed turn as
+  any other. The user hears of the task from the open (*Handshake, resume and respawn*).
 - **Status.** `is_error: false` is `Completed`. An error result is `Interrupted` when the adapter
   called `note_interrupt_sent` or `terminal_reason` is `aborted_streaming` / `aborted_tools`, else
   `Failed` with the result text, else the joined `errors`, else the subtype.
@@ -347,6 +353,12 @@ handshake is a sequence of control requests:
 
 The ids of `get_settings` or `get_context_usage` requests that timed out are handed to the
 supervisor, so the CLI's late answer is logged at `debug` rather than as an unexpected response.
+
+A `task_notification` among the handshake's frames whose `reason` is `unfinished_at_resume` names a
+background task the session's earlier process died with (a task the user had stopped has no reason).
+The open returns the CLI's summaries as the notice `claude_tasks_unfinished`, and a respawn puts it
+on the turn it was made for (`info` per task, `action = "task_unfinished_at_resume"`). It is not an
+event of the mapper's: at an open no browser is subscribed yet.
 
 A `resume` id beginning with `task:` is refused as `Unsupported` (a sub-agent has no session; plan
 §5.3): it is an item id, never a session. Any other id must be a UUID. With `--resume`, a child that
@@ -1062,7 +1074,8 @@ An entry that does not parse is skipped with a `warn` naming its index; each ser
   with it), `set_model` (`catalog_unknown` outside the `initialize` catalog), `apply_flag_settings`,
   `get_settings` (echoing the model and effort it was told), `stop_task` (`{}`) and `mcp_status`
   (no servers), treats `--resume` as the missing-transcript failure unless
-  `FAKE_CLAUDE_RESUME_OK=1` makes it a successful resume, replays
+  `FAKE_CLAUDE_RESUME_OK=1` makes it a successful resume (which first writes what the scenario
+  `FAKE_CLAUDE_RESUME_FIXTURE` recorded ahead of its prompt), replays
   the `tool-allowed` ask on a message containing `touch` and the rest once answered, replays a
   background command's turn on a message containing `background` and its `killed` pair on
   `stop_task`, and with

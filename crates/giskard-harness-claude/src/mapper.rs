@@ -2095,6 +2095,25 @@ impl ClaudeMapper {
     /// A `result` ends the turn, whatever tasks it started: a backgrounded sub-agent runs on, on
     /// its own route, and the CLI serves the next prompt meanwhile.
     fn on_result(&mut self, result: Box<ResultMessage>, out: &mut Out) {
+        // After a resume that found background tasks unfinished, the CLI writes a `result` for
+        // their notifications without having run anything: no turn happened, so none is shown.
+        // An error result is one the user must see, whatever ran.
+        if self.turn.is_none()
+            && result.num_turns == 0
+            && !result.is_error
+            && result
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.kind == TASK_NOTIFICATION_ORIGIN)
+        {
+            debug!(
+                thread_id = %self.thread,
+                harness_thread_id = %self.harness_thread_id,
+                action = "empty_continuation",
+                "a result for a task notification that ran no turn; no event"
+            );
+            return;
+        }
         let turn_id = self.ensure_turn("result", out);
         self.record_model_usage(&result, turn_id);
         let Some(turn) = self.turn.as_mut() else {
@@ -9349,6 +9368,58 @@ mod tests {
         assert!(
             output.to_string().contains("stopped at its 2-turn limit"),
             "{output}"
+        );
+    }
+
+    /// A resume that finds a background sub-agent of the earlier process unfinished reports it, and
+    /// an empty `result` for the report, before the prompt is written: neither is an event, so the
+    /// prompt's turn is the only one. The adapter tells the user (`unfinished_tasks_notice`).
+    #[test]
+    #[traced_test]
+    fn a_resume_after_unfinished_background_work_opens_no_empty_turn() {
+        for name in ["resume-unfinished-killed", "resume-unfinished-stopped"] {
+            let mut mapper = new_mapper();
+            let turn = TurnId::new();
+            let mut outputs = Vec::new();
+            for line in out_lines(name) {
+                let frame = frame_of(&line);
+                if frame["type"] == "command_lifecycle" && frame["state"] == "queued" {
+                    assert!(events(&outputs).is_empty(), "{name}: {outputs:?}");
+                    outputs.extend(mapper.begin_turn(turn, TurnKind::User));
+                }
+                outputs.extend(mapper.map_line(&line));
+            }
+            let completions = turn_completions(&outputs);
+            assert_eq!(completions.len(), 1, "{name}");
+            assert_eq!(completions[0].0, turn, "{name}");
+            assert_eq!(completions[0].2.kind, TurnStatusKind::Completed, "{name}");
+        }
+        logs_assert(lines_with(
+            2,
+            &[" DEBUG ", r#"action="empty_continuation""#],
+        ));
+    }
+
+    /// A continuation that failed before running anything is still a failed turn. No recording:
+    /// the recorded empty `result`, made an error as the CLI writes one.
+    #[test]
+    fn a_continuation_that_fails_before_running_is_a_failed_turn() {
+        let mut result = out_lines("resume-unfinished-killed")
+            .iter()
+            .map(|line| frame_of(line))
+            .find(|frame| frame["type"] == "result")
+            .unwrap();
+        assert_eq!(result["num_turns"], 0);
+        result["is_error"] = json!(true);
+        result["subtype"] = json!("error_during_execution");
+        result["errors"] = json!(["API Error: overloaded"]);
+        result.as_object_mut().unwrap().remove("result");
+        let completions = turn_completions(&new_mapper().map_line(&result.to_string()));
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].2.kind, TurnStatusKind::Failed);
+        assert_eq!(
+            completions[0].2.message.as_deref(),
+            Some("API Error: overloaded")
         );
     }
 

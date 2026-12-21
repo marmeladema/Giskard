@@ -537,6 +537,8 @@ mod tests {
         "plan-exit-denied",
         "resume-missing",
         "resume-missing-reason",
+        "resume-unfinished-killed",
+        "resume-unfinished-stopped",
         "steer-during-ask",
         "steer-folded",
         "steer-folded-interrupted",
