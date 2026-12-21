@@ -21,6 +21,8 @@ export const SCRIPTED_NESTED_SUBAGENT_TRIGGER = "Spawn a scripted nested sub-age
 /** A backgrounded delegation whose outcome row reaches its turn late, after the thread's next turn. */
 export const SCRIPTED_BACKGROUND_SUBAGENT_TRIGGER = "Spawn a scripted background sub-agent.";
 export const SCRIPTED_BACKGROUND_OUTCOME_TITLE = "Background child finished";
+/** What the outcome row says once completed a second time; it first says "completed". */
+export const SCRIPTED_BACKGROUND_OUTCOME_DETAIL = "stopped at its 2-turn limit before finishing";
 export const SCRIPTED_SUBAGENT_PROMPT = "Review the linked child task.";
 export const SCRIPTED_SUBAGENT_REPLY = "Child replay output";
 

@@ -557,6 +557,8 @@ mod tests {
         "subagent-resume-foreground",
         "subagent-resume-respawn",
         "subagent-resume-respawn-first",
+        "subagent-turn-limit",
+        "subagent-turn-limit-background",
         "text-turn",
         "tool-allowed",
         "tool-denied",

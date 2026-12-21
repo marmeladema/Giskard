@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import {
+  SCRIPTED_BACKGROUND_OUTCOME_DETAIL,
   SCRIPTED_BACKGROUND_OUTCOME_TITLE,
   SCRIPTED_BACKGROUND_SUBAGENT_TRIGGER,
   SCRIPTED_NESTED_SUBAGENT_TRIGGER,
@@ -36,8 +37,11 @@ test.describe("linked sub-agent threads", () => {
     const outcome = transcript.locator(".msg.activity", { hasText: SCRIPTED_BACKGROUND_OUTCOME_TITLE });
     await expect(outcome).toHaveCount(1);
 
-    // Live and after a reload, it sits with the delegating turn's rows, above the next prompt.
+    // Live and after a reload, it sits with the delegating turn's rows, above the next prompt, and
+    // says what its second completion did.
     const expectInDelegatingTurn = async () => {
+      await expect(outcome).toHaveCount(1);
+      await expect(outcome).toContainText(SCRIPTED_BACKGROUND_OUTCOME_DETAIL);
       await expect(outcome).toHaveAttribute("data-turn", delegatingTurn!);
       const nextUser = transcript.locator(".msg.user", { hasText: nextPrompt });
       const aboveNextPrompt = await outcome.evaluate(

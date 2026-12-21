@@ -57,6 +57,8 @@ const SCRIPTED_NESTED_SUBAGENT_TRIGGER: &str = "Spawn a scripted nested sub-agen
 /// sub-agent's does), so the browser must place it in the delegating turn, not at the bottom.
 const SCRIPTED_BACKGROUND_SUBAGENT_TRIGGER: &str = "Spawn a scripted background sub-agent.";
 const SCRIPTED_BACKGROUND_OUTCOME_TITLE: &str = "Background child finished";
+/// The detail the outcome row's second completion carries, as a run stopped at its turn limit.
+const SCRIPTED_BACKGROUND_OUTCOME_DETAIL: &str = "stopped at its 2-turn limit before finishing";
 const SCRIPTED_SUBAGENT_PROMPT: &str = "Review the linked child task.";
 const SCRIPTED_SUBAGENT_REPLY: &str = "Child replay output";
 const SCRIPTED_SUBAGENT_PREFIX: &str = "scripted-subagent|";
@@ -996,11 +998,17 @@ impl AgentHarness for ScriptedHarness {
             });
             if let Some((delegating_turn, item)) = late_outcome {
                 tokio::task::yield_now().await;
-                let _ = sender.append(AgentEvent::ItemCompleted {
-                    thread: thread_id,
-                    turn: delegating_turn,
-                    item,
-                });
+                let mut amended = item.clone();
+                if let ItemPayload::Activity { detail, .. } = &mut amended.payload {
+                    *detail = Some(SCRIPTED_BACKGROUND_OUTCOME_DETAIL.into());
+                }
+                for item in [item, amended] {
+                    let _ = sender.append(AgentEvent::ItemCompleted {
+                        thread: thread_id,
+                        turn: delegating_turn,
+                        item,
+                    });
+                }
             }
         });
 
