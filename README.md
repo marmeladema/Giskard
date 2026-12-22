@@ -54,7 +54,7 @@ The agent harness is a replaceable component behind a neutral `AgentHarness` tra
   [Prerequisites](#prerequisites)). Delegations appear as linked sub-agent threads, read-only and
   never resumable (see [Sub-agent threads](docs/subagents.md)). A thread's process idle for
   `idle_shutdown_secs` is stopped and resumed on the thread's next message, without the thread
-  noticing. Structured diffs are not there yet; see the
+  noticing. Each file edit shows its own diff; changes made by shell commands do not. See the
   [adapter README](crates/giskard-harness-claude/README.md) for what the adapter does today.
 
 ---

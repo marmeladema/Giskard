@@ -11412,9 +11412,10 @@ function parseUnifiedDiff(diff) {
       markers = hunk[1].length - 1;
       const ranges = hunk[2].split(" ");
       // With several parents there is no single "old" side to number, so only the result is
-      // counted and the old gutter stays blank.
-      oldNo = markers === 1 ? Number(/^-(\d+)/.exec(ranges[0])?.[1] ?? 0) : 0;
-      newNo = Number(/^\+(\d+)/.exec(ranges[ranges.length - 1])?.[1] ?? 0);
+      // counted and the old gutter stays blank. A header without ranges is an edit whose place in
+      // the file is unknown: NaN stays NaN as it is counted, so both gutters stay blank.
+      oldNo = markers === 1 ? Number(/^-(\d+)/.exec(ranges[0])?.[1] ?? NaN) : 0;
+      newNo = Number(/^\+(\d+)/.exec(ranges[ranges.length - 1])?.[1] ?? NaN);
       inHunk = true;
       rows.push({ kind:"hunk", text });
       continue;

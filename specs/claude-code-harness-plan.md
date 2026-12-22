@@ -47,7 +47,7 @@ Milestone 1 is implemented; see `claude-code-harness-plan/milestone-1-plan.md`.
 | Child-process model | **One persistent `claude` child process per loaded thread**, alive across turns, spawned in `open_thread`, stopped by `delete_thread` / `set_thread_archived(true)` / `shutdown`. **No idle reaping in the MVP** (§5.2); milestone 6 reaps an idle child and respawns it on the thread's next message. |
 | Who owns the permission mode | **Giskard.** Every child runs with `--disallowedTools EnterPlanMode ExitPlanMode`, and the adapter sets the mode at spawn and at the start of every turn (§8.2). Without the flag the model can switch modes mid-turn with no ask. |
 | Model catalog | **Answered by the harness, not discovered over HTTP.** The `initialize` response carries the session's `models` array and `list_models` refreshes it, so Giskard holds no Anthropic key and the `models.rs` discovery extensions leave the critical path (§3.3, §6). |
-| Structured diffs | **`structured_diffs: false` in v1.** Synthesize `FileChange`/`DiffUpdated` from `Edit`/`Write` tool calls + git in a later phase. |
+| Structured diffs | **`structured_diffs: false` in v1.** Milestone 7 puts each edit's diff on its `FileChange` item instead, from the CLI's own result (§6.1). |
 | `AcceptForSession` when the harness offers no rule to persist | **Keep the button visible anyway** (§9.3). It behaves as a one-off `Accept`; log the degradation and revisit only if users report it. |
 | Settings sources for child processes | **`--setting-sources user`** (§8.3): the user's own `~/.claude/settings.json` applies, so extra writable roots and personal rules are configured where the user already keeps them. Project and local scopes stay excluded. The accepted cost is that a user allow-rule can pre-approve a call `ask_first` would otherwise have asked about. |
 | Live approvals | **Supported (§9).** MVP uses the `--permission-prompt-tool stdio` channel, in milestone 3 (§11). The hook route is postponed to a later decision and refactor (§9.4); the MCP-tool route is rejected (§9.1). |
@@ -919,11 +919,13 @@ Giskard controls its own base-ref policy (which it must, given per-thread worktr
 Routing a workspace diff through a child process to get an answer Giskard can compute directly would
 add a dependency and lose control, for nothing.
 
-So the milestone 7 plan is unchanged: synthesize `FileChange` / `DiffUpdated` from the `Edit` / `Write` /
-`NotebookEdit` tool calls — which *are* turn-attributed, because they arrive inside a turn — using git
-for the before/after content. `get_workspace_diff` is worth knowing about for a future workspace-level
-diff view, where its base-ref resolution is a reasonable default to copy. It is not worth wiring into
-this capability.
+Milestone 7 therefore takes the diffs from the `Edit` / `Write` / `NotebookEdit` tool calls, which
+*are* turn-attributed, because they arrive inside a turn. As shipped it needs no git: the CLI sends
+the hunks of each edit in `tool_use_result.structuredPatch`, and the call's input covers what that
+leaves out (the adapter README, *File diffs*). Each diff goes on its `FileChange` item; no
+`DiffUpdated` is emitted, so the capability stays false. `get_workspace_diff` is worth knowing about
+for a future workspace-level diff view, where its base-ref resolution is a reasonable default to
+copy. It is not worth wiring into this capability.
 
 ---
 
@@ -1563,7 +1565,7 @@ with a preset that hangs or a thread that cannot be created.
 | 4 | Registration and documentation | `ClaudeCodeKind` in the server binary, `config.example.toml`, README, spec mapping section, the adapter README; `list_mcp_servers`; P8 hygiene and the per-harness filter of config-declared models. **The MVP becomes reachable here** | 3 |
 | 5 | Sub-agent child threads | `--forward-subagent-text`, `SubagentLink` on the `Agent` item, `claim_native_thread` for `task:` ids, `parent_tool_use_id` routing, sub-agent approvals, `docs/subagents.md` | 4 |
 | 6 | Supervisor hardening and idle reaping | the supervisor's in-flight control requests as a state the main loop drives (replacing milestone 3's polled `await_control`), then an adapter-level idle policy over children built on it, answering the design doc's open question | 4 |
-| 7 | Synthesized diffs | `FileChange` / `DiffUpdated` from `Edit` / `Write` / `NotebookEdit` plus git | 4 |
+| 7 | File diffs | a unified diff on each `FileChange` item, from the `Edit` / `Write` / `NotebookEdit` call and its result (§6.1) | 4 |
 | 8 | Drift and headroom surfacing | `system/init.capabilities` feature detection, a version-drift warning, and `rate_limit_event` headroom in the UI | 4 |
 
 ### Milestone 1 — crate, fixtures, output mapper
@@ -1671,8 +1673,8 @@ and `stop_task` in its façade, and no change to the server or `app.js`.
 
 ### Milestones 6 to 8 — polish
 
-Supervisor hardening with idle reaping (§5.2, and the design doc's open question), synthesized
-structured diffs (§6.1), and surfacing `system/init.capabilities`, `claude_code_version` drift and
+Supervisor hardening with idle reaping (§5.2, and the design doc's open question), the diff of each
+file edit (§6.1), and surfacing `system/init.capabilities`, `claude_code_version` drift and
 subscription headroom in the UI (§12). Each is independent of the others and follows milestone 4.
 
 **Milestone 6 has two halves that belong together.** Milestone 3's `await_control` waits for a

@@ -13,6 +13,7 @@
 
 mod attachments;
 mod catalog;
+mod file_diff;
 mod frame;
 mod harness;
 mod ids;
@@ -50,7 +51,8 @@ pub fn capabilities() -> HarnessCapabilities {
         // run as the next turn (`specs/claude-code-harness-plan/turn-steering-plan.md`).
         turn_steering: true,
         // `structured_diffs`, `mcp_reload` and `mcp_oauth_login` are false per plan §4: Claude Code
-        // offers no path behind them.
+        // offers no path behind them. `structured_diffs` is the turn-level `DiffUpdated` stream;
+        // the diffs of single edits travel in their `FileChange` items and need no capability.
         ..HarnessCapabilities::default()
     }
 }

@@ -25,8 +25,8 @@ plan §4 matrix, with `live_approvals`, `plan_build_modes`, `per_turn_model`, `r
 of a forked skill) is a **sub-agent thread**: the mapper mints a route for it, `claim_native_thread` binds it, its forwarded frames are
 its transcript, its asks are published on it, and `interrupt` on it is `stop_task` (see *Sub-agent
 routes*). A child idle for `idle_shutdown_secs` is stopped and its thread respawned with
-`--resume` on its next message (see *Process control*). Still to come: synthesized diffs
-(milestone 7), and version-drift and headroom surfacing (milestone 8).
+`--resume` on its next message (see *Process control*). A file edit carries its diff (see *File
+diffs*). Still to come: version-drift and headroom surfacing (milestone 8).
 
 ## Runtime ownership
 
@@ -133,7 +133,7 @@ so a block's index matches the `content_block_*.index` of the stream events for 
 | `text` block | `content_block_start` (text) → `AgentMessage`; without stream events, the `assistant` frame starts it | `text_delta` → `Text` | the `assistant` frame with the block → `AgentMessage { text }`; empty text still completes |
 | `thinking` block | only once a non-empty `thinking_delta` or a non-empty block arrives → `Reasoning` | `thinking_delta` → `Text` | `assistant` frame → `Reasoning { text }`; an empty thought emits nothing at all |
 | `tool_use` `Bash` | `assistant` frame → `CommandExecution` with `command`, `cwd` = workspace root, `status: in_progress` | none (Claude streams no command output) | the `tool_result` → `CommandExecution` with `output` = `tool_use_result.stdout` then `stderr`, else the result text; `exit_code: None`; `duration_ms` = the `tool_result` frame's `timestamp` minus the `tool_use` frame's (the item's `started_at_ms`), on the CLI's clock, the adapter's clock standing in for a frame without one. A **background** call (a `local_bash` task names it) completes `in_progress` with `process_id` = the task id and no output, then completes again on its original turn when the task ends (*Background commands*) |
-| `tool_use` `Write`, `Edit`, `NotebookEdit` | `FileChange` | none | `FileChange { path: input.file_path, change }`, `Created` when `tool_use_result.type == "create"`, else `Modified`; no diff |
+| `tool_use` `Write`, `Edit`, `NotebookEdit` | `FileChange` | none | `FileChange { path: input.file_path, change }`, `Created` when `tool_use_result.type == "create"` or, on a sub-agent's route, when a `Write`'s result text begins `File created successfully`, else `Modified`; `diff` as in *File diffs* |
 | `tool_use` `Agent` | `ToolCall { name: "Agent", subagent }` with the route's link (`task:<id>`, `initial_prompt` = `input.prompt`, `Spawned`, `Pending`), preceded by `MapperOutput::RouteOpened` | none | `ToolCall { output: the result content, subagent }` with the link as the route stands: `Completed` (or `Interrupted`) for an ended route, `Started` / `Running` for one still running (a backgrounded delegation) |
 | the turn's `system/init` (else, as a backstop, its first answer frame: a primary `assistant`, `stream_event`, non-replayed `user`, `result` or `can_use_tool`) | `UserMessage` started and completed together, `text` = the text the adapter wrote for the turn (`note_prompt`), `input_id` = the prompt's input id (`note_command`): the turn's acknowledgement. Not for a compaction turn, and once per turn | | |
 | `user` frame with `isReplay: true` | ignored, bookkeeping (`replay_ignored` at `debug`, with `origin.kind` when present): the CLI marks some of its own frames so (the `<local-command-stdout>` after `/compact`), and recordings made with `--replay-user-messages` carry prompts and queued inputs | | |
@@ -156,6 +156,29 @@ A tool item completes with `status` `declined` when the result's `tool_result_me
 call a sub-agent route's end completes `interrupted`, the adapter's clock at that moment minus the
 start. A negative difference (clocks that disagree) gives none, and the browser then measures one.
 The time includes any wait for the user's approval between the two frames.
+
+### File diffs
+
+A completed file change carries a unified diff in its entry (`src/file_diff.rs`), built only from
+what the CLI sent: no file is read and git is not run, so the diff is that one edit's, whatever else
+is uncommitted. The call's input is kept with the open call for the cases the result leaves out.
+
+| Call | Diff |
+| --- | --- |
+| `Edit`, or a `Write` over a file | the CLI's own hunks, `tool_use_result.structuredPatch` |
+| `Write` of a new file | `input.content`, all additions (the CLI's patch is empty) |
+| `NotebookEdit` | the cell: `tool_use_result.old_source` against `input.new_source`, numbered within the cell. The result's whole-file texts are not used: the CLI reformats the JSON |
+| `Edit` without `tool_use_result` | `input.old_string` against `input.new_string`, under a `@@` header without ranges, since their place in the file is not known; it says so, and names a `replace_all`. The viewer numbers no line under such a header |
+| `Write` over a file, or `NotebookEdit` replacing a cell, without `tool_use_result` | the new content as additions, under a `@@` header without ranges saying the previous content was not reported |
+
+`tool_use_result` is absent from every `tool_result` frame of a sub-agent (the `file-diffs`
+fixture, 2.1.354), and the mapper ignores it on a frame with several results. A call that failed,
+was declined or was interrupted has no diff, nor has an overwrite that changed nothing.
+
+The CLI makes `structuredPatch` for display: each tab in it is two spaces and a CRLF file's carriage
+returns are gone, so such a diff reads well but may not apply as a patch, and an edit that only
+swaps tabs for two spaces shows equal lines. What a `Bash` command changed is not reported. The
+`structured_diffs` capability stays false: it is the turn-level `DiffUpdated` stream, not these.
 
 Asks and other control traffic:
 
