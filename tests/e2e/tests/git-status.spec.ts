@@ -341,6 +341,16 @@ test.describe("git status line", () => {
     expect(multi[5]).toEqual({ kind: "context", old: "20", new: "21" });
     expect(multi[7]).toEqual({ kind: "add", old: "", new: "22" });
 
+    // What the Claude Code adapter sends for a sub-agent's edit: a header without ranges, so no line
+    // is numbered, and a removed `-- comment` is a removal rather than a `---` file header.
+    expect(await render("@@ line numbers not reported @@\n ctx\n--- old comment\n+-- new comment\n ctx2")).toEqual([
+      { kind: "hunk", old: "", new: "" },
+      { kind: "context", old: "", new: "" },
+      { kind: "del", old: "", new: "" },
+      { kind: "add", old: "", new: "" },
+      { kind: "context", old: "", new: "" },
+    ]);
+
     // With no header there is nothing to count from, but the markers still say what changed —
     // greying the whole thing out would be worse than the code block this replaced.
     expect(await render("-just a removal\n+just an addition")).toEqual([

@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 use tracing::{debug, error, info, warn};
 
 use crate::catalog::{DEFAULT_ALIAS, anthropic_model};
+use crate::file_diff::FileEdit;
 use crate::frame::{
     BlockStart, Delta, Frame, FrameError, StreamEvent, StreamEventKind, content_block_type,
     redact_serde_error,
@@ -730,6 +731,7 @@ enum ToolKind {
     },
     FileChange {
         path: PathBuf,
+        edit: FileEdit,
     },
     Call {
         name: String,
@@ -5045,11 +5047,13 @@ impl ClaudeMapper {
                 process_id: None,
                 duration_ms,
             },
-            ToolKind::FileChange { path } => {
-                let created = tool_use_result
-                    .and_then(|value| value.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("create");
+            ToolKind::FileChange { path, edit } => {
+                let created =
+                    edit.created(tool_use_result, &tool_result_text(result.content.as_ref()));
+                // A call that failed or was declined changed nothing.
+                let diff = (status == "completed")
+                    .then(|| edit.diff(created, tool_use_result))
+                    .flatten();
                 let change = if created {
                     FileChangeKind::Created
                 } else {
@@ -5061,7 +5065,7 @@ impl ClaudeMapper {
                     changes: vec![FileChangeEntry {
                         path,
                         change,
-                        diff: None,
+                        diff,
                         captured_diff: None,
                     }],
                     status: Some(status.into()),
@@ -5315,7 +5319,7 @@ impl ClaudeMapper {
                 command,
                 cwd: self.workspace_root.clone(),
             },
-            ToolKind::FileChange { path } => ApprovalKind::FileChange {
+            ToolKind::FileChange { path, .. } => ApprovalKind::FileChange {
                 path,
                 change: FileChangeKind::Modified,
             },
@@ -5500,7 +5504,7 @@ fn interrupted_payload(
             process_id: None,
             duration_ms,
         },
-        ToolKind::FileChange { path } => ItemPayload::FileChange {
+        ToolKind::FileChange { path, .. } => ItemPayload::FileChange {
             path: path.clone(),
             change: FileChangeKind::Modified,
             changes: vec![FileChangeEntry {
@@ -5583,15 +5587,18 @@ fn result_status(result: &ResultMessage, interrupt_sent: bool) -> TurnStatus {
 
 fn classify_tool(name: &str, input: Value) -> ToolKind {
     let text = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_owned);
-    match name {
-        "Bash" => ToolKind::Command {
-            command: text("command").unwrap_or_default(),
-        },
-        "Write" | "Edit" | "NotebookEdit" => ToolKind::FileChange {
+    if let Some(edit) = FileEdit::from_input(name, &input) {
+        return ToolKind::FileChange {
             path: text("file_path")
                 .or_else(|| text("notebook_path"))
                 .unwrap_or_default()
                 .into(),
+            edit,
+        };
+    }
+    match name {
+        "Bash" => ToolKind::Command {
+            command: text("command").unwrap_or_default(),
         },
         _ => match name
             .strip_prefix("mcp__")
@@ -7946,6 +7953,78 @@ mod tests {
             ItemPayload::ToolCall { name, status, .. }
                 if name == "ExitPlanMode" && status.as_deref() == Some("declined")
         )));
+    }
+
+    #[test]
+    fn file_changes_carry_the_diff_of_their_edit() {
+        let outputs = run_fixture("file-diffs", TurnKind::User);
+        let changes: Vec<(String, FileChangeKind, &str, Option<&str>)> = completed_items(&outputs)
+            .into_iter()
+            .filter_map(|item| match &item.payload {
+                ItemPayload::FileChange {
+                    changes, status, ..
+                } => {
+                    assert_eq!(changes.len(), 1);
+                    let name = changes[0].path.file_name().unwrap().to_str().unwrap();
+                    Some((
+                        name.to_owned(),
+                        changes[0].change,
+                        status.as_deref().unwrap(),
+                        changes[0].diff.as_deref(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            (
+                "a.txt",
+                FileChangeKind::Modified,
+                "completed",
+                Some("@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n"),
+            ),
+            // Its text was not in the file, so it changed nothing.
+            ("a.txt", FileChangeKind::Modified, "failed", None),
+            (
+                "b.txt",
+                FileChangeKind::Modified,
+                "completed",
+                Some("@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"),
+            ),
+            (
+                "new.txt",
+                FileChangeKind::Created,
+                "completed",
+                Some("@@ -0,0 +1,2 @@\n+first\n+second\n"),
+            ),
+            (
+                "n.ipynb",
+                FileChangeKind::Modified,
+                "completed",
+                Some("@@ -1,2 +1,2 @@ notebook cell\n import a\n-x = 1\n+x = 2\n"),
+            ),
+            // The sub-agent's, whose results carry no `tool_use_result`.
+            (
+                "sub.txt",
+                FileChangeKind::Modified,
+                "completed",
+                Some("@@ line numbers not reported @@\n-green\n+GREEN\n"),
+            ),
+            (
+                "over.txt",
+                FileChangeKind::Modified,
+                "completed",
+                Some("@@ new content, previous content not reported @@\n+after\n"),
+            ),
+            (
+                "subnew.txt",
+                FileChangeKind::Created,
+                "completed",
+                Some("@@ -0,0 +1,1 @@\n+made\n"),
+            ),
+        ]
+        .map(|(name, change, status, diff)| (name.to_owned(), change, status, diff));
+        assert_eq!(changes, expected);
     }
 
     #[test]
