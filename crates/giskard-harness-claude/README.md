@@ -293,7 +293,9 @@ untyped control-request subtype, or a missing required field would fail the whol
 `type` it does not know is `Frame::Unknown`, logged at `warn` the first time each `(type, subtype)`
 pair is seen and at `debug` after. Kinds it knows and deliberately ignores are `Frame::Ignored`,
 logged at `debug` only: the `system` subtypes `background_tasks_changed`, `task_progress`,
-`thinking_tokens` and `post_turn_summary`, and the top-level `tool_progress` (a running tool's
+`thinking_tokens`, `post_turn_summary` and `vcs_state_changed` (a shell command committed, pushed
+or merged: it comes just before that command's result, which already refreshes the Git status
+line (spec GW1), and quiet or background commits do not send it), and the top-level `tool_progress` (a running tool's
 elapsed time; recorded as 30 s heartbeats of a forked skill's `Skill` call, whose `tool_use_id`
 is the call's id plus `-heartbeat-<n>`). A known kind that fails to convert is
 `FrameError::Untyped`, logged at `warn`; a non-JSON line is logged with its byte length. No log line carries frame
