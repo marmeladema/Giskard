@@ -109,11 +109,16 @@ pub enum FrameError {
 }
 
 /// `system` subtypes kept for the debug log only in this milestone.
+///
+/// `vcs_state_changed` says a shell command committed, pushed or merged, and comes just before that
+/// command's own result, which already makes the server announce the workspace (spec GW1). It adds
+/// nothing to that, and misses quiet and background commits (recorded with 2.1.358).
 const IGNORED_SYSTEM_SUBTYPES: &[&str] = &[
     "background_tasks_changed",
     "task_progress",
     "thinking_tokens",
     "post_turn_summary",
+    "vcs_state_changed",
 ];
 
 /// Top-level types kept for the debug log only. `tool_progress` reports a running tool's elapsed
@@ -619,6 +624,17 @@ mod tests {
             Ok(Frame::Ignored { ref r#type, subtype: Some(ref subtype) })
                 if r#type == "system" && subtype == "task_progress"
         ));
+    }
+
+    /// As recorded with 2.1.358: an ordinary event, so it must not be warned about as unknown.
+    #[test]
+    fn a_vcs_state_change_is_ignored_not_unknown() {
+        let frame = Frame::parse(
+            r#"{"type":"system","subtype":"vcs_state_changed","kind":"commit","branch":"main","cwd":"/repo","uuid":"u","session_id":"s","written_at":"2027-01-01T16:02:53.568Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(frame.kind(), ("system", Some("vcs_state_changed")));
+        assert!(matches!(frame, Frame::Ignored { .. }));
     }
 
     #[test]
