@@ -120,6 +120,153 @@ test.describe("new-project modal", () => {
     }
   });
 
+  // A server with the given `browse.roots` and folders. The replay server leaves the roots unset, so
+  // narrowed ones are mocked; `browse_roots_lists_the_roots_that_exist` covers the real answer.
+  async function mockRoots(page: Page, roots: string[], folders: Record<string, string[]>) {
+    await page.route("**/api/browse/roots", (route) => route.fulfill({ json: { roots } }));
+    await page.route("**/api/browse?*", async (route) => {
+      const path = new URL(route.request().url()).searchParams.get("path") ?? "";
+      if (!(path in folders)) {
+        await route.fulfill({ status: 403, body: "path outside allowed roots" });
+        return;
+      }
+      const entries = folders[path].map((name) => (
+        { name, is_dir: true, size: 0, mtime: "2027-01-01T00:00:00Z" }
+      ));
+      await route.fulfill({ json: { path, entries } });
+    });
+  }
+
+  test("with one browse root the picker opens it and goes no higher", async ({ page }) => {
+    await mockRoots(page, ["/srv/one"], { "/srv/one": ["sub"], "/srv/one/sub": [] });
+    const up = page.locator("#pmList .direntry[data-nav='up']");
+
+    // Neither "/" nor a folder remembered from before is inside the root.
+    await page.evaluate(() => localStorage.setItem("giskard.lastBrowse", "/srv/one-before"));
+    await page.locator("#newProj").click();
+    await expect(page.locator("#pmPath")).toHaveText("/srv/one");
+    await expect(page.locator("#pmErr")).toBeEmpty();
+    await expect(up).toHaveCount(0);
+
+    await page.locator("#pmList .direntry", { hasText: "sub" }).click();
+    await expect(page.locator("#pmPath")).toHaveText("/srv/one/sub");
+    await up.click();
+    await expect(page.locator("#pmPath")).toHaveText("/srv/one");
+
+    // A remembered folder inside the root that no longer opens falls back to the root too.
+    await page.locator("#pmCancel").click();
+    await page.evaluate(() => localStorage.setItem("giskard.lastBrowse", "/srv/one/deleted"));
+    await page.locator("#newProj").click();
+    await expect(page.locator("#pmPath")).toHaveText("/srv/one");
+    await expect(page.locator("#pmErr")).toBeEmpty();
+  });
+
+  test("with several browse roots the picker lists them", async ({ page }) => {
+    await mockRoots(page, ["/srv/one", "/srv/two"], { "/srv/one": ["sub"], "/srv/two": [] });
+    const rows = page.locator("#pmList .direntry");
+    const up = page.locator("#pmList .direntry[data-nav='up']");
+
+    await page.locator("#newProj").click();
+    await expect(rows).toHaveText([/\/srv\/one/, /\/srv\/two/]);
+    // The list is no folder to create anything in.
+    await expect(page.locator("#pmNewFolder")).toBeDisabled();
+    await page.locator("#pmName").fill("Nowhere yet");
+    await page.locator("#pmCreate").click();
+    await expect(page.locator("#pmErr")).toHaveText("Pick a folder first.");
+
+    await rows.first().click();
+    await expect(page.locator("#pmPath")).toHaveText("/srv/one");
+    await expect(page.locator("#pmNewFolder")).toBeEnabled();
+
+    // Reopened, it is back in the last folder, and ".." still leads to the list.
+    await page.locator("#pmCancel").click();
+    await page.locator("#newProj").click();
+    await expect(page.locator("#pmPath")).toHaveText("/srv/one");
+    await up.click();
+    await expect(rows).toHaveText([/\/srv\/one/, /\/srv\/two/]);
+    await expect(up).toHaveCount(0);
+  });
+
+  // "/srv/one-before" starts with "/srv/one" but is not inside it.
+  test("a folder whose path only starts like a root is not inside it", async ({ page }) => {
+    await mockRoots(page, ["/srv/one", "/srv/one-before/x"], { "/srv/one-before/x": [] });
+    const rows = page.locator("#pmList .direntry");
+
+    await page.locator("#newProj").click();
+    await rows.filter({ hasText: "/srv/one-before/x" }).click();
+    await expect(page.locator("#pmPath")).toHaveText("/srv/one-before/x");
+    await page.locator("#pmList .direntry[data-nav='up']").click();
+    await expect(rows).toHaveCount(2);
+    await expect(page.locator("#pmErr")).toBeEmpty();
+  });
+
+  test("typing selects a root by its own folder name", async ({ page }) => {
+    await mockRoots(page, ["/srv/one", "/srv/two"], { "/srv/one": [], "/srv/two": [] });
+    await page.locator("#newProj").click();
+    await expect(page.locator("#pmList .direntry")).toHaveCount(2);
+
+    await page.keyboard.type("tw");
+    await expect(page.locator("#pmList .direntry.selected")).toHaveText(/\/srv\/two/);
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#pmPath")).toHaveText("/srv/two");
+  });
+
+  // A slow answer for a folder the user has since left must not take over the picker: it would
+  // change what "Create project" acts on.
+  test("a late answer does not replace what the picker shows", async ({ page }) => {
+    await mockRoots(page, ["/srv/one", "/srv/two"], { "/srv/one": ["slow"], "/srv/two": [] });
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/api/browse?path=*slow", async (route) => {
+      await held;
+      await route.fulfill({ json: { path: "/srv/one/slow", entries: [] } });
+    });
+    const rows = page.locator("#pmList .direntry");
+
+    await page.locator("#newProj").click();
+    await rows.filter({ hasText: "/srv/one" }).click();
+    await expect(page.locator("#pmPath")).toHaveText("/srv/one");
+    const slowRequest = page.waitForRequest((r) => r.url().endsWith("slow"));
+    await rows.filter({ hasText: "slow" }).click();
+    await slowRequest;
+    await page.locator("#pmList .direntry[data-nav='up']").click();
+    await rows.filter({ hasText: "/srv/two" }).click();
+    await expect(page.locator("#pmPath")).toHaveText("/srv/two");
+    await page.locator("#pmName").fill("My name");
+
+    const slowResponse = page.waitForResponse((r) => r.url().endsWith("slow"));
+    release();
+    await (await slowResponse).finished();
+    // Give the late answer's handler a chance to run before asserting it did nothing.
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    await expect(page.locator("#pmPath")).toHaveText("/srv/two");
+    await expect(page.locator("#pmName")).toHaveValue("My name");
+  });
+
+  test("a long root path wraps on a narrow screen", async ({ page }) => {
+    await mockRoots(page, [`/srv/${"long_folder_name_".repeat(6)}`, "/srv/two"], {});
+    await page.setViewportSize({ width: 360, height: 740 });
+    // The sidebar, with its "+", is a drawer at this width.
+    await page.evaluate(() => document.getElementById("newProj")!.click());
+    await expect(page.locator("#pmList .direntry")).toHaveCount(2);
+    const overflow = await page.locator("#pmList").evaluate((el) => el.scrollWidth - el.clientWidth);
+    expect(overflow).toBe(0);
+  });
+
+  test("the picker reports that the roots could not be listed", async ({ page }) => {
+    await page.route("**/api/browse/roots", (route) => route.fulfill({ status: 500, body: "boom" }));
+    await page.locator("#newProj").click();
+    await expect(page.locator("#pmErr")).toContainText("Cannot list folders");
+    await expect(page.locator("#pmNewFolder")).toBeDisabled();
+  });
+
+  test("without a usable browse root the picker says so", async ({ page }) => {
+    await mockRoots(page, [], {});
+    await page.locator("#newProj").click();
+    await expect(page.locator("#pmErr")).toContainText("No folder to browse");
+    await expect(page.locator("#pmList .direntry")).toHaveCount(0);
+  });
+
   // Closing and reopening the modal while the first harness fetch is still in flight must not
   // leave both responses' options in the select: the first open's response is stale and dropped.
   test("reopening during a harness fetch does not duplicate options", async ({ page }) => {

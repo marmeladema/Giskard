@@ -23,12 +23,17 @@ WebSocket. Highlights: `POST /api/login`, `POST /api/logout`, `GET /api/status`,
 `GET /api/projects/{id}/threads/{thread_id}/highlight|raw|image`, `POST
 /api/projects/{id}/threads/{thread_id}/linkify`, `POST
 /api/projects/{id}/threads/{thread_id}/render`,
-`GET /api/projects/{id}/git/status`, `GET /api/projects/{id}/git/diff`, `GET /api/browse`, `POST
-/api/browse/mkdir`, `GET /api/projects/{id}/harnesses/{name}/mcp`, `POST
+`GET /api/projects/{id}/git/status`, `GET /api/projects/{id}/git/diff`, `GET /api/browse`, `GET
+/api/browse/roots`, `POST /api/browse/mkdir`, `GET /api/projects/{id}/harnesses/{name}/mcp`, `POST
 /api/projects/{id}/harnesses/{name}/mcp/reload`, and `POST
 /api/projects/{id}/harnesses/{name}/mcp/oauth-login`. Wire types are defined once in
 `giskard-proto`. See
 [§13.6](../specs/giskard-specification.md) for the message protocol.
+
+`GET /api/browse/roots` answers `{roots}`: the `browse.roots` that exist, as canonical paths, each
+once, in the order configured. It has the same shape for none, one or several. `GET
+/api/browse?path=…` lists one folder inside them; it is a `403` outside them and a `400` without a
+`path`. Where browsing starts, and whether there is a folder above to go to, is left to the client.
 
 The MCP routes address one harness instance of the project: `{name}` is a `[harnesses.<name>]`
 declaration, and an undeclared name is a `404`. The browser addresses the open thread's harness and

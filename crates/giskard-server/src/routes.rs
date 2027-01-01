@@ -189,6 +189,7 @@ pub fn protected_routes(state: AppState) -> Router<AppState> {
             post(render_markdown),
         )
         .route("/api/browse", get(browse))
+        .route("/api/browse/roots", get(browse_roots))
         .route("/api/browse/mkdir", post(browse_mkdir))
         .route("/api/projects/{id}/models", get(project_list_models))
         .route(
@@ -2281,7 +2282,26 @@ async fn dismiss_thread_deletion(
 
 #[derive(Deserialize)]
 struct BrowseQuery {
-    path: Option<String>,
+    path: String,
+}
+
+/// `GET /api/browse/roots` — the folders a client can browse, each once, in the order configured.
+/// Where to start, and whether there is anywhere to go up to, is the client's to work out.
+async fn browse_roots(
+    State(state): State<AppState>,
+) -> Result<Json<BrowseRootsResponse>, ApiError> {
+    let mut roots = Vec::new();
+    for root in state.store.load_config().await?.browse.roots {
+        if let Ok(root) = Path::new(&root).canonicalize()
+            && root.is_dir()
+        {
+            let root = root.to_string_lossy().into_owned();
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    Ok(Json(BrowseRootsResponse { roots }))
 }
 
 async fn browse(
@@ -2289,9 +2309,7 @@ async fn browse(
     Query(q): Query<BrowseQuery>,
 ) -> Result<Json<BrowseResponse>, ApiError> {
     let config = state.store.load_config().await?;
-    let raw_path = q.path.unwrap_or_else(|| "/".into());
-    let path = PathBuf::from(&raw_path);
-    let canonical = path
+    let canonical = PathBuf::from(&q.path)
         .canonicalize()
         .map_err(|e| ApiError::BadRequest(format!("cannot canonicalize path: {e}")))?;
 
