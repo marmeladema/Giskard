@@ -2326,690 +2326,6 @@ fn sort_browse_entries(entries: &mut [DirEntry]) {
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use giskard_core::event::AgentEvent;
-    use giskard_core::item::{Item, ItemPayload};
-    use giskard_persist::store::ProjectConfig;
-
-    use super::*;
-    use crate::HarnessFactory;
-
-    struct FailingFactory;
-
-    #[async_trait::async_trait]
-    impl HarnessFactory for FailingFactory {
-        async fn create(
-            &self,
-            _config: &ProjectConfig,
-            _harness: &str,
-            _bootstrap: giskard_harness::HarnessBootstrap,
-        ) -> Result<crate::CreatedHarness, giskard_core::HarnessError> {
-            Err(giskard_core::HarnessError::Spawn("unused in test".into()))
-        }
-    }
-
-    #[tokio::test]
-    async fn command_output_response_has_exact_body_and_retention_headers() {
-        let response = command_output_response(
-            "kept 🙂 output".into(),
-            true,
-            99_999,
-            42,
-            crate::thread_runtime::command_output_version("kept 🙂 output"),
-        )
-        .expect("response");
-        assert_eq!(
-            response.headers()[axum::http::header::CONTENT_TYPE],
-            "text/plain; charset=utf-8"
-        );
-        assert_eq!(response.headers()["x-giskard-output-truncated"], "true");
-        assert_eq!(
-            response.headers()["x-giskard-output-original-bytes"],
-            "99999"
-        );
-        assert_eq!(response.headers()["x-giskard-output-original-lines"], "42");
-        assert_eq!(
-            response.headers()[axum::http::header::ETAG],
-            crate::thread_runtime::command_output_version("kept 🙂 output")
-        );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        assert_eq!(body, "kept 🙂 output");
-    }
-
-    #[tokio::test]
-    async fn tool_output_response_has_exact_json_body_and_etag() {
-        let body = br#"{"value":null}"#.to_vec();
-        let version = "\"sha256_deadbeef\"".to_string();
-        let response = tool_output_response(body.clone(), version.clone()).unwrap();
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::CONTENT_TYPE)
-                .unwrap(),
-            "application/json"
-        );
-        assert_eq!(
-            response.headers().get(axum::http::header::ETAG).unwrap(),
-            version.as_str()
-        );
-        assert_eq!(
-            axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap(),
-            body
-        );
-    }
-
-    #[test]
-    fn command_output_version_is_strong_and_content_sensitive() {
-        let version = crate::thread_runtime::command_output_version("kept 🙂 output");
-        assert!(version.starts_with('"') && version.ends_with('"'));
-        assert!(!version.starts_with("W/"));
-        assert_ne!(
-            version,
-            crate::thread_runtime::command_output_version("kept 🙂 output!")
-        );
-    }
-
-    #[tokio::test]
-    async fn command_output_loader_prefers_runtime_output_over_persisted_output() {
-        let data_dir = tempfile::TempDir::new().unwrap();
-        let workspace = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(giskard_persist::PersistStore::new(
-            data_dir.path().to_path_buf(),
-        ));
-        let state = AppState::new(store, Arc::new(FailingFactory), vec![0; 32]);
-        let project_id = ProjectId::new();
-        let thread_id = ThreadId::new();
-        let turn_id = giskard_core::TurnId::new();
-        let item_id = giskard_core::ItemId::new();
-        state
-            .store
-            .create_project(
-                project_id,
-                "runtime precedence",
-                &workspace.path().to_string_lossy(),
-                "codex",
-            )
-            .await
-            .unwrap();
-        let now = chrono::Utc::now();
-        let thread = giskard_persist::store::ThreadFile {
-            revision: 0,
-            version: 1,
-            id: thread_id,
-            project_id,
-            title: "runtime precedence".into(),
-            harness_thread_id: format!("native-{thread_id}"),
-            harness: "codex".into(),
-            parent_thread_id: None,
-            spawned_by_turn_id: None,
-            kind: giskard_core::ThreadKind::Primary,
-            mode: giskard_core::turn::TurnMode::Known(giskard_core::turn::Mode::Build),
-            current_model: giskard_core::turn::TurnModel::Known(giskard_core::model::ModelRef {
-                provider: "openai".into(),
-                model: "gpt-5.5".into(),
-                reasoning_effort: None,
-            }),
-            context_window: 128_000,
-            model_context_windows: Default::default(),
-            permission_preset: giskard_core::turn::PermissionPreset::AskFirst,
-            model_efforts: Default::default(),
-            tokens: Default::default(),
-            created_at: now,
-            updated_at: now,
-            archived: false,
-            git_workspace: None,
-        };
-        state.store.save_thread(project_id, &thread).await.unwrap();
-        let runtime = state
-            .registry
-            .verified_thread_runtime(project_id, thread_id)
-            .await
-            .unwrap();
-
-        let _lease = runtime.reserve_turn_for_test(crate::thread_runtime::TurnReservation {
-            project_id,
-            harness_thread_id: thread.harness_thread_id.clone(),
-            mode: thread.mode,
-            model: thread.current_model.clone(),
-            context_kind: "test",
-        });
-
-        let persisted_item = Item {
-            id: item_id,
-            harness_item_id: "persisted-command".into(),
-            payload: ItemPayload::CommandExecution {
-                description: None,
-                command: "printf persisted".into(),
-                cwd: workspace.path().to_path_buf(),
-                output: "persisted output".into(),
-                output_truncated: false,
-                output_original_bytes: None,
-                output_original_lines: None,
-                exit_code: Some(0),
-                status: Some("completed".into()),
-                process_id: None,
-                duration_ms: Some(1),
-            },
-            created_at: now,
-        };
-        state
-            .store
-            .append_turn(
-                project_id,
-                thread_id,
-                &giskard_core::turn::Turn {
-                    id: turn_id,
-                    user_input: giskard_core::user_input::UserInput::text("run"),
-                    items: vec![persisted_item],
-                    model: thread.current_model.clone(),
-                    mode: thread.mode,
-                    status: giskard_core::turn::TurnStatus {
-                        kind: giskard_core::turn::TurnStatusKind::Completed,
-                        message: None,
-                    },
-                    usage: Default::default(),
-                    diffs: vec![],
-                    started_at: now,
-                    completed_at: Some(now),
-                    skipped_records: 0,
-                },
-            )
-            .await
-            .unwrap();
-
-        let runtime_event = runtime.normalize_command_output_for_test(AgentEvent::ItemCompleted {
-            thread: thread_id,
-            turn: turn_id,
-            item: Item {
-                id: item_id,
-                harness_item_id: "runtime-command".into(),
-                payload: ItemPayload::CommandExecution {
-                    description: None,
-                    command: "printf runtime".into(),
-                    cwd: workspace.path().to_path_buf(),
-                    output: "runtime output".into(),
-                    output_truncated: false,
-                    output_original_bytes: None,
-                    output_original_lines: None,
-                    exit_code: Some(0),
-                    status: Some("completed".into()),
-                    process_id: None,
-                    duration_ms: Some(2),
-                },
-                created_at: now,
-            },
-        });
-        runtime.apply_event_for_test(&runtime_event, true);
-
-        let loaded = load_command_output(&state, project_id, thread_id, turn_id, item_id)
-            .await
-            .unwrap();
-        assert_eq!(loaded.output, "runtime output");
-        assert_eq!(
-            loaded.version,
-            crate::thread_runtime::command_output_version("runtime output")
-        );
-    }
-
-    /// Builds a real repository with one linked worktree, and hands back the record the deletion
-    /// path works from.
-    async fn repo_with_worktree(tmp: &std::path::Path) -> ThreadWorktree {
-        let repo = tmp.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        for args in [
-            vec!["init", "-q", "-b", "main"],
-            vec!["config", "user.email", "t@example.invalid"],
-            vec!["config", "user.name", "T"],
-            vec!["commit", "-q", "--allow-empty", "-m", "initial"],
-        ] {
-            let out = std::process::Command::new("git")
-                .current_dir(&repo)
-                .args(&args)
-                .output()
-                .expect("run git");
-            assert!(out.status.success(), "git {args:?} failed");
-        }
-        crate::worktree::create(&repo, &tmp.join("wt"), "giskard/worktree-01race")
-            .await
-            .expect("create worktree")
-    }
-
-    /// The impact probe runs earlier in the request than the removal does, so anything written to
-    /// the checkout in between is invisible to it — an editor saving, a hook, a shell the user left
-    /// open. Passing the user's answer through to `git worktree remove` closes that window: Git
-    /// looks again, and on an unforced deletion its refusal is what turns the race into a second
-    /// confirmation instead of lost work.
-    #[tokio::test]
-    async fn an_unforced_removal_refuses_a_checkout_that_went_dirty_after_the_probe() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let worktree = repo_with_worktree(tmp.path()).await;
-        let thread_id = ThreadId::new();
-
-        // Exactly the race: clean when the impact was measured, dirty by the time removal runs.
-        assert_eq!(
-            crate::worktree::uncommitted_changes(&worktree)
-                .await
-                .unwrap(),
-            0
-        );
-        std::fs::write(
-            std::path::Path::new(&worktree.path).join("late.txt"),
-            "written after the probe\n",
-        )
-        .unwrap();
-
-        let refused =
-            remove_worktree_for_deleted_thread(&worktree, thread_id, "test", /*force*/ false).await;
-        assert!(
-            refused.is_err(),
-            "an unforced removal must not discard work that appeared after the probe"
-        );
-        assert!(
-            std::path::Path::new(&worktree.path)
-                .join("late.txt")
-                .exists(),
-            "the refusal must leave the work where it is"
-        );
-
-        // The second confirmation is what actually destroys it, which is the contract the card
-        // describes.
-        remove_worktree_for_deleted_thread(&worktree, thread_id, "test", /*force*/ true)
-            .await
-            .expect("a forced removal takes the checkout down");
-        assert!(!std::path::Path::new(&worktree.path).exists());
-    }
-
-    /// Cleanup is two Git commands and the second can fail after the first has run, leaving the
-    /// checkout gone and the branch behind. Nothing persists that half-state, so the retry has to
-    /// converge on its own: removal de-registers a vanished checkout, and the branch deletion runs
-    /// against the repository, which is still there.
-    #[tokio::test]
-    async fn cleanup_converges_when_retried_after_a_partial_failure() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let worktree = repo_with_worktree(tmp.path()).await;
-        let thread_id = ThreadId::new();
-
-        // The state a failed second command leaves: checkout gone, branch still there.
-        crate::worktree::remove(&worktree, /*force*/ true)
-            .await
-            .expect("remove the checkout");
-        assert!(!std::path::Path::new(&worktree.path).exists());
-        let listed = std::process::Command::new("git")
-            .current_dir(&worktree.repo_root)
-            .args(["branch", "--list", &worktree.branch])
-            .output()
-            .expect("run git");
-        assert!(
-            !String::from_utf8_lossy(&listed.stdout).trim().is_empty(),
-            "the fixture must leave the branch behind, or it tests nothing"
-        );
-
-        remove_worktree_for_deleted_thread(&worktree, thread_id, "test", /*force*/ false)
-            .await
-            .expect("a retry must finish the cleanup rather than fail on what is already done");
-
-        let listed = std::process::Command::new("git")
-            .current_dir(&worktree.repo_root)
-            .args(["branch", "--list", &worktree.branch])
-            .output()
-            .expect("run git");
-        assert!(
-            String::from_utf8_lossy(&listed.stdout).trim().is_empty(),
-            "the retry left the branch behind"
-        );
-    }
-
-    fn dir_entry(name: &str, is_dir: bool) -> DirEntry {
-        DirEntry {
-            name: name.to_string(),
-            is_dir,
-            size: 0,
-            mtime: Utc::now(),
-        }
-    }
-
-    #[test]
-    fn browse_entries_sort_directories_first_then_names() {
-        let mut entries = vec![
-            dir_entry("zeta.txt", false),
-            dir_entry("beta", true),
-            dir_entry("Alpha.txt", false),
-            dir_entry("Alpha", true),
-            dir_entry("alpha", true),
-            dir_entry("beta.txt", false),
-        ];
-
-        sort_browse_entries(&mut entries);
-
-        let sorted: Vec<_> = entries
-            .iter()
-            .map(|entry| (entry.name.as_str(), entry.is_dir))
-            .collect();
-        assert_eq!(
-            sorted,
-            vec![
-                ("Alpha", true),
-                ("alpha", true),
-                ("beta", true),
-                ("Alpha.txt", false),
-                ("beta.txt", false),
-                ("zeta.txt", false),
-            ]
-        );
-    }
-
-    /// A workspace that isn't a repository is an expected answer, not a failure: `error` stays
-    /// empty so clients don't report git's "fatal: not a git repository" as a broken status.
-    #[tokio::test]
-    async fn non_repository_workspace_reports_no_error() {
-        let workspace = tempfile::tempdir().expect("temp workspace");
-
-        let status = git_status_for_workspace(workspace.path()).await;
-
-        assert!(!status.is_repository);
-        assert_eq!(status.error, None);
-        assert!(!status.dirty);
-        assert!(status.files.is_empty());
-    }
-
-    /// A repository git refuses to read is degraded, not absent: the reason has to reach the client
-    /// so it can say something rather than silently showing nothing.
-    #[test]
-    fn unreadable_repository_is_reported_as_an_error() {
-        let workspace = Path::new("/tmp/example");
-
-        let absent = git_status_failure(
-            workspace,
-            "fatal: not a git repository (or any of the parent directories): .git",
-        );
-        let unreadable = git_status_failure(
-            workspace,
-            "fatal: detected dubious ownership in repository at '/tmp/example'",
-        );
-
-        assert_eq!(absent.error, None);
-        assert_eq!(
-            unreadable.error.as_deref(),
-            Some("fatal: detected dubious ownership in repository at '/tmp/example'")
-        );
-        assert!(!absent.is_repository && !unreadable.is_repository);
-    }
-
-    #[test]
-    fn parses_the_diff_side_selector() {
-        assert!(matches!(GitDiffSide::parse(None), Ok(GitDiffSide::Both)));
-        assert!(matches!(
-            GitDiffSide::parse(Some("")),
-            Ok(GitDiffSide::Both)
-        ));
-        assert!(matches!(
-            GitDiffSide::parse(Some("staged")),
-            Ok(GitDiffSide::Staged)
-        ));
-        assert!(matches!(
-            GitDiffSide::parse(Some("unstaged")),
-            Ok(GitDiffSide::Unstaged)
-        ));
-        // An unrecognized side is a client bug, not a silent fallback to the combined diff.
-        assert!(GitDiffSide::parse(Some("cached")).is_err());
-
-        assert!(GitDiffSide::Staged.includes_staged() && !GitDiffSide::Staged.includes_unstaged());
-        assert!(
-            GitDiffSide::Unstaged.includes_unstaged() && !GitDiffSide::Unstaged.includes_staged()
-        );
-        assert!(GitDiffSide::Both.includes_staged() && GitDiffSide::Both.includes_unstaged());
-    }
-
-    #[test]
-    fn git_diff_path_rejects_workspace_escape() {
-        assert_eq!(
-            safe_git_relative_path("src/lib.rs").as_deref(),
-            Some("src/lib.rs")
-        );
-        assert_eq!(
-            safe_git_relative_path("./src/lib.rs").as_deref(),
-            Some("src/lib.rs")
-        );
-        assert!(safe_git_relative_path("../secrets").is_none());
-        assert!(safe_git_relative_path("/tmp/file").is_none());
-        assert!(safe_git_relative_path("").is_none());
-    }
-
-    /// The commit a diff is read from is the first argument this module hands git that is neither a
-    /// literal nor a path through `safe_git_relative_path`, and git resolves far more than object
-    /// names in that position. Anything that is not hex is refused rather than passed through.
-    #[test]
-    fn git_diff_commit_accepts_only_object_names() {
-        assert_eq!(safe_git_sha("dbd4834").as_deref(), Some("dbd4834"));
-        assert_eq!(safe_git_sha("  dbd4834  ").as_deref(), Some("dbd4834"));
-        assert_eq!(
-            safe_git_sha("dbd4834c193c58f2ca8d6a15f24ec57dd0a878a9").as_deref(),
-            Some("dbd4834c193c58f2ca8d6a15f24ec57dd0a878a9")
-        );
-        // Revisions git would happily resolve, and which the UI never produces.
-        assert!(safe_git_sha("HEAD").is_none());
-        assert!(safe_git_sha("HEAD~3").is_none());
-        assert!(safe_git_sha("@{-1}").is_none());
-        assert!(safe_git_sha("main@{upstream}").is_none());
-        assert!(safe_git_sha("main").is_none());
-        // Anything that could reach past the revision into git's own argument list.
-        assert!(safe_git_sha("--output=/tmp/x").is_none());
-        assert!(safe_git_sha("dbd4834 --").is_none());
-        assert!(safe_git_sha("dbd4834;rm -rf /").is_none());
-        // Too short to be unambiguous, too long to be an object name, or absent.
-        assert!(safe_git_sha("abc").is_none());
-        assert!(safe_git_sha(&"a".repeat(41)).is_none());
-        assert!(safe_git_sha("").is_none());
-    }
-
-    #[test]
-    fn thread_title_uses_first_meaningful_prompt_line() {
-        let title = thread_title_from_first_prompt(
-            r#"
-Task:
-
-```rust
-fn main() {}
-```
-
-- [ ] Fix the OAuth callback regression. Then add tests.
-"#,
-        );
-
-        assert_eq!(title, "Fix the OAuth callback regression");
-    }
-
-    #[test]
-    fn thread_title_strips_markdown_prefixes_and_sentence_punctuation() {
-        assert_eq!(
-            thread_title_from_first_prompt("### Investigate thread title generation! More detail."),
-            "Investigate thread title generation"
-        );
-        assert_eq!(
-            thread_title_from_first_prompt("> 1. Revisit creation flow?"),
-            "Revisit creation flow"
-        );
-    }
-
-    #[test]
-    fn attachment_title_uses_uploaded_file_name() {
-        let title = thread_title_from_attachments(&[
-            UserAttachment {
-                name: "design.pdf".into(),
-                mime_type: "application/pdf".into(),
-                size: 4,
-                kind: AttachmentKind::File,
-                data_base64: "ZmlsZQ==".into(),
-            },
-            UserAttachment {
-                name: "diagram.png".into(),
-                mime_type: "image/png".into(),
-                size: 5,
-                kind: AttachmentKind::Image,
-                data_base64: "aW1hZ2U=".into(),
-            },
-        ]);
-
-        assert_eq!(title, "Attached design.pdf and 1 more");
-    }
-
-    #[test]
-    fn validates_supported_image_attachment() {
-        validate_user_attachments(&[UserAttachment {
-            name: "diagram.png".into(),
-            mime_type: "image/png".into(),
-            size: 68,
-            kind: AttachmentKind::Image,
-            data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into(),
-        }])
-        .unwrap();
-    }
-
-    #[test]
-    fn rejects_attachment_with_mismatched_size() {
-        let err = validate_user_attachments(&[UserAttachment {
-            name: "notes.pdf".into(),
-            mime_type: "application/pdf".into(),
-            size: 999,
-            kind: AttachmentKind::File,
-            data_base64: "ZmlsZQ==".into(),
-        }])
-        .unwrap_err();
-
-        assert!(err.to_string().contains("size does not match"));
-    }
-
-    #[test]
-    fn rejects_image_mime_that_does_not_match_the_bytes() {
-        let err = validate_user_attachments(&[UserAttachment {
-            name: "diagram.bmp".into(),
-            mime_type: "image/bmp".into(),
-            size: 68,
-            kind: AttachmentKind::Image,
-            data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into(),
-        }])
-        .unwrap_err();
-
-        assert!(err.to_string().contains("MIME type does not match"));
-    }
-
-    #[test]
-    fn rejects_malformed_image_bytes() {
-        let err = validate_user_attachments(&[UserAttachment {
-            name: "diagram.png".into(),
-            mime_type: "image/png".into(),
-            size: 5,
-            kind: AttachmentKind::Image,
-            data_base64: "aW1hZ2U=".into(),
-        }])
-        .unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("does not contain a supported image")
-        );
-    }
-
-    #[test]
-    fn rejects_unbounded_or_control_character_metadata() {
-        let long_name = "x".repeat(MAX_ATTACHMENT_NAME_BYTES + 1);
-        let err = validate_user_attachments(&[UserAttachment {
-            name: long_name,
-            mime_type: "application/pdf".into(),
-            size: 4,
-            kind: AttachmentKind::File,
-            data_base64: "ZmlsZQ==".into(),
-        }])
-        .unwrap_err();
-        assert!(err.to_string().contains("name exceeds"));
-
-        let err = validate_user_attachments(&[UserAttachment {
-            name: "notes\ninstructions.pdf".into(),
-            mime_type: "application/pdf".into(),
-            size: 4,
-            kind: AttachmentKind::File,
-            data_base64: "ZmlsZQ==".into(),
-        }])
-        .unwrap_err();
-        assert!(err.to_string().contains("control characters"));
-    }
-
-    #[test]
-    fn rejects_attachments_over_total_size_limit() {
-        let err = checked_attachment_total(MAX_TOTAL_ATTACHMENT_BYTES - 1, 2).unwrap_err();
-        assert!(err.to_string().contains("total limit"));
-    }
-
-    #[test]
-    fn thread_title_handles_anonymized_real_prompt_shapes() {
-        let cases = [
-            (
-                "Do we have a policy-engine integration test for IP sets and compliance mode?",
-                "Do we have a policy-engine integration test",
-            ),
-            (
-                "Let's fix https://tracker.example/browse/BUG-12345",
-                "Let's fix BUG-12345",
-            ),
-            (
-                "Let's look at changes between 2026.7.16 and 2026.7.17 for anything which could lead to request bodies not being received by origin under some circumstances",
-                "Let's look at changes between 2026.7.16 and 2026.7.17",
-            ),
-            (
-                "In a new branch called user/policy-engine-0.357.0, we need to update policy-engine to that version. But in order to ease future updates, it would be great to produce a skill file in the new .skills directory",
-                "In a new branch called user/policy-engine-0.357.0",
-            ),
-            (
-                "I want to investigate a different approach to the FromCatalog / from_catalogs action variant. Right now we need to add a FromCatalog variant when we want a dynamic value based on a catalog item.",
-                "investigate a different approach to the FromCatalog",
-            ),
-            (
-                "I want to rework a little bit a few UI things:\n1. on the files changed activity, for files within the project, we should show relative path\n2. we don't seem to have TOML syntax highlighting",
-                "rework a little bit a few UI things",
-            ),
-            (
-                "On another Acme IDE instance, I have a case of a broken thread: on load the thread seems to not have an active turn, however sending a message is returning an error saying a turn is already active.",
-                "On another Acme IDE instance",
-            ),
-            (
-                "Can you review the last 2 commits of this branch. First one is already on main, its expected",
-                "review the last 2 commits of this branch",
-            ),
-            ("Hello", "Hello"),
-        ];
-
-        for (prompt, expected) in cases {
-            assert_eq!(
-                thread_title_from_first_prompt(prompt),
-                expected,
-                "prompt: {prompt}"
-            );
-        }
-    }
-
-    #[test]
-    fn thread_title_falls_back_for_empty_prompt() {
-        assert_eq!(thread_title_from_first_prompt(" \n\t "), "New thread");
-    }
-
-    #[test]
-    fn thread_title_truncates_at_readable_boundary() {
-        let prompt = format!("{} final words", "a".repeat(MAX_THREAD_TITLE_CHARS - 10));
-        let title = thread_title_from_first_prompt(&prompt);
-
-        assert!(title.len() <= MAX_THREAD_TITLE_CHARS);
-        assert!(!title.ends_with(' '));
-        assert!(!title.ends_with('-'));
-    }
-}
-
 /// Enforce `browse.roots` on a project directory supplied via the API. With roots configured, the
 /// directory must exist and canonicalize (symlinks resolved) to a path inside one of them. With no
 /// roots configured the whole filesystem is allowed, matching the `browse` endpoint's contract.
@@ -5595,5 +4911,689 @@ impl From<giskard_core::PersistError> for ApiError {
             giskard_core::PersistError::NeedsMigration { .. } => ApiError::Conflict(e.to_string()),
             e => ApiError::Internal(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use giskard_core::event::AgentEvent;
+    use giskard_core::item::{Item, ItemPayload};
+    use giskard_persist::store::ProjectConfig;
+
+    use super::*;
+    use crate::HarnessFactory;
+
+    struct FailingFactory;
+
+    #[async_trait::async_trait]
+    impl HarnessFactory for FailingFactory {
+        async fn create(
+            &self,
+            _config: &ProjectConfig,
+            _harness: &str,
+            _bootstrap: giskard_harness::HarnessBootstrap,
+        ) -> Result<crate::CreatedHarness, giskard_core::HarnessError> {
+            Err(giskard_core::HarnessError::Spawn("unused in test".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn command_output_response_has_exact_body_and_retention_headers() {
+        let response = command_output_response(
+            "kept 🙂 output".into(),
+            true,
+            99_999,
+            42,
+            crate::thread_runtime::command_output_version("kept 🙂 output"),
+        )
+        .expect("response");
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(response.headers()["x-giskard-output-truncated"], "true");
+        assert_eq!(
+            response.headers()["x-giskard-output-original-bytes"],
+            "99999"
+        );
+        assert_eq!(response.headers()["x-giskard-output-original-lines"], "42");
+        assert_eq!(
+            response.headers()[axum::http::header::ETAG],
+            crate::thread_runtime::command_output_version("kept 🙂 output")
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body, "kept 🙂 output");
+    }
+
+    #[tokio::test]
+    async fn tool_output_response_has_exact_json_body_and_etag() {
+        let body = br#"{"value":null}"#.to_vec();
+        let version = "\"sha256_deadbeef\"".to_string();
+        let response = tool_output_response(body.clone(), version.clone()).unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "application/json"
+        );
+        assert_eq!(
+            response.headers().get(axum::http::header::ETAG).unwrap(),
+            version.as_str()
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+            body
+        );
+    }
+
+    #[test]
+    fn command_output_version_is_strong_and_content_sensitive() {
+        let version = crate::thread_runtime::command_output_version("kept 🙂 output");
+        assert!(version.starts_with('"') && version.ends_with('"'));
+        assert!(!version.starts_with("W/"));
+        assert_ne!(
+            version,
+            crate::thread_runtime::command_output_version("kept 🙂 output!")
+        );
+    }
+
+    #[tokio::test]
+    async fn command_output_loader_prefers_runtime_output_over_persisted_output() {
+        let data_dir = tempfile::TempDir::new().unwrap();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(giskard_persist::PersistStore::new(
+            data_dir.path().to_path_buf(),
+        ));
+        let state = AppState::new(store, Arc::new(FailingFactory), vec![0; 32]);
+        let project_id = ProjectId::new();
+        let thread_id = ThreadId::new();
+        let turn_id = giskard_core::TurnId::new();
+        let item_id = giskard_core::ItemId::new();
+        state
+            .store
+            .create_project(
+                project_id,
+                "runtime precedence",
+                &workspace.path().to_string_lossy(),
+                "codex",
+            )
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let thread = giskard_persist::store::ThreadFile {
+            revision: 0,
+            version: 1,
+            id: thread_id,
+            project_id,
+            title: "runtime precedence".into(),
+            harness_thread_id: format!("native-{thread_id}"),
+            harness: "codex".into(),
+            parent_thread_id: None,
+            spawned_by_turn_id: None,
+            kind: giskard_core::ThreadKind::Primary,
+            mode: giskard_core::turn::TurnMode::Known(giskard_core::turn::Mode::Build),
+            current_model: giskard_core::turn::TurnModel::Known(giskard_core::model::ModelRef {
+                provider: "openai".into(),
+                model: "gpt-5.5".into(),
+                reasoning_effort: None,
+            }),
+            context_window: 128_000,
+            model_context_windows: Default::default(),
+            permission_preset: giskard_core::turn::PermissionPreset::AskFirst,
+            model_efforts: Default::default(),
+            tokens: Default::default(),
+            created_at: now,
+            updated_at: now,
+            archived: false,
+            git_workspace: None,
+        };
+        state.store.save_thread(project_id, &thread).await.unwrap();
+        let runtime = state
+            .registry
+            .verified_thread_runtime(project_id, thread_id)
+            .await
+            .unwrap();
+
+        let _lease = runtime.reserve_turn_for_test(crate::thread_runtime::TurnReservation {
+            project_id,
+            harness_thread_id: thread.harness_thread_id.clone(),
+            mode: thread.mode,
+            model: thread.current_model.clone(),
+            context_kind: "test",
+        });
+
+        let persisted_item = Item {
+            id: item_id,
+            harness_item_id: "persisted-command".into(),
+            payload: ItemPayload::CommandExecution {
+                description: None,
+                command: "printf persisted".into(),
+                cwd: workspace.path().to_path_buf(),
+                output: "persisted output".into(),
+                output_truncated: false,
+                output_original_bytes: None,
+                output_original_lines: None,
+                exit_code: Some(0),
+                status: Some("completed".into()),
+                process_id: None,
+                duration_ms: Some(1),
+            },
+            created_at: now,
+        };
+        state
+            .store
+            .append_turn(
+                project_id,
+                thread_id,
+                &giskard_core::turn::Turn {
+                    id: turn_id,
+                    user_input: giskard_core::user_input::UserInput::text("run"),
+                    items: vec![persisted_item],
+                    model: thread.current_model.clone(),
+                    mode: thread.mode,
+                    status: giskard_core::turn::TurnStatus {
+                        kind: giskard_core::turn::TurnStatusKind::Completed,
+                        message: None,
+                    },
+                    usage: Default::default(),
+                    diffs: vec![],
+                    started_at: now,
+                    completed_at: Some(now),
+                    skipped_records: 0,
+                },
+            )
+            .await
+            .unwrap();
+
+        let runtime_event = runtime.normalize_command_output_for_test(AgentEvent::ItemCompleted {
+            thread: thread_id,
+            turn: turn_id,
+            item: Item {
+                id: item_id,
+                harness_item_id: "runtime-command".into(),
+                payload: ItemPayload::CommandExecution {
+                    description: None,
+                    command: "printf runtime".into(),
+                    cwd: workspace.path().to_path_buf(),
+                    output: "runtime output".into(),
+                    output_truncated: false,
+                    output_original_bytes: None,
+                    output_original_lines: None,
+                    exit_code: Some(0),
+                    status: Some("completed".into()),
+                    process_id: None,
+                    duration_ms: Some(2),
+                },
+                created_at: now,
+            },
+        });
+        runtime.apply_event_for_test(&runtime_event, true);
+
+        let loaded = load_command_output(&state, project_id, thread_id, turn_id, item_id)
+            .await
+            .unwrap();
+        assert_eq!(loaded.output, "runtime output");
+        assert_eq!(
+            loaded.version,
+            crate::thread_runtime::command_output_version("runtime output")
+        );
+    }
+
+    /// Builds a real repository with one linked worktree, and hands back the record the deletion
+    /// path works from.
+    async fn repo_with_worktree(tmp: &std::path::Path) -> ThreadWorktree {
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.email", "t@example.invalid"],
+            vec!["config", "user.name", "T"],
+            vec!["commit", "-q", "--allow-empty", "-m", "initial"],
+        ] {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(&args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        crate::worktree::create(&repo, &tmp.join("wt"), "giskard/worktree-01race")
+            .await
+            .expect("create worktree")
+    }
+
+    /// The impact probe runs earlier in the request than the removal does, so anything written to
+    /// the checkout in between is invisible to it — an editor saving, a hook, a shell the user left
+    /// open. Passing the user's answer through to `git worktree remove` closes that window: Git
+    /// looks again, and on an unforced deletion its refusal is what turns the race into a second
+    /// confirmation instead of lost work.
+    #[tokio::test]
+    async fn an_unforced_removal_refuses_a_checkout_that_went_dirty_after_the_probe() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let worktree = repo_with_worktree(tmp.path()).await;
+        let thread_id = ThreadId::new();
+
+        // Exactly the race: clean when the impact was measured, dirty by the time removal runs.
+        assert_eq!(
+            crate::worktree::uncommitted_changes(&worktree)
+                .await
+                .unwrap(),
+            0
+        );
+        std::fs::write(
+            std::path::Path::new(&worktree.path).join("late.txt"),
+            "written after the probe\n",
+        )
+        .unwrap();
+
+        let refused =
+            remove_worktree_for_deleted_thread(&worktree, thread_id, "test", /*force*/ false).await;
+        assert!(
+            refused.is_err(),
+            "an unforced removal must not discard work that appeared after the probe"
+        );
+        assert!(
+            std::path::Path::new(&worktree.path)
+                .join("late.txt")
+                .exists(),
+            "the refusal must leave the work where it is"
+        );
+
+        // The second confirmation is what actually destroys it, which is the contract the card
+        // describes.
+        remove_worktree_for_deleted_thread(&worktree, thread_id, "test", /*force*/ true)
+            .await
+            .expect("a forced removal takes the checkout down");
+        assert!(!std::path::Path::new(&worktree.path).exists());
+    }
+
+    /// Cleanup is two Git commands and the second can fail after the first has run, leaving the
+    /// checkout gone and the branch behind. Nothing persists that half-state, so the retry has to
+    /// converge on its own: removal de-registers a vanished checkout, and the branch deletion runs
+    /// against the repository, which is still there.
+    #[tokio::test]
+    async fn cleanup_converges_when_retried_after_a_partial_failure() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let worktree = repo_with_worktree(tmp.path()).await;
+        let thread_id = ThreadId::new();
+
+        // The state a failed second command leaves: checkout gone, branch still there.
+        crate::worktree::remove(&worktree, /*force*/ true)
+            .await
+            .expect("remove the checkout");
+        assert!(!std::path::Path::new(&worktree.path).exists());
+        let listed = std::process::Command::new("git")
+            .current_dir(&worktree.repo_root)
+            .args(["branch", "--list", &worktree.branch])
+            .output()
+            .expect("run git");
+        assert!(
+            !String::from_utf8_lossy(&listed.stdout).trim().is_empty(),
+            "the fixture must leave the branch behind, or it tests nothing"
+        );
+
+        remove_worktree_for_deleted_thread(&worktree, thread_id, "test", /*force*/ false)
+            .await
+            .expect("a retry must finish the cleanup rather than fail on what is already done");
+
+        let listed = std::process::Command::new("git")
+            .current_dir(&worktree.repo_root)
+            .args(["branch", "--list", &worktree.branch])
+            .output()
+            .expect("run git");
+        assert!(
+            String::from_utf8_lossy(&listed.stdout).trim().is_empty(),
+            "the retry left the branch behind"
+        );
+    }
+
+    fn dir_entry(name: &str, is_dir: bool) -> DirEntry {
+        DirEntry {
+            name: name.to_string(),
+            is_dir,
+            size: 0,
+            mtime: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn browse_entries_sort_directories_first_then_names() {
+        let mut entries = vec![
+            dir_entry("zeta.txt", false),
+            dir_entry("beta", true),
+            dir_entry("Alpha.txt", false),
+            dir_entry("Alpha", true),
+            dir_entry("alpha", true),
+            dir_entry("beta.txt", false),
+        ];
+
+        sort_browse_entries(&mut entries);
+
+        let sorted: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.is_dir))
+            .collect();
+        assert_eq!(
+            sorted,
+            vec![
+                ("Alpha", true),
+                ("alpha", true),
+                ("beta", true),
+                ("Alpha.txt", false),
+                ("beta.txt", false),
+                ("zeta.txt", false),
+            ]
+        );
+    }
+
+    /// A workspace that isn't a repository is an expected answer, not a failure: `error` stays
+    /// empty so clients don't report git's "fatal: not a git repository" as a broken status.
+    #[tokio::test]
+    async fn non_repository_workspace_reports_no_error() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+
+        let status = git_status_for_workspace(workspace.path()).await;
+
+        assert!(!status.is_repository);
+        assert_eq!(status.error, None);
+        assert!(!status.dirty);
+        assert!(status.files.is_empty());
+    }
+
+    /// A repository git refuses to read is degraded, not absent: the reason has to reach the client
+    /// so it can say something rather than silently showing nothing.
+    #[test]
+    fn unreadable_repository_is_reported_as_an_error() {
+        let workspace = Path::new("/tmp/example");
+
+        let absent = git_status_failure(
+            workspace,
+            "fatal: not a git repository (or any of the parent directories): .git",
+        );
+        let unreadable = git_status_failure(
+            workspace,
+            "fatal: detected dubious ownership in repository at '/tmp/example'",
+        );
+
+        assert_eq!(absent.error, None);
+        assert_eq!(
+            unreadable.error.as_deref(),
+            Some("fatal: detected dubious ownership in repository at '/tmp/example'")
+        );
+        assert!(!absent.is_repository && !unreadable.is_repository);
+    }
+
+    #[test]
+    fn parses_the_diff_side_selector() {
+        assert!(matches!(GitDiffSide::parse(None), Ok(GitDiffSide::Both)));
+        assert!(matches!(
+            GitDiffSide::parse(Some("")),
+            Ok(GitDiffSide::Both)
+        ));
+        assert!(matches!(
+            GitDiffSide::parse(Some("staged")),
+            Ok(GitDiffSide::Staged)
+        ));
+        assert!(matches!(
+            GitDiffSide::parse(Some("unstaged")),
+            Ok(GitDiffSide::Unstaged)
+        ));
+        // An unrecognized side is a client bug, not a silent fallback to the combined diff.
+        assert!(GitDiffSide::parse(Some("cached")).is_err());
+
+        assert!(GitDiffSide::Staged.includes_staged() && !GitDiffSide::Staged.includes_unstaged());
+        assert!(
+            GitDiffSide::Unstaged.includes_unstaged() && !GitDiffSide::Unstaged.includes_staged()
+        );
+        assert!(GitDiffSide::Both.includes_staged() && GitDiffSide::Both.includes_unstaged());
+    }
+
+    #[test]
+    fn git_diff_path_rejects_workspace_escape() {
+        assert_eq!(
+            safe_git_relative_path("src/lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            safe_git_relative_path("./src/lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert!(safe_git_relative_path("../secrets").is_none());
+        assert!(safe_git_relative_path("/tmp/file").is_none());
+        assert!(safe_git_relative_path("").is_none());
+    }
+
+    /// The commit a diff is read from is the first argument this module hands git that is neither a
+    /// literal nor a path through `safe_git_relative_path`, and git resolves far more than object
+    /// names in that position. Anything that is not hex is refused rather than passed through.
+    #[test]
+    fn git_diff_commit_accepts_only_object_names() {
+        assert_eq!(safe_git_sha("dbd4834").as_deref(), Some("dbd4834"));
+        assert_eq!(safe_git_sha("  dbd4834  ").as_deref(), Some("dbd4834"));
+        assert_eq!(
+            safe_git_sha("dbd4834c193c58f2ca8d6a15f24ec57dd0a878a9").as_deref(),
+            Some("dbd4834c193c58f2ca8d6a15f24ec57dd0a878a9")
+        );
+        // Revisions git would happily resolve, and which the UI never produces.
+        assert!(safe_git_sha("HEAD").is_none());
+        assert!(safe_git_sha("HEAD~3").is_none());
+        assert!(safe_git_sha("@{-1}").is_none());
+        assert!(safe_git_sha("main@{upstream}").is_none());
+        assert!(safe_git_sha("main").is_none());
+        // Anything that could reach past the revision into git's own argument list.
+        assert!(safe_git_sha("--output=/tmp/x").is_none());
+        assert!(safe_git_sha("dbd4834 --").is_none());
+        assert!(safe_git_sha("dbd4834;rm -rf /").is_none());
+        // Too short to be unambiguous, too long to be an object name, or absent.
+        assert!(safe_git_sha("abc").is_none());
+        assert!(safe_git_sha(&"a".repeat(41)).is_none());
+        assert!(safe_git_sha("").is_none());
+    }
+
+    #[test]
+    fn thread_title_uses_first_meaningful_prompt_line() {
+        let title = thread_title_from_first_prompt(
+            r#"
+Task:
+
+```rust
+fn main() {}
+```
+
+- [ ] Fix the OAuth callback regression. Then add tests.
+"#,
+        );
+
+        assert_eq!(title, "Fix the OAuth callback regression");
+    }
+
+    #[test]
+    fn thread_title_strips_markdown_prefixes_and_sentence_punctuation() {
+        assert_eq!(
+            thread_title_from_first_prompt("### Investigate thread title generation! More detail."),
+            "Investigate thread title generation"
+        );
+        assert_eq!(
+            thread_title_from_first_prompt("> 1. Revisit creation flow?"),
+            "Revisit creation flow"
+        );
+    }
+
+    #[test]
+    fn attachment_title_uses_uploaded_file_name() {
+        let title = thread_title_from_attachments(&[
+            UserAttachment {
+                name: "design.pdf".into(),
+                mime_type: "application/pdf".into(),
+                size: 4,
+                kind: AttachmentKind::File,
+                data_base64: "ZmlsZQ==".into(),
+            },
+            UserAttachment {
+                name: "diagram.png".into(),
+                mime_type: "image/png".into(),
+                size: 5,
+                kind: AttachmentKind::Image,
+                data_base64: "aW1hZ2U=".into(),
+            },
+        ]);
+
+        assert_eq!(title, "Attached design.pdf and 1 more");
+    }
+
+    #[test]
+    fn validates_supported_image_attachment() {
+        validate_user_attachments(&[UserAttachment {
+            name: "diagram.png".into(),
+            mime_type: "image/png".into(),
+            size: 68,
+            kind: AttachmentKind::Image,
+            data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into(),
+        }])
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_attachment_with_mismatched_size() {
+        let err = validate_user_attachments(&[UserAttachment {
+            name: "notes.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size: 999,
+            kind: AttachmentKind::File,
+            data_base64: "ZmlsZQ==".into(),
+        }])
+        .unwrap_err();
+
+        assert!(err.to_string().contains("size does not match"));
+    }
+
+    #[test]
+    fn rejects_image_mime_that_does_not_match_the_bytes() {
+        let err = validate_user_attachments(&[UserAttachment {
+            name: "diagram.bmp".into(),
+            mime_type: "image/bmp".into(),
+            size: 68,
+            kind: AttachmentKind::Image,
+            data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into(),
+        }])
+        .unwrap_err();
+
+        assert!(err.to_string().contains("MIME type does not match"));
+    }
+
+    #[test]
+    fn rejects_malformed_image_bytes() {
+        let err = validate_user_attachments(&[UserAttachment {
+            name: "diagram.png".into(),
+            mime_type: "image/png".into(),
+            size: 5,
+            kind: AttachmentKind::Image,
+            data_base64: "aW1hZ2U=".into(),
+        }])
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("does not contain a supported image")
+        );
+    }
+
+    #[test]
+    fn rejects_unbounded_or_control_character_metadata() {
+        let long_name = "x".repeat(MAX_ATTACHMENT_NAME_BYTES + 1);
+        let err = validate_user_attachments(&[UserAttachment {
+            name: long_name,
+            mime_type: "application/pdf".into(),
+            size: 4,
+            kind: AttachmentKind::File,
+            data_base64: "ZmlsZQ==".into(),
+        }])
+        .unwrap_err();
+        assert!(err.to_string().contains("name exceeds"));
+
+        let err = validate_user_attachments(&[UserAttachment {
+            name: "notes\ninstructions.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size: 4,
+            kind: AttachmentKind::File,
+            data_base64: "ZmlsZQ==".into(),
+        }])
+        .unwrap_err();
+        assert!(err.to_string().contains("control characters"));
+    }
+
+    #[test]
+    fn rejects_attachments_over_total_size_limit() {
+        let err = checked_attachment_total(MAX_TOTAL_ATTACHMENT_BYTES - 1, 2).unwrap_err();
+        assert!(err.to_string().contains("total limit"));
+    }
+
+    #[test]
+    fn thread_title_handles_anonymized_real_prompt_shapes() {
+        let cases = [
+            (
+                "Do we have a policy-engine integration test for IP sets and compliance mode?",
+                "Do we have a policy-engine integration test",
+            ),
+            (
+                "Let's fix https://tracker.example/browse/BUG-12345",
+                "Let's fix BUG-12345",
+            ),
+            (
+                "Let's look at changes between 2026.7.16 and 2026.7.17 for anything which could lead to request bodies not being received by origin under some circumstances",
+                "Let's look at changes between 2026.7.16 and 2026.7.17",
+            ),
+            (
+                "In a new branch called user/policy-engine-0.357.0, we need to update policy-engine to that version. But in order to ease future updates, it would be great to produce a skill file in the new .skills directory",
+                "In a new branch called user/policy-engine-0.357.0",
+            ),
+            (
+                "I want to investigate a different approach to the FromCatalog / from_catalogs action variant. Right now we need to add a FromCatalog variant when we want a dynamic value based on a catalog item.",
+                "investigate a different approach to the FromCatalog",
+            ),
+            (
+                "I want to rework a little bit a few UI things:\n1. on the files changed activity, for files within the project, we should show relative path\n2. we don't seem to have TOML syntax highlighting",
+                "rework a little bit a few UI things",
+            ),
+            (
+                "On another Acme IDE instance, I have a case of a broken thread: on load the thread seems to not have an active turn, however sending a message is returning an error saying a turn is already active.",
+                "On another Acme IDE instance",
+            ),
+            (
+                "Can you review the last 2 commits of this branch. First one is already on main, its expected",
+                "review the last 2 commits of this branch",
+            ),
+            ("Hello", "Hello"),
+        ];
+
+        for (prompt, expected) in cases {
+            assert_eq!(
+                thread_title_from_first_prompt(prompt),
+                expected,
+                "prompt: {prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn thread_title_falls_back_for_empty_prompt() {
+        assert_eq!(thread_title_from_first_prompt(" \n\t "), "New thread");
+    }
+
+    #[test]
+    fn thread_title_truncates_at_readable_boundary() {
+        let prompt = format!("{} final words", "a".repeat(MAX_THREAD_TITLE_CHARS - 10));
+        let title = thread_title_from_first_prompt(&prompt);
+
+        assert!(title.len() <= MAX_THREAD_TITLE_CHARS);
+        assert!(!title.ends_with(' '));
+        assert!(!title.ends_with('-'));
     }
 }
