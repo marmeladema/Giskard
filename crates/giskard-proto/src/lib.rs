@@ -926,6 +926,12 @@ pub struct DirEntry {
     pub mtime: DateTime<Utc>,
 }
 
+/// The folders browsing is confined to: the `browse.roots` that exist, as canonical paths.
+#[derive(Debug, Clone, Serialize)]
+pub struct BrowseRootsResponse {
+    pub roots: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BrowseResponse {
     pub path: String,

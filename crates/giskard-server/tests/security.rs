@@ -370,6 +370,58 @@ async fn empty_browse_roots_allow_no_project_directory() {
     }
 }
 
+/// The picker learns where it can go from this list, which has the same shape however many roots
+/// there are.
+#[tokio::test]
+async fn browse_roots_lists_the_roots_that_exist() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let path = |name: &str| base.join(name).to_str().unwrap().to_string();
+    let (one, two, link, gone) = (path("one"), path("two"), path("link"), path("gone"));
+    std::fs::create_dir(&one).unwrap();
+    std::fs::create_dir(&two).unwrap();
+    std::os::unix::fs::symlink(&one, &link).unwrap();
+    // A file may be listed to let the file views open it; there is nothing in it to browse.
+    let file = path("file");
+    std::fs::write(&file, "").unwrap();
+
+    for (config, expected) in [
+        (None, vec!["/"]),
+        (Some(vec![]), vec![]),
+        (Some(vec![&one]), vec![one.as_str()]),
+        (
+            Some(vec![&two, &gone, &file, &link, &one]),
+            vec![&two, &one],
+        ),
+    ] {
+        let extra = config.map_or(String::new(), |roots| {
+            format!("[browse]\nroots = {roots:?}\n")
+        });
+        let server = start_server(&extra).await;
+        let response = server
+            .client
+            .get(server.url("/api/browse/roots"))
+            .header("cookie", &server.cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body, serde_json::json!({ "roots": expected }), "{extra:?}");
+    }
+
+    // Listing a folder takes its path: no folder stands in for a missing one.
+    let server = start_server("").await;
+    let response = server
+        .client
+        .get(server.url("/api/browse"))
+        .header("cookie", &server.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+}
+
 /// A kind that records nothing and constructs nothing: these tests only create projects.
 struct StubKind(&'static str);
 

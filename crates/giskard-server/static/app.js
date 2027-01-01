@@ -235,7 +235,7 @@ let state = {
   gitCommitOpen:new Set(), gitCommitFiles:new Map(), gitCommitPending:new Set(), gitCommitFailed:new Set(),
   mcpServers:[], mcpCapabilities:{ status:false, reload:false, oauth_login:false }, mcpLoading:false, mcpError:null, expandedMcps:new Set(),
   threadReadOnly:false, readOnlyProvider:null, readOnlyMessage:null,
-  pickerTypeahead:"", pickerTypeaheadTimer:null, pickerSelectedRow:null, pmHarnessError:"", pmHarnessRequestSeq:0,
+  pickerRoots:[], pickerSeq:0, pickerTypeahead:"", pickerTypeaheadTimer:null, pickerSelectedRow:null, pmHarnessError:"", pmHarnessRequestSeq:0,
   currentPlan:null, planExpanded:localStorage.getItem("giskard.planExpanded")==="1",
   threadActivity:new Map(), pendingWaitingFocus:null, notifiedRequests:new Map(), bootstrapNotifiedRequests:new Set(), waitingNotifications:new Map(), browserDiagnostics:[],
   subagentImports:new Map(), projectThreads:new Map(), threadIndex:new Map(),
@@ -3310,8 +3310,7 @@ function openProjectModal() {
   state.pmHarnessError = "";
   $("projectModal").classList.add("open");
   loadProjectModalHarnesses();
-  // Start browsing where we last were, falling back to the filesystem root.
-  browsePicker(localStorage.getItem("giskard.lastBrowse") || "/");
+  startPicker();
 }
 
 // Fill the harness select from the declared harnesses (`[harnesses.<name>]`). It is shown only
@@ -3351,38 +3350,87 @@ $("projectModal").addEventListener("keydown", handleProjectModalKeydown);
 function basename(p) { const s = String(p).replace(/\/+$/,""); const i = s.lastIndexOf("/"); return i>=0 ? s.slice(i+1) : s; }
 function parentOf(p) { const s = String(p).replace(/\/+$/,""); const i = s.lastIndexOf("/"); return i>0 ? s.slice(0,i) : "/"; }
 
+// The server only opens folders inside `browse.roots`. The picker starts in the folder last browsed
+// if it still opens, else in the only root, else in a list of the roots.
+//
+// Every step takes the next `pickerSeq`, and a response that finds a later one is dropped: the user
+// has moved on, and showing it would put a folder they left under "Create project".
+async function startPicker() {
+  const seq = ++state.pickerSeq;
+  renderPicker("", [], null);
+  let roots;
+  try { ({ roots } = await api("GET", "/api/browse/roots")); }
+  catch (e) {
+    if (seq === state.pickerSeq) $("pmErr").textContent = "Cannot list folders: "+apiFailureMessage(e);
+    return;
+  }
+  if (seq !== state.pickerSeq) return;
+  state.pickerRoots = roots;
+  const last = localStorage.getItem("giskard.lastBrowse");
+  if (last && await browsePicker(last) !== "failed") return;
+  if (roots.length === 1) { await browsePicker(roots[0]); return; }
+  showPickerRoots();
+  if (!roots.length) $("pmErr").textContent = "No folder to browse: [browse] roots in Giskard's config lists no existing folder.";
+}
+function withinPickerRoots(path) {
+  return state.pickerRoots.some((root) => root === "/" || path === root || path.startsWith(root + "/"));
+}
+function showPickerRoots() {
+  state.pickerSeq++;
+  renderPicker("", state.pickerRoots.map((root) => ({ name:root, path:root, is_dir:true })), null);
+}
+
+// Open a folder in the picker. Returns "opened", "failed", or "superseded" by a later step.
 async function browsePicker(path) {
+  const seq = ++state.pickerSeq;
   let res;
   try { res = await api("GET", `/api/browse?path=${encodeURIComponent(path)}`); }
-  catch (e) { $("pmErr").textContent = "Cannot open folder: "+apiFailureMessage(e); return; }
-  state.pickerDir = res.path;
+  catch (e) {
+    if (seq !== state.pickerSeq) return "superseded";
+    $("pmErr").textContent = "Cannot open folder: "+apiFailureMessage(e);
+    return "failed";
+  }
+  if (seq !== state.pickerSeq) return "superseded";
   localStorage.setItem("giskard.lastBrowse", res.path);
-  $("pmPath").textContent = res.path;
+  const parent = parentOf(res.path);
+  let up = null;
+  if (res.path !== "/" && withinPickerRoots(parent)) up = () => browsePicker(parent);
+  else if (state.pickerRoots.length > 1) up = showPickerRoots;
+  const prefix = res.path.replace(/\/+$/,"") + "/";
+  renderPicker(res.path, res.entries.map((e) => ({ ...e, path:prefix + e.name })), up);
+  return "opened";
+}
+
+// Draw a folder's entries, or the list of roots when `dir` is "": that list is no folder, so
+// nothing can be created in it. `up` is what ".." does, if it is shown.
+function renderPicker(dir, entries, up) {
+  state.pickerDir = dir;
+  $("pmNewFolder").disabled = !dir;
+  $("pmPath").textContent = dir || "Choose a folder";
   // Prefill the project name from the current folder's basename (still editable).
-  $("pmName").value = basename(res.path) || res.path;
+  $("pmName").value = basename(dir) || dir;
   // Keep a harness-list failure visible: it explains why the harness select is missing.
   $("pmErr").textContent = state.pmHarnessError || "";
 
   resetPickerTypeahead();
   clearPickerSelection();
   const list = $("pmList"); list.tabIndex = 0; list.innerHTML = "";
-  if (res.path !== "/") {
-    const up = document.createElement("div"); up.className = "direntry";
-    up.dataset.nav = "up";
-    up.innerHTML = `<span class="ic">↰</span><span>..</span>`;
-    up.onclick = () => browsePicker(parentOf(res.path));
-    list.append(up);
+  if (up) {
+    const row = document.createElement("div"); row.className = "direntry";
+    row.dataset.nav = "up";
+    row.innerHTML = `<span class="ic">↰</span><span>..</span>`;
+    row.onclick = up;
+    list.append(row);
   }
-  for (const e of res.entries) {
+  for (const e of entries) {
     const row = document.createElement("div");
     row.className = "direntry" + (e.is_dir ? "" : " file");
     row.dataset.name = e.name;
     row.dataset.isDir = String(e.is_dir);
     row.innerHTML = `<span class="ic">${e.is_dir ? "📁" : "📄"}</span><span>${escapeHtml(e.name)}</span>`;
     if (e.is_dir) {
-      const child = res.path.replace(/\/+$/,"") + "/" + e.name;
-      row.dataset.path = child;
-      row.onclick = () => browsePicker(child);
+      row.dataset.path = e.path;
+      row.onclick = () => browsePicker(e.path);
     } else {
       row.onclick = () => selectPickerRow(row);
     }
@@ -3440,15 +3488,18 @@ function handleProjectModalKeydown(e) {
 
   const prefix = state.pickerTypeahead;
   const rows = Array.from($("pmList").querySelectorAll(".direntry[data-name]"));
-  const match = rows.find(row => row.dataset.name.toLocaleLowerCase().startsWith(prefix));
+  // A root is listed by its whole path, so its own folder name matches too.
+  const match = rows.find(row => [row.dataset.name, basename(row.dataset.name)]
+    .some(name => name.toLocaleLowerCase().startsWith(prefix)));
   if (match) selectPickerRow(match);
 }
 
 $("pmNewFolder").onclick = async () => {
   const name = prompt("New folder name:"); if (!name) return;
+  const seq = state.pickerSeq;
   try {
     const res = await api("POST","/api/browse/mkdir",{ parent: state.pickerDir, name });
-    await browsePicker(res.path);   // navigate into the folder we just created
+    if (seq === state.pickerSeq) await browsePicker(res.path);   // navigate into the folder we just created
   } catch (e) { $("pmErr").textContent = "Create folder failed: "+apiFailureMessage(e); }
 };
 

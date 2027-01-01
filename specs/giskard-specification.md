@@ -9,7 +9,11 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.119
+**Version:** 1.120
+
+> **Amendment — the folder picker starts inside `browse.roots` (1.120).** It used to start at `/`,
+> which narrowed roots refuse, leaving no folder to pick and so no way to create a project. The
+> server now lists the roots, and the picker starts from them and stays inside them. See the changelog (PK1).
 
 > **Amendment — Git status follows the workspace (1.119).** The Git status line refreshes when any
 > thread working in the workspace on screen may have changed it, not only the thread on screen, so a
@@ -462,6 +466,13 @@
 > the intended frontend for the foreseeable future; treat every Dioxus/WASM/`giskard-ui` reference
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
+
+**Changelog (1.119 → 1.120), the folder picker starts inside `browse.roots`:**
+- **PK1:** `GET /api/browse/roots` lists the roots that exist, canonical and each once, in the same
+  shape for none, one or several: choosing where to start from them is presentation, so it is the
+  picker's (§6.2). `GET /api/browse` lists the folder it is asked for and nothing else; its `path`
+  is now required, where leaving it out used to mean `/`. The picker drops an answer that arrives
+  after the user has moved on, so a folder they left never ends up as the new project's.
 
 **Changelog (1.118 → 1.119), Git status follows the workspace:**
 - **GW1:** The server sends `GitWorkspaceChanged { project_id, worktree_thread_id? }` to every
@@ -3697,6 +3708,11 @@ project's harness is not running yet, so there is no catalog to choose from (§8
   - a list of absolute paths; navigation is **confined** to those subtrees.
   - **unset ⇒ `["/"]`**, the full filesystem. An **empty** list allows nothing (FR4).
   - The same key bounds project creation (§12.1) and the files a thread's views open (§11.2).
+- **Where it starts (PK1):** the server lists the roots that exist (`GET /api/browse/roots`) the same
+  way however many there are; the rest is the picker's. It starts in the folder last browsed, as the
+  browser remembers it, when that still opens; else in the only root; else in a list of the roots.
+  It offers `..` only when the folder above is inside a root, or, from the top of one of several
+  roots, to go back to the list.
 - **Security hardening (mandatory even though single-user):** the server canonicalizes every
   requested path (resolve `.`/`..`/symlinks) and rejects any path escaping the allowed roots.
   Never trust a client-supplied path verbatim. Hidden files are listed but visually de-emphasized; the picker can filter to directories only when
