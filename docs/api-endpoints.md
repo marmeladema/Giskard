@@ -468,12 +468,19 @@ sub-agent, and the project's otherwise (§7.1) — so with isolation the answer 
 between threads of one project, and the same path names a different file in each. An unknown
 thread, or one belonging to another project, is a `404` rather than a silent answer.
 
+The workspace is where a relative path resolves; the files in reach are those inside it or inside one
+of `browse.roots` (`/` when unset, nothing when empty). Paths are canonicalized first, so `..` and
+symlinks do not escape, and only regular files count: a directory, FIFO or device is refused unopened. The three that
+read answer one `403` for a path that is missing, out of reach or not a regular file. `raw` and
+`image` stream the file, whatever its size.
+
 They use the workspace for two different things, which is worth keeping straight:
 
 - **`highlight`, `raw` and `image` read the file.** The workspace decides which bytes come back, so
   the wrong one is answered successfully with the wrong content.
 - **`linkify`, `command-output-links`, and `render` only test that a path exists.** None opens a file: `linkify` and `command-output-links` return
-  spans for the candidates that resolve inside the workspace and are files, and `render` is
+  spans for the candidates the read endpoints would open, with a path relative to the workspace
+  inside it and absolute elsewhere, and `render` is
   workspace-independent apart from running that same pass to decide which text becomes a
   `.path-link` button. The wrong workspace there costs a link, not content — a path rendered
   clickable that then fails to load, or a real file left as plain text.
@@ -481,7 +488,7 @@ They use the workspace for two different things, which is worth keeping straight
 That second group is why they belong on the same scope as the first. The existence check is a
 prediction about what the read endpoints will serve; resolve them against different workspaces and
 the UI renders links that break when clicked. A workspace path that cannot be canonicalized simply
-yields no links, so `render` still returns correct Markdown.
+yields no links for relative paths, so `render` still returns correct Markdown.
 
 `GET /api/projects/{id}/git/status` returns best-effort, read-only Git metadata for a workspace,
 parsed from `git status --porcelain=v2 -z`: the current branch (reported

@@ -12,7 +12,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::Utc;
-use futures::future::join_all;
+use futures::{StreamExt, future::join_all};
 use serde::Deserialize;
 use tracing::{debug, error, info, warn};
 
@@ -34,10 +34,12 @@ use giskard_persist::store::{
     ProjectConfig, ThreadFile, ThreadGitWorkspace, ThreadRecency, ThreadWorktree,
 };
 use giskard_proto::*;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command as TokioCommand;
 
 use crate::AppState;
 use crate::auth::{SESSION_COOKIE, auth_middleware, create_session_cookie};
+use crate::file_scope::{FileScope, within_browse_roots};
 use crate::thread_graph::{
     descendant_deletion_order, effective_thread_workspace_root as effective_workspace_root,
     graph_issue, inherited_git_workspace_owner, load_thread_graph, project_workspace_root,
@@ -455,8 +457,8 @@ async fn create_project(
     let id = ProjectId::new();
     let config = state.store.load_config().await?;
     // `browse.roots` must confine more than the folder picker: a project's directory becomes the
-    // agent's workspace and the boundary for the raw/highlight file endpoints, so an arbitrary
-    // `dir` in this API request would bypass the picker's confinement entirely.
+    // agent's workspace, which the file endpoints may always read, so an arbitrary `dir` in this
+    // API request would bypass the picker's confinement entirely.
     ensure_dir_within_browse_roots(&req.dir, &config.browse.roots)?;
     if let Some(ws_root) = &req.workspace_root {
         ensure_dir_within_browse_roots(ws_root, &config.browse.roots)?;
@@ -2326,13 +2328,9 @@ fn sort_browse_entries(entries: &mut [DirEntry]) {
     });
 }
 
-/// Enforce `browse.roots` on a project directory supplied via the API. With roots configured, the
-/// directory must exist and canonicalize (symlinks resolved) to a path inside one of them. With no
-/// roots configured the whole filesystem is allowed, matching the `browse` endpoint's contract.
+/// Enforce `browse.roots` on a project directory supplied via the API: it must exist and
+/// canonicalize (symlinks resolved) to a path inside one of them.
 fn ensure_dir_within_browse_roots(dir: &str, roots: &[String]) -> Result<(), ApiError> {
-    if roots.is_empty() {
-        return Ok(());
-    }
     let canonical = PathBuf::from(dir)
         .canonicalize()
         .map_err(|e| ApiError::BadRequest(format!("cannot canonicalize project dir: {e}")))?;
@@ -2342,19 +2340,6 @@ fn ensure_dir_within_browse_roots(dir: &str, roots: &[String]) -> Result<(), Api
         ));
     }
     Ok(())
-}
-
-/// True when `path` is inside one of the configured browse roots, or when no roots are configured
-/// (empty ⇒ the whole filesystem is browsable, spec Appendix C / `BrowseConfig`).
-fn within_browse_roots(path: &Path, roots: &[String]) -> bool {
-    if roots.is_empty() {
-        return true;
-    }
-    roots.iter().any(|root| {
-        let root = PathBuf::from(root);
-        let root_canonical = root.canonicalize().unwrap_or(root);
-        path.starts_with(&root_canonical)
-    })
 }
 
 /// Create a single directory under `parent` for the filesystem picker's "New folder" action. The
@@ -2390,7 +2375,7 @@ async fn browse_mkdir(
 /// Query parameters for the highlight endpoint.
 #[derive(Deserialize)]
 struct HighlightQuery {
-    /// Relative or absolute path to the file (confined to workspace root).
+    /// The file, absolute or relative to the thread's workspace (see [`FileScope`]).
     path: String,
     /// 1-based start line (inclusive) for pagination.
     start: Option<usize>,
@@ -2398,8 +2383,8 @@ struct HighlightQuery {
     end: Option<usize>,
 }
 
-/// The workspace a thread's file requests resolve against — read from by `highlight`, `raw` and
-/// `image`, and probed for existence by `linkify` and `render`.
+/// The workspace a thread's relative paths resolve against — for the file endpoints, through
+/// [`thread_file_scope`], and for where a plan is saved.
 ///
 /// Resolved per thread rather than per project because that is what these endpoints promise: the
 /// caller asks about a file *as this thread sees it*, and with isolation that is no longer the same
@@ -2426,19 +2411,45 @@ pub(crate) async fn thread_workspace(
     ))
 }
 
+/// What a thread's file requests may open: `highlight`, `raw` and `image` read it, and `linkify`,
+/// `command-output-links` and `render` link only to it.
+async fn thread_file_scope(
+    state: &AppState,
+    project_id: ProjectId,
+    thread_id: ThreadId,
+) -> Result<FileScope, ApiError> {
+    let workspace = thread_workspace(state, project_id, thread_id).await?;
+    let config = state.store.load_config().await?;
+    Ok(FileScope::new(&workspace, config.browse.roots))
+}
+
+/// The file a thread's read request names. One refusal covers a missing file, one out of reach and
+/// one that is not a regular file, so the answer does not tell what exists outside `browse.roots`.
+async fn readable_file(
+    state: &AppState,
+    project_id: ProjectId,
+    thread_id: ThreadId,
+    requested: &str,
+) -> Result<PathBuf, ApiError> {
+    thread_file_scope(state, project_id, thread_id)
+        .await?
+        .resolve(requested)
+        .ok_or_else(|| {
+            ApiError::Forbidden("no such file, or not one this thread's views may open".into())
+        })
+}
+
 /// `GET /api/projects/{id}/threads/{thread_id}/highlight` — syntax-highlighted file content (spec §11.2).
 ///
 /// Returns highlighted HTML, detected language, binary flag, total line count,
 /// and file size. The `start`/`end` query params enable line-range pagination
-/// for large files. Path is confined to the named thread's workspace root.
+/// for large files. [`FileScope`] decides which files open.
 async fn highlight_file(
     State(state): State<AppState>,
     AxumPath((project_id, thread_id)): AxumPath<(ProjectId, ThreadId)>,
     Query(q): Query<HighlightQuery>,
 ) -> Result<Json<HighlightResponse>, ApiError> {
-    let workspace_root = thread_workspace(&state, project_id, thread_id).await?;
-    let resolved = resolve_confined_path(&workspace_root, &q.path)
-        .ok_or(ApiError::Forbidden("path escapes workspace root".into()))?;
+    let resolved = readable_file(&state, project_id, thread_id, &q.path).await?;
 
     let result = state
         .highlighter
@@ -2458,25 +2469,22 @@ async fn highlight_file(
 /// Query parameters for the raw file download endpoint.
 #[derive(Deserialize)]
 struct RawQuery {
-    /// Relative or absolute path to the file (confined to workspace root).
+    /// The file, absolute or relative to the thread's workspace (see [`FileScope`]).
     path: String,
 }
 
 /// `GET /api/projects/{id}/threads/{thread_id}/raw` — download a raw file (spec §11.2).
 ///
-/// Returns the file contents as `application/octet-stream` with a
-/// `Content-Disposition: attachment` header. Path is confined to the
-/// project's workspace root.
+/// Streams the file contents as `application/octet-stream` with a
+/// `Content-Disposition: attachment` header. [`FileScope`] decides which files open.
 async fn download_file(
     State(state): State<AppState>,
     AxumPath((project_id, thread_id)): AxumPath<(ProjectId, ThreadId)>,
     Query(q): Query<RawQuery>,
 ) -> Result<axum::response::Response, ApiError> {
-    let workspace_root = thread_workspace(&state, project_id, thread_id).await?;
-    let resolved = resolve_confined_path(&workspace_root, &q.path)
-        .ok_or(ApiError::Forbidden("path escapes workspace root".into()))?;
+    let resolved = readable_file(&state, project_id, thread_id, &q.path).await?;
 
-    let bytes = tokio::fs::read(&resolved)
+    let (content_length, body) = stream_file(&resolved)
         .await
         .map_err(|e| ApiError::BadRequest(format!("cannot read file: {e}")))?;
 
@@ -2491,7 +2499,8 @@ async fn download_file(
             axum::http::header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{filename}\""),
         )],
-        bytes,
+        content_length,
+        body,
     )
         .into_response())
 }
@@ -2505,17 +2514,54 @@ async fn image_file(
     AxumPath((project_id, thread_id)): AxumPath<(ProjectId, ThreadId)>,
     Query(q): Query<RawQuery>,
 ) -> Result<axum::response::Response, ApiError> {
-    let workspace_root = thread_workspace(&state, project_id, thread_id).await?;
-    let resolved = resolve_confined_path(&workspace_root, &q.path)
-        .ok_or(ApiError::Forbidden("path escapes workspace root".into()))?;
+    let resolved = readable_file(&state, project_id, thread_id, &q.path).await?;
     let content_type = raster_image_content_type(&resolved)
         .ok_or(ApiError::BadRequest("unsupported image type".into()))?;
 
-    let bytes = tokio::fs::read(&resolved)
+    let (content_length, body) = stream_file(&resolved)
         .await
         .map_err(|e| ApiError::BadRequest(format!("cannot read image: {e}")))?;
 
-    Ok(([(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response())
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, content_type)],
+        content_length,
+        body,
+    )
+        .into_response())
+}
+
+/// A file as a response body, with its `Content-Length` when that is not simply the body's.
+///
+/// A file of up to one chunk is read first and sent whole, so the length is what was read and not
+/// what the file reports: `/sys` files report 4096 bytes and hold a few, `/proc` files report none.
+/// A larger one is sent as it is read, never held in memory, up to the length it reported, as a log
+/// may grow meanwhile; if it holds more than it reported already, it goes without a length.
+async fn stream_file(
+    path: &Path,
+) -> std::io::Result<(
+    Option<[(axum::http::HeaderName, axum::http::HeaderValue); 1]>,
+    axum::body::Body,
+)> {
+    const CHUNK_BYTES: u64 = 64 * 1024;
+
+    let mut file = tokio::fs::File::open(path).await?;
+    let reported = file.metadata().await?.len();
+    let mut head = Vec::new();
+    let read = (&mut file).take(CHUNK_BYTES).read_to_end(&mut head).await? as u64;
+    if read < CHUNK_BYTES {
+        return Ok((None, head.into()));
+    }
+
+    let length = Some(reported).filter(|reported| *reported >= read);
+    let rest = file.take(length.map_or(u64::MAX, |length| length - read));
+    let rest = futures::stream::try_unfold(rest, |mut rest| async move {
+        let mut chunk = Vec::with_capacity(CHUNK_BYTES as usize);
+        let read = rest.read_buf(&mut chunk).await?;
+        Ok::<_, std::io::Error>((read > 0).then_some((chunk, rest)))
+    });
+    let chunks = futures::stream::once(async { Ok(head) }).chain(rest);
+    let content_length = length.map(|length| [(axum::http::header::CONTENT_LENGTH, length.into())]);
+    Ok((content_length, axum::body::Body::from_stream(chunks)))
 }
 
 fn raster_image_content_type(path: &Path) -> Option<&'static str> {
@@ -2534,18 +2580,17 @@ fn raster_image_content_type(path: &Path) -> Option<&'static str> {
 /// `POST /api/projects/{id}/threads/{thread_id}/linkify` — detect file paths in agent text (spec §11.2).
 ///
 /// Scans the request body's `text` field for strings that look like file paths,
-/// resolves them against the project's workspace root, and returns byte-offset
-/// spans for each path that points to an existing file. The client uses these
+/// resolves them in the thread's [`FileScope`], and returns byte-offset spans for
+/// each one it may open. The client uses these
 /// spans to render clickable links in agent messages.
 async fn linkify(
     State(state): State<AppState>,
     AxumPath((project_id, thread_id)): AxumPath<(ProjectId, ThreadId)>,
     Json(req): Json<LinkifyRequest>,
 ) -> Result<Json<LinkifyResponse>, ApiError> {
-    let workspace_root = thread_workspace(&state, project_id, thread_id).await?;
-    let root_canonical = workspace_root.canonicalize().unwrap_or(workspace_root);
+    let scope = thread_file_scope(&state, project_id, thread_id).await?;
 
-    let spans = crate::linkify::linkify_text(&req.text, &root_canonical);
+    let spans = crate::linkify::linkify_text(&req.text, &scope);
     let links = spans
         .into_iter()
         .map(|s| LinkSpanResponse {
@@ -2562,7 +2607,7 @@ async fn linkify(
 /// `POST /api/projects/{id}/threads/{thread_id}/render` — render agent Markdown to sanitized HTML (spec §11.2).
 ///
 /// Agents emit GitHub-flavored Markdown; this returns safe HTML the client injects directly.
-/// Detected workspace paths are wrapped in `.path-link` buttons (the same affordance `/linkify`
+/// Detected file paths are wrapped in `.path-link` buttons (the same affordance `/linkify`
 /// feeds), so rendering and linkification are a single pass. See [`crate::markdown`] for the
 /// sanitization guarantees.
 async fn render_markdown(
@@ -2570,31 +2615,10 @@ async fn render_markdown(
     AxumPath((project_id, thread_id)): AxumPath<(ProjectId, ThreadId)>,
     Json(req): Json<RenderRequest>,
 ) -> Result<Json<RenderResponse>, ApiError> {
-    let workspace_root = thread_workspace(&state, project_id, thread_id).await?;
-    let root_canonical = workspace_root.canonicalize().unwrap_or(workspace_root);
+    let scope = thread_file_scope(&state, project_id, thread_id).await?;
 
-    let html = crate::markdown::render_markdown(&req.text, &root_canonical);
+    let html = crate::markdown::render_markdown(&req.text, &scope);
     Ok(Json(RenderResponse { html }))
-}
-
-/// Canonicalize a requested path and verify it stays within the workspace root.
-///
-/// Returns `None` if the path escapes the workspace root after symlink
-/// resolution. Used by the highlight, raw download, and linkify endpoints to
-/// prevent path traversal attacks.
-fn resolve_confined_path(workspace_root: &Path, requested: &str) -> Option<PathBuf> {
-    let root_canonical = workspace_root.canonicalize().ok()?;
-    let candidate = if Path::new(requested).is_absolute() {
-        PathBuf::from(requested)
-    } else {
-        root_canonical.join(requested)
-    };
-    let canonical = candidate.canonicalize().ok()?;
-    if canonical.starts_with(&root_canonical) {
-        Some(canonical)
-    } else {
-        None
-    }
 }
 
 async fn git_status(
@@ -4341,13 +4365,11 @@ async fn command_output_links(
             .into_response());
     }
 
-    let workspace_root = thread_workspace(&state, project_id, thread_id).await?;
-    let root_canonical = workspace_root.canonicalize().unwrap_or(workspace_root);
+    let scope = thread_file_scope(&state, project_id, thread_id).await?;
     let output_text = output.output;
-    let linkification = tokio::task::spawn_blocking(move || {
-        crate::linkify::linkify_text(&output_text, &root_canonical)
-    })
-    .await;
+    let linkification =
+        tokio::task::spawn_blocking(move || crate::linkify::linkify_text(&output_text, &scope))
+            .await;
     let links = linkification
         .map_err(|error| {
             error!(

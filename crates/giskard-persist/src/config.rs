@@ -566,11 +566,20 @@ impl Default for AuthConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowseConfig {
-    /// Empty/unset ⇒ entire filesystem browsable.
+    /// The directories in reach of the folder picker, project creation and, beside a thread's own
+    /// workspace, its file views. Unset ⇒ `/`, the whole filesystem; empty ⇒ none.
     pub roots: Vec<String>,
+}
+
+impl Default for BrowseConfig {
+    fn default() -> Self {
+        Self {
+            roots: vec!["/".into()],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -952,7 +961,7 @@ model_listing = true
     }
 
     #[test]
-    fn missing_browse_table_defaults_to_unrestricted_roots() {
+    fn unset_browse_roots_are_the_whole_filesystem() {
         let config: Config = toml::from_str(
             r#"
 [server]
@@ -963,12 +972,14 @@ password_hash = "hash"
 "#,
         )
         .unwrap();
+        assert_eq!(config.browse.roots, vec!["/"]);
 
-        assert!(config.browse.roots.is_empty());
+        let config: Config = toml::from_str("[browse]\n").unwrap();
+        assert_eq!(config.browse.roots, vec!["/"]);
     }
 
     #[test]
-    fn empty_browse_roots_is_unrestricted_roots() {
+    fn empty_browse_roots_stay_empty() {
         let config: Config = toml::from_str(
             r#"
 [browse]

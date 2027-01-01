@@ -217,6 +217,22 @@ async fn warn_about_unmigrated_threads(store: &giskard_persist::PersistStore) {
     }
 }
 
+/// Name each `browse.roots` entry that does not resolve, such as a misspelt one: it allows nothing,
+/// and the refusals that follow do not say why. It is not an error, since the directory may appear
+/// later (a mount, say) and works from then on.
+fn warn_about_unresolved_browse_roots(roots: &[String]) {
+    for root in roots {
+        if let Err(error) = std::fs::canonicalize(root) {
+            warn!(
+                root = ?root,
+                %error,
+                action = "check_browse_roots",
+                "a [browse] roots entry cannot be resolved and allows nothing until it can"
+            );
+        }
+    }
+}
+
 /// Take the data-directory lock, or refuse to start.
 ///
 /// Two servers on one data directory would interleave writes that each believes are serialized by
@@ -463,6 +479,7 @@ async fn run(
     // Before any request can start a deletion: the sweep assumes none is in flight.
     giskard_server::thread_deletion::sweep_abandoned_deletions(&startup.store).await;
     warn_about_unmigrated_threads(&startup.store).await;
+    warn_about_unresolved_browse_roots(&startup.config.browse.roots);
     let mut state = AppState::new_with_config(
         startup.store,
         factory,

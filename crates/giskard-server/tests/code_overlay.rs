@@ -19,7 +19,19 @@ struct Fixture {
 
 /// The endpoints under test name a thread in their path, so the fixture persists one.
 async fn start_server() -> Fixture {
-    let server = TestServer::spawn(factory::failing(HarnessError::Spawn("dummy".into()))).await;
+    start_server_with("").await
+}
+
+/// A server whose `browse.roots` are `roots`, which the project's directory is not inside.
+async fn start_server_confined_to(roots: &[&std::path::Path]) -> Fixture {
+    start_server_with(&format!("[browse]\nroots = {roots:?}\n")).await
+}
+
+async fn start_server_with(extra_config: &str) -> Fixture {
+    let server = TestServer::builder(factory::failing(HarnessError::Spawn("dummy".into())))
+        .config(extra_config)
+        .start()
+        .await;
     let project = server.create_project("viz-test").await;
     let pid = project.id;
 
@@ -674,14 +686,15 @@ async fn command_output_links_rejects_unreadable_items_and_uses_thread_workspace
 
 #[cfg(unix)]
 #[tokio::test]
-async fn linkify_endpoint_rejects_symlink_escape() {
+async fn linkify_endpoint_rejects_symlink_out_of_browse_roots() {
     let outside = tempfile::TempDir::new().unwrap();
     let outside_file = outside.path().join("outside.rs");
     tokio::fs::write(&outside_file, "pub fn outside() {}\n")
         .await
         .unwrap();
 
-    let fixture = start_server().await;
+    let roots = tempfile::TempDir::new().unwrap();
+    let fixture = start_server_confined_to(&[roots.path()]).await;
     let pid = fixture.pid;
     let tid = fixture.tid;
     let cookie = fixture.server.cookie.clone();
@@ -707,26 +720,192 @@ async fn linkify_endpoint_rejects_symlink_escape() {
     );
 }
 
-#[tokio::test]
-async fn highlight_rejects_path_escape() {
-    let fixture = start_server().await;
-    let pid = fixture.pid;
-    let tid = fixture.tid;
-    let cookie = fixture.server.cookie.clone();
-    let port = fixture.server.addr.port();
-    let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
+/// Files one thread asks for by absolute path: in its workspace, in `allowed` and in `outside`.
+struct OutsideFiles {
+    allowed: tempfile::TempDir,
+    outside: tempfile::TempDir,
+}
 
-    let resp = client
-        .get(format!(
-            "{base}/api/projects/{pid}/threads/{tid}/highlight?path=../../etc/passwd"
-        ))
-        .header("cookie", &cookie)
+impl OutsideFiles {
+    fn new() -> Self {
+        let dir = || {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::write(dir.path().join("note.md"), "a note").unwrap();
+            std::fs::write(dir.path().join("image.png"), fixtures::TINY_PNG).unwrap();
+            dir
+        };
+        Self {
+            allowed: dir(),
+            outside: dir(),
+        }
+    }
+}
+
+fn canonical(dir: &tempfile::TempDir, file: &str) -> String {
+    let path = dir.path().canonicalize().unwrap().join(file);
+    path.to_str().unwrap().to_string()
+}
+
+/// Statuses of `highlight`, `raw` and `image` for `dir`'s files, then whether `linkify` and
+/// `render` link to its note, each by absolute path.
+async fn reach(fixture: &Fixture, dir: &tempfile::TempDir) -> ([u16; 3], bool, bool) {
+    let note = canonical(dir, "note.md");
+    let image = canonical(dir, "image.png");
+    let mut statuses = [0; 3];
+    for (status, (endpoint, path)) in
+        statuses
+            .iter_mut()
+            .zip([("highlight", &note), ("raw", &note), ("image", &image)])
+    {
+        *status = get_file(fixture, endpoint, path).await.status().as_u16();
+    }
+    let post = |endpoint: &str| {
+        fixture
+            .server
+            .client
+            .post(thread_url(fixture, endpoint))
+            .header("cookie", &fixture.server.cookie)
+            .json(&serde_json::json!({ "text": format!("wrote {note}:3.") }))
+            .send()
+    };
+    let links: serde_json::Value = post("linkify").await.unwrap().json().await.unwrap();
+    let linked = links["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|link| link["path"] == note.as_str() && link["line"] == 3);
+    let html: serde_json::Value = post("render").await.unwrap().json().await.unwrap();
+    let rendered = html["html"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("data-path=\"{note}\""));
+    (statuses, linked, rendered)
+}
+
+fn thread_url(fixture: &Fixture, endpoint: &str) -> String {
+    let Fixture { pid, tid, .. } = fixture;
+    format!(
+        "{}/api/projects/{pid}/threads/{tid}/{endpoint}",
+        fixture.server.base
+    )
+}
+
+async fn get_file(fixture: &Fixture, endpoint: &str, path: &str) -> reqwest::Response {
+    fixture
+        .server
+        .client
+        .get(format!("{}?path={path}", thread_url(fixture, endpoint)))
+        .header("cookie", &fixture.server.cookie)
         .send()
         .await
-        .unwrap();
+        .unwrap()
+}
 
-    assert_eq!(resp.status(), 403);
+#[tokio::test]
+async fn by_default_files_outside_the_workspace_open_and_link() {
+    let files = OutsideFiles::new();
+    let fixture = start_server().await;
+
+    assert_eq!(
+        reach(&fixture, &files.outside).await,
+        ([200, 200, 200], true, true)
+    );
+    let raw = get_file(&fixture, "raw", &canonical(&files.outside, "note.md")).await;
+    assert_eq!(raw.text().await.unwrap(), "a note");
+}
+
+#[tokio::test]
+async fn only_the_workspace_and_the_browse_roots_open() {
+    let files = OutsideFiles::new();
+    let fixture = start_server_confined_to(&[files.allowed.path()]).await;
+
+    assert_eq!(
+        reach(&fixture, &files.allowed).await,
+        ([200, 200, 200], true, true)
+    );
+    assert_eq!(
+        reach(&fixture, &files.outside).await,
+        ([403, 403, 403], false, false)
+    );
+    assert_eq!(get_file(&fixture, "raw", "main.rs").await.status(), 200);
+    assert_eq!(
+        get_file(&fixture, "highlight", "../../etc/passwd")
+            .await
+            .status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn empty_browse_roots_leave_the_workspace_alone() {
+    let files = OutsideFiles::new();
+    let fixture = start_server_confined_to(&[]).await;
+
+    assert_eq!(
+        reach(&fixture, &files.outside).await,
+        ([403, 403, 403], false, false)
+    );
+    assert_eq!(get_file(&fixture, "raw", "main.rs").await.status(), 200);
+}
+
+/// Opening a FIFO blocks until something writes to it, so a request for one must be refused
+/// without opening it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fifo_is_refused_rather_than_opened() {
+    let fixture = start_server().await;
+    for name in ["pipe.txt", "pipe.png"] {
+        let status = std::process::Command::new("mkfifo")
+            .arg(fixture.project.dir.path().join(name))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    for (endpoint, path) in [
+        ("highlight", "pipe.txt"),
+        ("raw", "pipe.txt"),
+        ("image", "pipe.png"),
+    ] {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            get_file(&fixture, endpoint, path),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{endpoint} opened the FIFO"));
+        assert_eq!(response.status(), 403, "{endpoint}");
+    }
+}
+
+#[tokio::test]
+async fn a_download_is_whole_and_announces_its_length() {
+    let fixture = start_server().await;
+    let content: Vec<u8> = (0..300_000u32).flat_map(u32::to_le_bytes).collect();
+    std::fs::write(fixture.project.dir.path().join("big.bin"), &content).unwrap();
+    std::fs::write(fixture.project.dir.path().join("empty.bin"), "").unwrap();
+
+    let big = get_file(&fixture, "raw", "big.bin").await;
+    assert_eq!(big.content_length(), Some(content.len() as u64));
+    assert!(big.bytes().await.unwrap() == content, "content differs");
+
+    let empty = get_file(&fixture, "raw", "empty.bin").await;
+    assert_eq!(empty.status(), 200);
+    assert!(empty.bytes().await.unwrap().is_empty());
+}
+
+/// `/proc` files report no size and `/sys` files a whole page, whatever they hold.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_download_is_whole_when_the_file_reports_a_wrong_size() {
+    let fixture = start_server().await;
+    for path in ["/proc/version", "/sys/devices/system/cpu/online"] {
+        let content = std::fs::read(path).unwrap();
+        assert_ne!(std::fs::metadata(path).unwrap().len(), content.len() as u64);
+
+        let response = get_file(&fixture, "raw", path).await;
+        assert_eq!(response.content_length(), Some(content.len() as u64));
+        assert_eq!(response.bytes().await.unwrap(), content, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -899,14 +1078,15 @@ async fn code_overlay_endpoints_return_not_found_for_missing_project() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn highlight_and_raw_reject_symlink_escape() {
+async fn highlight_and_raw_reject_symlink_out_of_browse_roots() {
     let outside = tempfile::TempDir::new().unwrap();
     let outside_file = outside.path().join("outside.rs");
     tokio::fs::write(&outside_file, "pub fn outside() {}\n")
         .await
         .unwrap();
 
-    let fixture = start_server().await;
+    let roots = tempfile::TempDir::new().unwrap();
+    let fixture = start_server_confined_to(&[roots.path()]).await;
     let pid = fixture.pid;
     let tid = fixture.tid;
     let cookie = fixture.server.cookie.clone();
@@ -928,7 +1108,7 @@ async fn highlight_and_raw_reject_symlink_escape() {
         assert_eq!(
             resp.status(),
             403,
-            "{endpoint} must reject symlinks that resolve outside the workspace"
+            "{endpoint} must reject symlinks that leave the workspace and `browse.roots`"
         );
     }
 }

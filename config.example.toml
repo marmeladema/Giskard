@@ -55,11 +55,14 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$REPLACE_ME"
 session_days = 30
 
 [browse]
-# Filesystem scope for the picker AND for project creation. Empty ⇒ the whole filesystem is
-# reachable by an authenticated client. Set to a list of absolute paths to confine both (with
-# `..`/symlink escapes rejected) to those subtrees — strongly recommended on any instance
-# reachable beyond localhost (see README §Security).
-roots = []
+# Filesystem scope for the picker, project creation AND the files a thread's views can open or
+# link to: a list of absolute paths, each reachable with everything below it (`..`/symlink escapes
+# are rejected). "/", also the default when unset, is the whole filesystem; narrow it on any
+# instance reachable beyond localhost (see README §Security). A thread's own workspace is always
+# readable; anything else you want to open, such as the folder your agent keeps its memory in, must
+# be listed. An empty list allows nothing: no browsing, no new project, no file outside a workspace.
+# An entry that does not resolve allows nothing either, and is named in a warning at startup.
+roots = ["/"]
 # e.g. roots = ["/home/you/dev"]
 
 [plan]
