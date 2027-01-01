@@ -235,6 +235,27 @@ impl Hub {
         });
     }
 
+    /// Tell every connected client that a workspace's Git status may have changed (spec GW1).
+    pub async fn publish_git_workspace_changed(
+        &self,
+        project_id: ProjectId,
+        worktree_thread_id: Option<ThreadId>,
+    ) {
+        let mut clients = self.clients.lock().await;
+        clients.retain(|client_id, delivery| {
+            let retained = delivery.publish_git_workspace_changed(project_id, worktree_thread_id);
+            if !retained {
+                warn!(
+                    %project_id,
+                    %client_id,
+                    action = "publish_git_workspace_changed",
+                    "client outbound queue closed; removing global client"
+                );
+            }
+            retained
+        });
+    }
+
     /// Publish a thread deletion's latest count to every connected client, latest-wins per root.
     pub async fn publish_thread_deletion_progress(&self, progress: ThreadDeletionProgress) {
         let mut clients = self.clients.lock().await;
@@ -410,6 +431,7 @@ fn server_message_kind(msg: &ServerMessage) -> &'static str {
         ServerMessage::BootstrapComplete { .. } => "bootstrap_complete",
         ServerMessage::SteerPending { .. } => "steer_pending",
         ServerMessage::ThreadCatalogChanged => "thread_catalog_changed",
+        ServerMessage::GitWorkspaceChanged { .. } => "git_workspace_changed",
         ServerMessage::ThreadDeletionProgress(_) => "thread_deletion_progress",
         ServerMessage::HistoryDelta { .. } => "history_delta",
         ServerMessage::LiveTurnSnapshot(_) => "live_turn_snapshot",

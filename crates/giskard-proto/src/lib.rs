@@ -422,6 +422,16 @@ pub enum ServerMessage {
     /// The browser refetches the authoritative project list; repeated invalidations coalesce
     /// client-side.
     ThreadCatalogChanged,
+    /// A thread did something that may have changed the files or commits of the workspace it works
+    /// in (spec GW1). Sent to every connected client, because the thread is often not the one on
+    /// screen: a sub-agent works in its parent's workspace. It carries no status; a browser showing
+    /// that workspace refetches `GET .../git/status`.
+    GitWorkspaceChanged {
+        project_id: ProjectId,
+        /// The thread whose worktree it is, or absent for the project's checkout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_thread_id: Option<ThreadId>,
+    },
     /// Latest-wins progress of a background thread deletion, keyed by its root thread. Sent to
     /// every connected client; a slow socket sees only the most recent count.
     ThreadDeletionProgress(ThreadDeletionProgress),
@@ -627,6 +637,10 @@ pub struct GitCommitFilesResponse {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GitStatusResponse {
+    /// The workspace this describes, named as [`ServerMessage::GitWorkspaceChanged`] names it: the
+    /// thread whose worktree it is, or absent for the project's checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_thread_id: Option<ThreadId>,
     pub is_repository: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -1528,6 +1542,27 @@ mod tests {
             serde_json::from_str::<ServerMessage>(&json).unwrap(),
             ServerMessage::ThreadCatalogChanged
         ));
+    }
+
+    #[test]
+    fn a_git_workspace_change_names_the_worktrees_owner_or_nothing_for_the_checkout() {
+        let project_id = ProjectId::new();
+        let owner = ThreadId::new();
+        let checkout = serde_json::to_value(ServerMessage::GitWorkspaceChanged {
+            project_id,
+            worktree_thread_id: None,
+        })
+        .unwrap();
+        assert_eq!(
+            checkout,
+            serde_json::json!({ "type": "git_workspace_changed", "project_id": project_id })
+        );
+        let worktree = serde_json::to_value(ServerMessage::GitWorkspaceChanged {
+            project_id,
+            worktree_thread_id: Some(owner),
+        })
+        .unwrap();
+        assert_eq!(worktree["worktree_thread_id"], owner.to_string());
     }
 
     #[test]

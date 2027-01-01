@@ -63,6 +63,15 @@ const SCRIPTED_SUBAGENT_PROMPT: &str = "Review the linked child task.";
 const SCRIPTED_SUBAGENT_REPLY: &str = "Child replay output";
 const SCRIPTED_SUBAGENT_PREFIX: &str = "scripted-subagent|";
 const SCRIPTED_NESTED_SUBAGENT_PREFIX: &str = "scripted-nested-subagent|";
+/// Prompt that spawns a linked child which edits a file in its workspace with a shell command and
+/// then keeps its turn open for a while, so browser tests can watch the parent's Git line follow
+/// work the parent's own events say nothing about.
+const SCRIPTED_EDITING_SUBAGENT_TRIGGER: &str = "Spawn a sub-agent that edits a file.";
+const SCRIPTED_EDITING_SUBAGENT_PREFIX: &str = "scripted-editing-subagent|";
+const SCRIPTED_EDITING_SUBAGENT_FILE: &str = "child-edit.txt";
+/// Long enough for the refresh the parent's own turn end causes to be over before the edit.
+const SCRIPTED_EDITING_SUBAGENT_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+const SCRIPTED_EDITING_SUBAGENT_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
 /// Prompt that spawns a linked child which raises an approval and then holds its turn open. The
 /// parent turn completes normally, so browser tests can observe a blocked sub-agent while sitting on
 /// the parent thread — the case where the child has no sidebar row of its own.
@@ -257,6 +266,7 @@ impl ScriptedHarness {
             SCRIPTED_SUBAGENT_PREFIX,
             SCRIPTED_NESTED_SUBAGENT_PREFIX,
             SCRIPTED_APPROVAL_SUBAGENT_PREFIX,
+            SCRIPTED_EDITING_SUBAGENT_PREFIX,
         ]
         .into_iter()
         .find_map(|prefix| native_thread_id.strip_prefix(prefix))
@@ -268,6 +278,7 @@ impl ScriptedHarness {
         &self,
         thread: ThreadId,
         harness_thread_id: &str,
+        workspace_root: &Path,
     ) -> (Option<String>, bool) {
         let new_sender = Arc::new(EventLog::new());
         let mut threads = self.threads.lock().await;
@@ -285,6 +296,8 @@ impl ScriptedHarness {
         if is_new && let Some(parent_id) = parent.clone() {
             if harness_thread_id.starts_with(SCRIPTED_NESTED_SUBAGENT_PREFIX) {
                 Self::spawn_nested_subagent_turn(sender, thread, harness_thread_id.to_owned());
+            } else if harness_thread_id.starts_with(SCRIPTED_EDITING_SUBAGENT_PREFIX) {
+                Self::spawn_editing_subagent_turn(sender, thread, workspace_root.to_owned());
             } else if blocks_on_approval {
                 Self::spawn_approval_subagent_turn(sender, thread, self.active_approvals.clone());
             } else {
@@ -332,6 +345,60 @@ impl ScriptedHarness {
                     reason: Some("The sub-agent wants to remove its build directory.".into()),
                     metadata: vec![],
                     available: vec![ApprovalDecision::Accept, ApprovalDecision::Decline],
+                },
+            });
+        });
+    }
+
+    /// Drive a child turn that changes the workspace with a shell command, which leaves no
+    /// file-change item, and ends only well after the command did.
+    fn spawn_editing_subagent_turn(
+        sender: Arc<EventLog>,
+        thread_id: ThreadId,
+        workspace_root: PathBuf,
+    ) {
+        tokio::spawn(async move {
+            tokio::time::sleep(SCRIPTED_EDITING_SUBAGENT_DELAY).await;
+            let turn = TurnId::new();
+            let _ = sender.append(AgentEvent::TurnStarted {
+                thread: thread_id,
+                turn,
+            });
+            let written = tokio::fs::write(
+                workspace_root.join(SCRIPTED_EDITING_SUBAGENT_FILE),
+                "written by the sub-agent\n",
+            )
+            .await;
+            let _ = sender.append(AgentEvent::ItemCompleted {
+                thread: thread_id,
+                turn,
+                item: Item {
+                    id: ItemId::new(),
+                    harness_item_id: format!("scripted_child_edit_{turn}"),
+                    payload: ItemPayload::CommandExecution {
+                        description: None,
+                        command: format!("touch {SCRIPTED_EDITING_SUBAGENT_FILE}"),
+                        cwd: workspace_root,
+                        output: String::new(),
+                        output_truncated: false,
+                        output_original_bytes: None,
+                        output_original_lines: None,
+                        exit_code: Some(i32::from(written.is_err())),
+                        status: Some("completed".into()),
+                        process_id: None,
+                        duration_ms: None,
+                    },
+                    created_at: chrono::Utc::now(),
+                },
+            });
+            tokio::time::sleep(SCRIPTED_EDITING_SUBAGENT_HOLD).await;
+            let _ = sender.append(AgentEvent::TurnCompleted {
+                thread: thread_id,
+                turn,
+                usage: TokenUsage::new(40, 12),
+                status: TurnStatus {
+                    kind: TurnStatusKind::Completed,
+                    message: None,
                 },
             });
         });
@@ -507,8 +574,9 @@ impl AgentHarness for ScriptedHarness {
             Self::claim_binding(&mut bindings, harness_thread_id.clone(), thread)?;
         }
 
-        let (parent_harness_thread_id, blocks_on_approval) =
-            self.attach_thread(thread, &harness_thread_id).await;
+        let (parent_harness_thread_id, blocks_on_approval) = self
+            .attach_thread(thread, &harness_thread_id, &opts.workspace_root)
+            .await;
 
         Ok(ThreadHandle {
             resumed_model: Some(opts.initial_model.clone()),
@@ -544,8 +612,9 @@ impl AgentHarness for ScriptedHarness {
             }
         };
 
-        let (parent_harness_thread_id, blocks_on_approval) =
-            self.attach_thread(thread, &harness_thread_id).await;
+        let (parent_harness_thread_id, blocks_on_approval) = self
+            .attach_thread(thread, &harness_thread_id, &workspace_root)
+            .await;
 
         Ok(ThreadHandle {
             agent_name: parent_harness_thread_id.as_ref().map(|_| {
@@ -588,6 +657,10 @@ impl AgentHarness for ScriptedHarness {
             }
             Some(SCRIPTED_NESTED_SUBAGENT_TRIGGER) => Some(format!(
                 "{SCRIPTED_NESTED_SUBAGENT_PREFIX}{}|{turn}",
+                thread.harness_thread_id
+            )),
+            Some(SCRIPTED_EDITING_SUBAGENT_TRIGGER) => Some(format!(
+                "{SCRIPTED_EDITING_SUBAGENT_PREFIX}{}|{turn}",
                 thread.harness_thread_id
             )),
             Some(SCRIPTED_SUBAGENT_APPROVAL_TRIGGER) => Some(format!(

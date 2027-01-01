@@ -510,6 +510,13 @@ project's workspace: answering from a different tree under the name of the one t
 the confusion isolation exists to prevent, and it would also let one project's endpoints read
 through another's workspace.
 
+The response names the workspace it read: `worktree_thread_id` is the thread that owns the worktree,
+which for a sub-agent is its parent, and is absent for the project's checkout. The server sends
+`GitWorkspaceChanged` with the same `project_id` and `worktree_thread_id` to every connected browser
+when a file change, a shell command or a turn finishes in any thread working there; a browser showing
+that workspace refetches this endpoint, at most about once every 1.2 seconds. The status itself is
+neither pushed nor cached: every request runs Git. Changes made outside Giskard announce nothing.
+
 An untracked directory is reported as a single entry with a trailing slash rather than one entry
 per file beneath it, matching what `git status` reports to a person.
 

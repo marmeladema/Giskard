@@ -2012,6 +2012,7 @@ async fn wait_for_thread_activity(
                     | ServerMessage::InputAssigned { .. }
                     | ServerMessage::ThreadMetadataResult { .. }
                     | ServerMessage::ThreadCatalogChanged
+                    | ServerMessage::GitWorkspaceChanged { .. }
                     | ServerMessage::ThreadDeletionProgress(_)
                     | ServerMessage::Error { .. }
                     | ServerMessage::Pong => {}
@@ -2913,6 +2914,7 @@ async fn inactive_thread_progress_sends_activity_without_full_event_subscription
                     // A direct reply to this socket's own send, whichever thread it named.
                     ServerMessage::InputAssigned { .. } => {}
                     ServerMessage::ThreadCatalogChanged
+                    | ServerMessage::GitWorkspaceChanged { .. }
                     | ServerMessage::ThreadDeletionProgress(_)
                     | ServerMessage::ThreadMetadataResult { .. }
                     | ServerMessage::Error { .. }

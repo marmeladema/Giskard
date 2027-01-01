@@ -255,6 +255,20 @@ fn is_terminal_command_completion(event: &AgentEvent) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the event may have changed the files or commits of the thread's workspace (spec GW1): a
+/// finished file change, a finished command, whatever it ran and however it ended, or the end of a
+/// turn, which covers what the agent did by other means.
+fn may_change_workspace(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::TurnCompleted { .. } => true,
+        AgentEvent::ItemCompleted { item, .. } => {
+            matches!(item.payload, ItemPayload::FileChange { .. })
+                || is_terminal_command_completion(event)
+        }
+        _ => false,
+    }
+}
+
 /// A steer's outcome row (spec SO1): a `UserMessage` carrying the input id of input Giskard sent,
 /// delivered or failed.
 fn is_steer_outcome_row(event: &AgentEvent) -> bool {
@@ -1440,6 +1454,8 @@ impl ThreadEventForwarder {
                 elapsed_ms = self.forwarder_started.elapsed().as_millis(),
                 "persisting incomplete turn after event stream ended"
             );
+            // This completion is made here, so it never passes through `handle_event`.
+            self.publish_git_workspace_changed().await;
             let completion_event = AgentEvent::TurnCompleted {
                 thread: thread_id,
                 turn: incomplete_turn,
@@ -1489,13 +1505,61 @@ impl ThreadEventForwarder {
 
     async fn handle_event(&mut self, event: AgentEvent) -> ForwarderControl {
         let disposition = classify(self.thread_id(), &self.turn, &self.seen_turn_ids, &event);
-        if !matches!(
+        let foreign = matches!(
             disposition,
             EventDisposition::Drop(DropReason::ForeignThread { .. })
-        ) {
+        );
+        if !foreign {
             self.turn.remember(&event);
         }
-        self.apply(event, disposition).await
+        // Whatever becomes of the event itself: a file change that arrives after its turn was
+        // saved is ignored, but the file did change.
+        let workspace_changed = !foreign && may_change_workspace(&event);
+        let control = self.apply(event, disposition).await;
+        if workspace_changed {
+            self.publish_git_workspace_changed().await;
+        }
+        control
+    }
+
+    /// Tell every browser that the workspace this thread works in may have changed (spec GW1).
+    ///
+    /// The workspace is resolved each time rather than kept: a sub-agent's parent, whose worktree
+    /// it inherits, can be recorded after its forwarder started. `&mut self` only so the future
+    /// stays `Send`: the forwarder is not `Sync`.
+    async fn publish_git_workspace_changed(&mut self) {
+        let thread_id = self.thread_id();
+        let project_id = self.binding.project_id;
+        let store = self.services.store.clone();
+        let owner = match store.load_thread(project_id, thread_id).await {
+            Ok(Some(thread)) => inherited_git_workspace_owner(&store, project_id, &thread).await,
+            // Deleted under its forwarder: nobody is looking at it any more.
+            Ok(None) => return,
+            Err(error) => Err(error),
+        };
+        match owner {
+            Ok(owner) => {
+                let worktree_thread_id = owner.map(|(owner, _)| owner);
+                debug!(
+                    %project_id,
+                    %thread_id,
+                    worktree_thread_id = display_opt(worktree_thread_id),
+                    action = "publish_git_workspace_changed",
+                    "announcing that the thread's workspace may have changed"
+                );
+                self.services
+                    .hub
+                    .publish_git_workspace_changed(project_id, worktree_thread_id)
+                    .await;
+            }
+            Err(error) => warn!(
+                %project_id,
+                %thread_id,
+                action = "publish_git_workspace_changed",
+                %error,
+                "could not resolve the thread's workspace; its Git status is not refreshed"
+            ),
+        }
     }
 
     async fn apply(

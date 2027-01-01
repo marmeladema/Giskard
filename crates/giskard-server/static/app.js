@@ -228,7 +228,7 @@ let state = {
   diffOverlayText:null, diffSelectionToken:0,
   gitStatus:null, gitLoading:false, gitError:null, gitRequestSeq:0,
   draftGitStrategy:"shared",
-  gitExpanded:false, gitRepoByWorkspace:new Map(), gitResizeTimer:null, gitBodyHtml:null, gitDiffPending:false, gitRefreshTimer:null,
+  gitExpanded:false, gitRepoByWorkspace:new Map(), gitResizeTimer:null, gitBodyHtml:null, gitDiffPending:false, gitRefreshTimer:null, gitRefreshQueued:false,
   // Which commit rows are open, and the files behind the ones that have been read. Both live in
   // state rather than in the DOM because the body is re-rendered from a string on every refresh:
   // markup alone would lose an open row on the next poll.
@@ -4167,6 +4167,9 @@ async function connectWs(opts) {
     markWsForegroundRecovered(ws);
     recordReconnectDiagnostic(ws, "ws_socket_open", { ready_state:wsReadyStateLabel(ws) });
     refreshKnownThreadLists();
+    // Workspace changes announced before this socket opened are not repeated. That holds for a first
+    // connection too: opening the thread read the status before the socket could hear of changes.
+    scheduleGitRefresh();
     // Incremental resync: if we already have persisted history rendered, ask only for the turns
     // after our newest one (`since`). The server replies with a HistoryDelta and we keep the
     // immutable completed-turn DOM. If a live snapshot follows, the stale live DOM stays visible
@@ -4779,6 +4782,10 @@ function handleServer(msg, ws) {
   }
   if (msg && msg.type === "thread_catalog_changed") {
     refreshKnownThreadLists();
+    return;
+  }
+  if (msg && msg.type === "git_workspace_changed") {
+    handleGitWorkspaceChanged(msg);
     return;
   }
   if (msg && msg.type === "thread_deletion_progress") {
@@ -6262,8 +6269,6 @@ function handleEvent(ev) {
       if (!finalizeStreamedItem(ev.item, ev.turn) && !addLateItemToItsTurn(ev.item, ev.turn)) {
         addItem(ev.item, ev.turn);
       }
-      // Only the live path: replaying history must not poll git for changes long since made.
-      if (ev.item && ((ev.item.payload || ev.item).kind) === "file_change") scheduleGitRefresh();
       break;
     case "turn_usage_updated":
       // Only the turn being rendered may move the gauge. A late or replayed update for another
@@ -6291,8 +6296,6 @@ function handleEvent(ev) {
       setTurnActive(false);
       clearCompletedRequestState();
       breakTaskGroup();
-      // Shell edits leave no file-change item, so the end of the turn is the catch-all.
-      scheduleGitRefresh();
       break;
     case "approval_requested":
       handleIncomingApprovalRequest(ev.request, ev.thread || state.threadId, {
@@ -8384,8 +8387,14 @@ const GIT_BRANCH_MIN_CHARS = 10;
 /* Directory length in a file row past which leading path segments are dropped. */
 const GIT_PATH_DIR_MAX = 34;
 
-function resetGitState() {
+function cancelGitRefresh() {
   clearTimeout(state.gitRefreshTimer);
+  state.gitRefreshTimer = null;
+  state.gitRefreshQueued = false;
+}
+
+function resetGitState() {
+  cancelGitRefresh();
   state.gitStatus = null;
   state.gitBodyHtml = null;
   state.gitLoading = false;
@@ -8931,6 +8940,7 @@ async function loadGitStatus(pid) {
   pid = pid || state.projectId;
   if (!pid) return;
   const requestSeq = ++state.gitRequestSeq;
+  cancelGitRefresh();   // this read covers every change announced so far
   state.gitLoading = true;
   state.gitError = null;
   renderGitLine();
@@ -8952,23 +8962,42 @@ async function loadGitStatus(pid) {
       // The draft's worktree field reads this status twice over: whether the project is a
       // repository at all, and how much uncommitted work would stay behind.
       renderGitStrategyControl();
+      // The tree changed while it was being read, so this answer may predate the change.
+      if (state.gitRefreshQueued) {
+        state.gitRefreshQueued = false;
+        scheduleGitRefresh();
+      }
     }
   }
 }
 
-/* The working tree moves while the agent works, so the line follows it rather than showing what
-   was true when the thread was opened. A completed turn always schedules a refresh; a file-change
-   item schedules one too, so the counts move during the turn instead of only at the end. Both are
-   coalesced, so a turn touching twenty files still costs one request, and nothing is scheduled for
-   a project whose workspace is not a repository. */
-const GIT_REFRESH_DEBOUNCE_MS = 1200;
+/* The working tree moves while agents work, so the line follows it rather than showing what was
+   true when the thread was opened. The server announces a workspace that may have changed, whichever
+   thread changed it (spec GW1): a sub-agent works in its parent's workspace, and threads without a
+   worktree share the project's checkout, so the events of the thread on screen are not enough. */
+function handleGitWorkspaceChanged(msg) {
+  if (!state.projectId || String(msg.project_id) !== String(state.projectId)) return;
+  // Until a first status says which workspace this view reads, any of the project's may be it.
+  if (state.gitStatus
+      && (msg.worktree_thread_id || null) !== (state.gitStatus.worktree_thread_id || null)) return;
+  scheduleGitRefresh();
+}
+
+/* One request answers every change announced in this window. The window starts at the first and is
+   not extended by later ones: an agent running one command after another would otherwise postpone
+   the refresh for as long as it works. Nothing is scheduled for a workspace that is not a
+   repository. */
+const GIT_REFRESH_DELAY_MS = 1200;
 
 function scheduleGitRefresh() {
-  if (!state.projectId || $("gitLine").hidden) return;
-  clearTimeout(state.gitRefreshTimer);
+  if (!state.projectId) return;
+  // Checked before the line's visibility: a first load keeps the line hidden until it answers.
+  if (state.gitLoading) { state.gitRefreshQueued = true; return; }
+  if (state.gitRefreshTimer || $("gitLine").hidden) return;
   state.gitRefreshTimer = setTimeout(() => {
+    state.gitRefreshTimer = null;
     if (state.projectId && !$("gitLine").hidden) loadGitStatus(state.projectId);
-  }, GIT_REFRESH_DEBOUNCE_MS);
+  }, GIT_REFRESH_DELAY_MS);
 }
 
 function setGitExpanded(expanded, opts) {

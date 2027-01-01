@@ -1730,17 +1730,33 @@ async fn workspace_for_query(
     project: &ProjectConfig,
     query: &WorkspaceQuery,
 ) -> Result<PathBuf, ApiError> {
+    Ok(workspace_and_owner_for_query(state, project, query)
+        .await?
+        .0)
+}
+
+/// [`workspace_for_query`], also naming the thread whose worktree it is, or `None` for the
+/// project's checkout.
+async fn workspace_and_owner_for_query(
+    state: &AppState,
+    project: &ProjectConfig,
+    query: &WorkspaceQuery,
+) -> Result<(PathBuf, Option<ThreadId>), ApiError> {
+    let checkout = || (PathBuf::from(project_workspace_root(project)), None);
     let Some(thread_id) = query.thread_id else {
-        return Ok(PathBuf::from(project_workspace_root(project)));
+        return Ok(checkout());
     };
     let thread = state
         .store
         .load_thread(project.id, thread_id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    Ok(PathBuf::from(
-        effective_workspace_root(&state.store, project, &thread).await?,
-    ))
+    Ok(
+        inherited_git_workspace_owner(&state.store, project.id, &thread)
+            .await?
+            .map(|(owner, workspace)| (PathBuf::from(workspace.workspace_root()), Some(owner)))
+            .unwrap_or_else(checkout),
+    )
 }
 
 /// Unwind the worktree created for a thread whose startup then failed.
@@ -2631,8 +2647,12 @@ async fn git_status(
         .load_project(project_id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let workspace_root = workspace_for_query(&state, &project, &q).await?;
-    Ok(Json(git_status_for_workspace(&workspace_root).await))
+    let (workspace_root, worktree_thread_id) =
+        workspace_and_owner_for_query(&state, &project, &q).await?;
+    Ok(Json(GitStatusResponse {
+        worktree_thread_id,
+        ..git_status_for_workspace(&workspace_root).await
+    }))
 }
 
 #[derive(Deserialize)]
@@ -3044,8 +3064,8 @@ const GIT_COMMIT_LIST_LIMIT: usize = 25;
 /// disagreeing, and the one that forks closest is the one the branch actually sits on.
 async fn git_base_ref(workspace_root: &Path, branch: Option<&str>) -> Option<String> {
     // Which candidates exist, and what the remote calls its default, in one call. Probing them one
-    // at a time cost a subprocess per candidate on an endpoint that is re-read whenever a turn
-    // touches a file, and every miss paid the full git timeout before the next probe started.
+    // at a time cost a subprocess per candidate on an endpoint that is re-read whenever an
+    // agent finishes a command or a file change, and every miss paid the full git timeout before the next probe started.
     let mut patterns: Vec<String> = Vec::with_capacity(GIT_BASE_CANDIDATES.len() * 2 + 1);
     for name in GIT_BASE_CANDIDATES {
         patterns.push(format!("refs/remotes/origin/{name}"));
@@ -3343,6 +3363,7 @@ fn git_status_failure(workspace_root: &Path, stderr: &str) -> GitStatusResponse 
 
 fn git_status_unavailable(error: Option<String>) -> GitStatusResponse {
     GitStatusResponse {
+        worktree_thread_id: None,
         is_repository: false,
         branch: None,
         head: None,

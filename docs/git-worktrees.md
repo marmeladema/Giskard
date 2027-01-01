@@ -63,7 +63,9 @@ would isolate them from the very work they were asked to help with.
 
 So the isolation boundary encloses a thread *and its whole sub-agent tree*. Everything Giskard
 resolves for a child resolves to that same worktree: its Git status row, the cwd handed to the
-harness when the child is opened or resumed, and the Git directories its own turns may write.
+harness when the child is opened or resumed, and the Git directories its own turns may write. What a
+child changes therefore shows on the parent's Git status row while the child works, without a manual
+refresh.
 
 Ownership is separate from use. The worktree belongs to the thread that created it, and only that
 thread's deletion removes it — deleting a sub-agent leaves its parent's checkout and branch alone.

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error};
 
-use giskard_core::ids::ThreadId;
+use giskard_core::ids::{ProjectId, ThreadId};
 use giskard_proto::{ServerMessage, ThreadDeletionProgress, ThreadRuntimeOverview, ThreadState};
 
 use crate::hub::ClientId;
@@ -69,6 +69,19 @@ impl ClientDelivery {
         true
     }
 
+    pub(crate) fn publish_git_workspace_changed(
+        &self,
+        project_id: ProjectId,
+        worktree_thread_id: Option<ThreadId>,
+    ) -> bool {
+        if self.ordered.is_closed() {
+            return false;
+        }
+        self.replacements
+            .insert_git_workspace_changed(project_id, worktree_thread_id);
+        true
+    }
+
     pub(crate) fn publish_runtime_overview(&self, overview: ThreadRuntimeOverview) -> bool {
         if self.ordered.is_closed() {
             return false;
@@ -105,6 +118,8 @@ impl ReplacementReceiver {
 enum ReplacementKey {
     Thread(ThreadId),
     ThreadCatalog,
+    /// Keyed by the workspace: its project, and the thread owning the worktree if it is one.
+    GitWorkspace(ProjectId, Option<ThreadId>),
     RuntimeOverview,
     /// Keyed by the deletion's root thread: a cascade publishes one count per deleted thread, and
     /// only the latest matters to a progress bar.
@@ -121,7 +136,7 @@ struct PendingReplacements {
     // Invalidation/removal: Pop removes each key after delivery; connection teardown drops all.
     order: VecDeque<ReplacementKey>,
     // ENTITY-AUTHORITY-EXCEPTION:
-    // Role: Coalesce pending replacement messages by thread or root projection identity.
+    // Role: Coalesce pending replacement messages by thread, workspace or root projection identity.
     // Source of truth: This is only the latest pending delivery, not authoritative entity state.
     // Structural reason: A connection-owned replacement lane necessarily spans its subscriptions.
     // Synchronization: ReplacementMailbox::pending serializes coalescing and ordered removal.
@@ -204,6 +219,29 @@ impl ReplacementMailbox {
                 client_id = self.client_id,
                 action = "coalesce_thread_catalog_invalidation",
                 "coalescing pending thread-catalog invalidation"
+            );
+        }
+        drop(pending);
+        self.changed.notify_one();
+    }
+
+    fn insert_git_workspace_changed(
+        &self,
+        project_id: ProjectId,
+        worktree_thread_id: Option<ThreadId>,
+    ) {
+        let key = ReplacementKey::GitWorkspace(project_id, worktree_thread_id);
+        let mut pending = self.lock_pending();
+        // One already waiting says the same thing. Not logged: an agent's commands repeat it at
+        // their own pace.
+        if !pending.messages.contains_key(&key) {
+            pending.order.push_back(key);
+            pending.messages.insert(
+                key,
+                ServerMessage::GitWorkspaceChanged {
+                    project_id,
+                    worktree_thread_id,
+                },
             );
         }
         drop(pending);
@@ -543,6 +581,30 @@ mod tests {
                 .unwrap(),
             ServerMessage::ThreadCatalogChanged
         ));
+    }
+
+    #[tokio::test]
+    async fn git_workspace_changes_coalesce_per_workspace() {
+        let (tx, _rx) = mpsc::channel(1);
+        let (delivery, replacements) = ClientDelivery::new(4, tx);
+        let project = ProjectId::new();
+        let owner = ThreadId::new();
+        for _ in 0..3 {
+            assert!(delivery.publish_git_workspace_changed(project, Some(owner)));
+            assert!(delivery.publish_git_workspace_changed(project, None));
+        }
+
+        let mut named = Vec::new();
+        while let Some(message) = replacements.try_recv() {
+            match message {
+                ServerMessage::GitWorkspaceChanged {
+                    project_id,
+                    worktree_thread_id,
+                } => named.push((project_id, worktree_thread_id)),
+                other => panic!("expected a workspace change, got {other:?}"),
+            }
+        }
+        assert_eq!(named, [(project, Some(owner)), (project, None)]);
     }
 
     #[tokio::test]

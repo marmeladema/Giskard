@@ -1,5 +1,10 @@
 import { test, expect } from "@playwright/test";
-import { SCRIPTED_REPLY, login } from "./helpers";
+import {
+  SCRIPTED_EDITING_SUBAGENT_FILE,
+  SCRIPTED_EDITING_SUBAGENT_TRIGGER,
+  SCRIPTED_REPLY,
+  login,
+} from "./helpers";
 
 // The Git status line above the composer. The replay server seeds its demo workspace as a real
 // repository on `main` with one modified tracked file (`src/main.rs`), one untracked file
@@ -652,7 +657,7 @@ test.describe("git status line", () => {
     await page.locator(".thread").first().click();
     await expect(page.locator("#gitLine")).toBeVisible();
     await expect(page.locator("#sendBtn")).toBeVisible();
-    await page.waitForTimeout(2_000); // let the thread-open load and its debounce settle
+    await page.waitForTimeout(3_000); // let the thread-open load and the socket-open one settle
 
     let statusRequests = 0;
     page.on("request", (request) => {
@@ -672,6 +677,19 @@ test.describe("git status line", () => {
     expect(statusRequests).toBe(1);
   });
 
+  // Opening a thread reads the status before its socket can hear of changes, so a change made in
+  // between is caught by one more read once the socket is open.
+  test("reads once more when the thread's socket opens", async ({ page }) => {
+    let statusRequests = 0;
+    page.on("request", (request) => {
+      if (/\/git\/status\?thread_id=/.test(request.url())) statusRequests += 1;
+    });
+    await page.locator("#input").fill("Thread whose socket opens after its first status read");
+    await page.locator("#sendBtn").click();
+    await expect(page.locator("#transcript .msg.agent", { hasText: SCRIPTED_REPLY })).toBeVisible();
+    await expect.poll(() => statusRequests, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+  });
+
   // The turn above triggers a single refresh, so it cannot show that several triggers coalesce.
   // A turn that edits twenty files fires the scheduler twenty times, and that is the case the
   // debounce exists for, so it is driven directly.
@@ -688,6 +706,104 @@ test.describe("git status line", () => {
     await expect.poll(() => statusRequests, { timeout: 10_000 }).toBeGreaterThan(0);
     await page.waitForTimeout(2_000);
     expect(statusRequests).toBe(1);
+  });
+
+  // An agent running one command after another announces a change more often than the refresh
+  // delay. The refreshes must keep coming, and not once per change.
+  test("keeps refreshing under a steady stream of changes", async ({ page }) => {
+    let statusRequests = 0;
+    page.on("request", (request) => {
+      if (request.url().includes("/git/status")) statusRequests += 1;
+    });
+
+    await page.evaluate(async () => {
+      const schedule = (window as never as { scheduleGitRefresh: () => void }).scheduleGitRefresh;
+      for (let i = 0; i < 20; i += 1) {
+        schedule();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    });
+    // Four seconds of changes, 0.2 s apart: a refresh about every 1.2 s.
+    expect(statusRequests).toBeGreaterThanOrEqual(2);
+    expect(statusRequests).toBeLessThanOrEqual(4);
+  });
+
+  // A change announced while the status is being read may have missed that read.
+  test("reads again after a change that arrives during a read", async ({ page }) => {
+    let statusRequests = 0;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/git/status*", async (route) => {
+      statusRequests += 1;
+      if (statusRequests === 1) await held;
+      await route.continue();
+    });
+
+    await page.locator("#gitRefresh").click();
+    await expect.poll(() => statusRequests).toBe(1);
+    await page.evaluate(() => {
+      const schedule = (window as never as { scheduleGitRefresh: () => void }).scheduleGitRefresh;
+      for (let i = 0; i < 5; i += 1) schedule();
+    });
+    await page.waitForTimeout(2_000);
+    expect(statusRequests, "reads never overlap").toBe(1);
+
+    release();
+    await expect.poll(() => statusRequests, { timeout: 10_000 }).toBe(2);
+    await page.waitForTimeout(2_000);
+    expect(statusRequests).toBe(2);
+  });
+
+  test("ignores a change in a workspace that is not on screen", async ({ page }) => {
+    let statusRequests = 0;
+    page.on("request", (request) => {
+      if (request.url().includes("/git/status")) statusRequests += 1;
+    });
+    const announce = (message: Record<string, string>) =>
+      page.evaluate((extra) => {
+        handleServer(
+          { type: "git_workspace_changed", project_id: state.projectId, ...extra },
+          null,
+        );
+      }, message);
+
+    // The draft on screen reads the project's checkout.
+    await announce({ worktree_thread_id: "01JAAAAAAAAAAAAAAAAAAAAAAA" });
+    await announce({ project_id: "01JAAAAAAAAAAAAAAAAAAAAAAA" });
+    await page.waitForTimeout(2_000);
+    expect(statusRequests).toBe(0);
+
+    await announce({});
+    await expect.poll(() => statusRequests, { timeout: 10_000 }).toBe(1);
+  });
+
+  // A sub-agent works in its parent's workspace, but its events never reach a browser showing the
+  // parent. In a worktree of its own, so the file it leaves behind is not in the shared workspace
+  // the other tests count changes in.
+  test("follows a sub-agent's edits while the parent is on screen", async ({ page }) => {
+    test.slow();
+    await page.locator("#gitStrategySel").selectOption("worktree");
+    await page.locator("#input").fill(SCRIPTED_EDITING_SUBAGENT_TRIGGER);
+    await page.locator("#sendBtn").click();
+    await expect(
+      page.locator("#transcript .msg.activity", { hasText: "Sub-agent running" }),
+    ).toBeVisible();
+    await expect(page.locator("#gitLine")).toBeVisible();
+
+    // A clean tree has nothing to expand, which is how the line shows the new worktree is clean.
+    const toggle = page.locator("#gitLineToggle");
+    await expect(toggle).toBeDisabled();
+    await expect(toggle).toBeEnabled({ timeout: 15_000 });
+    // The edit showed during the sub-agent's turn, not because the turn ended.
+    const busy = await page.evaluate(() =>
+      [...state.threadActivity.values()].some((activity) => activity.active_turn),
+    );
+    expect(busy, "the sub-agent is still working").toBe(true);
+
+    await toggle.click();
+    await expect(
+      page.locator(".git-file", { hasText: SCRIPTED_EDITING_SUBAGENT_FILE }),
+    ).toBeVisible();
   });
 
   // The line sits between the transcript and the composer, and has to read as its own band rather

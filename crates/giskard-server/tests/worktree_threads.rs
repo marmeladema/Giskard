@@ -10,11 +10,14 @@ use std::sync::Arc;
 
 use giskard_core::error::HarnessError;
 use giskard_core::event::AgentEvent;
-use giskard_core::ids::{ItemId, ProjectId, ThreadId};
-use giskard_core::item::{Item, ItemPayload, SubagentAction, SubagentLink};
+use giskard_core::ids::{ItemId, ProjectId, ThreadId, TurnId};
+use giskard_core::item::{
+    FileChangeEntry, FileChangeKind, Item, ItemPayload, SubagentAction, SubagentLink,
+};
 use giskard_core::token::TokenUsage;
 use giskard_core::turn::{TurnStatus, TurnStatusKind};
 use giskard_persist::store::ThreadGitWorkspace;
+use giskard_proto::{ClientMessage, ServerMessage};
 use giskard_testenv::driver::DriverProbe;
 use giskard_testenv::fake::{self, Call, FakeCore, FakeHarness, Script, TurnCall, caps};
 use giskard_testenv::server::wait_for_thread_deletion;
@@ -1560,6 +1563,11 @@ async fn a_subagent_reads_the_worktree_of_the_thread_that_owns_it() {
             Some(worktree.branch.as_str()),
             "a sub-agent must report the branch of the worktree it works in"
         );
+        assert_eq!(
+            status["worktree_thread_id"],
+            parent_id.to_string(),
+            "a sub-agent's status must name its workspace by the thread that owns the worktree"
+        );
         let paths = paths_in(&status);
         assert!(
             paths.contains(&"agent-edit.txt".to_string()),
@@ -1591,6 +1599,218 @@ async fn a_subagent_of_an_ordinary_thread_reads_the_project() {
     let status = server.git_status(Some(child)).await;
     assert_eq!(status["branch"].as_str(), Some("main"));
     assert!(paths_in(&status).contains(&"user-edit.txt".to_string()));
+    assert!(
+        status.get("worktree_thread_id").is_none(),
+        "the project's checkout belongs to no thread"
+    );
+}
+
+fn completed(harness_item_id: &str, payload: ItemPayload) -> Item {
+    Item {
+        id: ItemId::new(),
+        harness_item_id: harness_item_id.into(),
+        payload,
+        created_at: chrono::Utc::now(),
+    }
+}
+
+fn shell_command(status: &str) -> ItemPayload {
+    ItemPayload::CommandExecution {
+        description: None,
+        command: "sed -i s/a/b/ file.txt".into(),
+        cwd: ".".into(),
+        output: String::new(),
+        output_truncated: false,
+        output_original_bytes: None,
+        output_original_lines: None,
+        exit_code: (status == "completed").then_some(0),
+        status: Some(status.into()),
+        process_id: None,
+        duration_ms: None,
+    }
+}
+
+/// The next workspace change announced to this browser: the thread owning the worktree, or `None`
+/// for the project's checkout.
+async fn next_workspace_change(socket: &mut ws::TestWs, project: ProjectId) -> Option<ThreadId> {
+    ws::recv_until(socket, |message| match message {
+        ServerMessage::GitWorkspaceChanged {
+            project_id,
+            worktree_thread_id,
+        } => {
+            assert_eq!(project_id, project);
+            Some(worktree_thread_id)
+        }
+        _ => None,
+    })
+    .await
+    .expect("a workspace change is announced")
+}
+
+/// Assert that nothing is announced for a while: what was already announced has been read, and
+/// what just happened announced nothing.
+async fn no_workspace_change(socket: &mut ws::TestWs, project: ProjectId) {
+    let quiet = tokio::time::Duration::from_millis(300);
+    let announced = tokio::time::timeout(quiet, next_workspace_change(socket, project)).await;
+    assert!(announced.is_err(), "unexpected change: {announced:?}");
+}
+
+/// The Git line of the thread on screen follows what its sub-agents do. A browser showing the
+/// parent is subscribed to the parent alone, so every announcement here comes from the child's own
+/// events, and names the workspace they share (spec GW1).
+#[tokio::test]
+async fn a_subagents_work_announces_its_parents_worktree() {
+    let mut server = start(/*git_repo*/ true).await;
+    server
+        .harness
+        .script
+        .spawns_subagent
+        .lock()
+        .await
+        .replace("native-child".to_string());
+    let project = server.project_id;
+    let mut socket = server.server.ws().await;
+    let (_, body) = server.start_thread("Isolate this work", true).await;
+    let started: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let parent: ThreadId = started["thread_id"].as_str().unwrap().parse().unwrap();
+    let child = server.probe.expect_child_of(parent).await;
+    server.harness.core.wait_for_readers(child, 1).await;
+    // The parent's own turn end, the only announcement that is not the child's.
+    assert_eq!(
+        next_workspace_change(&mut socket, project).await,
+        Some(parent)
+    );
+    ws::send(
+        &mut socket,
+        &ClientMessage::Subscribe {
+            thread_id: parent,
+            since: None,
+        },
+    )
+    .await;
+    no_workspace_change(&mut socket, project).await;
+
+    let turn = TurnId::new();
+    let emit = |item: Item| {
+        server.harness.core.append(
+            child,
+            AgentEvent::ItemCompleted {
+                thread: child,
+                turn,
+                item,
+            },
+        );
+    };
+    let file_change = || ItemPayload::FileChange {
+        path: "file.txt".into(),
+        change: FileChangeKind::Modified,
+        changes: vec![FileChangeEntry {
+            path: "file.txt".into(),
+            change: FileChangeKind::Modified,
+            diff: None,
+            captured_diff: None,
+        }],
+        status: Some("completed".into()),
+    };
+    server.harness.core.append(
+        child,
+        AgentEvent::TurnStarted {
+            thread: child,
+            turn,
+        },
+    );
+
+    // Neither talk nor a command still running has changed anything yet.
+    emit(completed(
+        "say",
+        ItemPayload::AgentMessage {
+            text: "working".into(),
+        },
+    ));
+    emit(completed("command", shell_command("in_progress")));
+    no_workspace_change(&mut socket, project).await;
+
+    emit(completed("edit", file_change()));
+    assert_eq!(
+        next_workspace_change(&mut socket, project).await,
+        Some(parent)
+    );
+    emit(completed("failing", shell_command("failed")));
+    assert_eq!(
+        next_workspace_change(&mut socket, project).await,
+        Some(parent),
+        "a command that failed may have changed files first"
+    );
+    assert!(
+        server
+            .server
+            .state
+            .registry
+            .thread_has_active_turn(child)
+            .await,
+        "the changes so far were announced during the sub-agent's turn"
+    );
+
+    server.harness.core.complete_turn(child, turn);
+    assert_eq!(
+        next_workspace_change(&mut socket, project).await,
+        Some(parent)
+    );
+
+    // The turn is saved and its transcript closed, but what arrives late still changed the tree.
+    emit(completed("late_edit", file_change()));
+    assert_eq!(
+        next_workspace_change(&mut socket, project).await,
+        Some(parent)
+    );
+    emit(completed("late_command", shell_command("completed")));
+    assert_eq!(
+        next_workspace_change(&mut socket, project).await,
+        Some(parent)
+    );
+}
+
+/// A harness whose event stream is lost mid-turn sends no turn end. The server ends the turn
+/// itself, and what the agent did until then still has to show.
+#[tokio::test]
+async fn a_turn_cut_short_by_a_lost_stream_announces_its_workspace() {
+    let server = start(/*git_repo*/ true).await;
+    let project = server.project_id;
+    let mut socket = server.server.ws().await;
+    let (_, body) = server.start_thread("Isolate this work", true).await;
+    let started: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let thread: ThreadId = started["thread_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        next_workspace_change(&mut socket, project).await,
+        Some(thread)
+    );
+
+    server.harness.core.append(
+        thread,
+        AgentEvent::TurnStarted {
+            thread,
+            turn: TurnId::new(),
+        },
+    );
+    no_workspace_change(&mut socket, project).await;
+    server.harness.core.log(thread).close();
+    assert_eq!(
+        next_workspace_change(&mut socket, project).await,
+        Some(thread)
+    );
+}
+
+/// A thread without a worktree works in the project's checkout, which is announced as no thread's.
+#[tokio::test]
+async fn an_ordinary_threads_turn_announces_the_projects_checkout() {
+    let server = start(/*git_repo*/ true).await;
+    let mut socket = server.server.ws().await;
+    let (status, _) = server.start_thread("Ordinary thread", false).await;
+    assert!(status.is_success());
+    assert_eq!(
+        next_workspace_change(&mut socket, server.project_id).await,
+        None
+    );
 }
 
 /// An unknown thread is answered with an error, never with the project's workspace: handing back a

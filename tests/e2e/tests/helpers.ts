@@ -23,6 +23,9 @@ export const SCRIPTED_BACKGROUND_SUBAGENT_TRIGGER = "Spawn a scripted background
 export const SCRIPTED_BACKGROUND_OUTCOME_TITLE = "Background child finished";
 /** What the outcome row says once completed a second time; it first says "completed". */
 export const SCRIPTED_BACKGROUND_OUTCOME_DETAIL = "stopped at its 2-turn limit before finishing";
+/** A sub-agent that edits a file with a shell command 5 s after it starts, then works 10 s more. */
+export const SCRIPTED_EDITING_SUBAGENT_TRIGGER = "Spawn a sub-agent that edits a file.";
+export const SCRIPTED_EDITING_SUBAGENT_FILE = "child-edit.txt";
 export const SCRIPTED_SUBAGENT_PROMPT = "Review the linked child task.";
 export const SCRIPTED_SUBAGENT_REPLY = "Child replay output";
 
