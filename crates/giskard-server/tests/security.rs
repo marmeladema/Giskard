@@ -1,9 +1,11 @@
 //! Integration tests for the hardening surface: login throttling, token domain separation,
-//! sliding sessions, security headers, and browse-root confinement of project creation.
+//! browser WebSocket tickets, sliding sessions, security headers, and browse-root confinement of
+//! project creation.
 
 use giskard_core::error::HarnessError;
 use giskard_server::auth::{SESSION_COOKIE, TokenPurpose, sign_token};
 use giskard_testenv::{TestServer, auth, factory};
+use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
 /// Pull an attribute value (up to the next `"`) that follows `start` — used to read the served,
 /// content-hashed asset URLs (`/app.<hash>.js`) out of the index HTML.
@@ -198,6 +200,54 @@ async fn ws_ticket_is_not_a_session_and_vice_versa() {
         .await
         .unwrap();
     assert_ne!(resp.status(), 401);
+}
+
+/// A page on another port of this host is same-site, so its upgrade carries the session cookie. It
+/// cannot read a ticket, which is what tells Giskard's own page apart.
+#[tokio::test]
+async fn a_browser_websocket_needs_a_ticket_beside_the_cookie() {
+    let server = start_server("").await;
+    let cookie = auth::login(&server.client, &server.base).await;
+    let ticket = server
+        .client
+        .get(format!("{}/api/ws-ticket", server.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let upgrade = |query: String, origin: Option<&'static str>| {
+        let mut request = format!("ws://{}/api/ws{query}", server.addr)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("cookie", cookie.parse().unwrap());
+        if let Some(origin) = origin {
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
+        }
+        async move {
+            match tokio_tungstenite::connect_async(request).await {
+                Ok((_, response)) => response.status().as_u16(),
+                Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
+                Err(error) => panic!("upgrade failed without an answer: {error}"),
+            }
+        }
+    };
+
+    let origin = Some("http://127.0.0.1:3000");
+    assert_eq!(upgrade(String::new(), origin).await, 401);
+    assert_eq!(upgrade(format!("?ticket={ticket}"), origin).await, 101);
+    // No browser, no `Origin`: a script holding the cookie still connects with it alone.
+    assert_eq!(upgrade(String::new(), None).await, 101);
 }
 
 #[tokio::test]

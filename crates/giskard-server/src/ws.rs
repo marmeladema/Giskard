@@ -64,8 +64,13 @@ pub(crate) async fn ws_handler(
     Query(q): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<axum::response::Response, axum::http::StatusCode> {
+    // A browser always sends `Origin` on an upgrade, and must bring a ticket: it sends the cookie
+    // for pages of any same-site origin (another port or subdomain of this host), but only
+    // Giskard's own page can read a ticket. Comparing `Origin` with `Host` instead would refuse
+    // every browser behind a proxy that rewrites `Host`.
     let cookie_header = headers
         .get(axum::http::header::COOKIE)
+        .filter(|_| !headers.contains_key(axum::http::header::ORIGIN))
         .and_then(|v| v.to_str().ok());
 
     let valid = cookie_header
@@ -79,6 +84,12 @@ pub(crate) async fn ws_handler(
             .unwrap_or(false);
 
     if !valid {
+        // Logged here because the auth middleware lets a valid cookie through.
+        warn!(
+            action = "ws_upgrade",
+            origin = ?headers.get(axum::http::header::ORIGIN),
+            "websocket upgrade refused: no valid ticket, or a cookie alone from a browser"
+        );
         return Err(axum::http::StatusCode::UNAUTHORIZED);
     }
 

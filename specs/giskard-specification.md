@@ -14,8 +14,9 @@
 > **Amendment — file views follow `browse.roots` (1.118).** A thread's file views (code overlay,
 > downloads, image previews, path links) are no longer confined to its workspace: they open any
 > regular file inside it or inside one of `browse.roots`. Those default to `["/"]` when unset, and an
-> empty list, which used to mean the whole filesystem, now allows nothing. See the
-> changelog (FR1–FR4).
+> empty list, which used to mean the whole filesystem, now allows nothing. A WebSocket upgrade from
+> a browser needs a ticket; the session cookie alone no longer opens one. See the changelog
+> (FR1–FR5).
 
 > **Amendment — workspace sizes in the browser (1.117).** The thread list shows each worktree's
 > size on its thread's row, archived rows included, and each project's checkout size on the project
@@ -477,6 +478,11 @@
   example's `roots = []`, whose picker and project creation then refuse every directory. An entry
   that does not resolve allows nothing, and the server logs a warning naming it at startup. A
   project's directory must now always exist, since it is always checked against the roots.
+- **FR5:** An `/api/ws` upgrade carrying an `Origin` header, as every browser's does, needs a valid
+  ticket. `SameSite` counts other ports and subdomains of the host as the same site, so their pages
+  could open the socket with the session cookie; they cannot read a ticket. `Origin` is not compared
+  with `Host`, which a reverse proxy may rewrite. A client sending no `Origin` may still use the
+  cookie. Supersedes E4's "either".
 
 **Changelog (1.116 → 1.117), workspace sizes in the browser:**
 - **SZ9:** The browser keeps sizes beside the thread projection, never in it: thread id → worktree
@@ -4588,8 +4594,8 @@ alongside raw token counts. Off by default; raw token counts are the primary met
   but cannot invalidate the token server-side. `giskard-admin revoke-sessions` rotates
   `session.key`; after a server restart every outstanding session and ticket is invalid.
 - **All routes except the login page and static assets require a valid session.** The
-  WebSocket upgrade validates either the session cookie or a short-lived signed ticket from
-  authenticated `GET /api/ws-ticket`. Tickets and session cookies are **domain-separated**
+  WebSocket upgrade validates a short-lived signed ticket from authenticated `GET /api/ws-ticket`
+  or, for a client that sends no `Origin` header (no browser), the session cookie (FR5). Tickets and session cookies are **domain-separated**
   (SEC2): they share the signing key but MAC distinct purpose strings, so the ticket — which
   travels in the `/api/ws` query string and can land in proxy access logs — is only good for a
   WebSocket upgrade within its 60-second lifetime, and a session cookie is not accepted in the
@@ -5158,7 +5164,7 @@ events through the same event handler used for live WebSocket events.
   host, where it does not; a negative difference gives none. A tool-call `duration_ms` is optional on disk, so turns saved before it read back
   without one. The browser measures a duration only when the payload has none (an old turn), and
   clients render terminal outcome text from the status plus duration.
-- **Auth:** the WS upgrade validates the session cookie (§12).
+- **Auth:** the WS upgrade validates a ticket, or the session cookie when no `Origin` is sent (§12.1).
 
 ### 13.7 JavaScript glue policy
 

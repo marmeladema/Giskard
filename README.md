@@ -545,7 +545,11 @@ What the server enforces itself:
   does not bind the agent, which reads whatever its own sandbox allows. Plan writes always stay
   inside the thread's workspace.
 - **CSRF.** `SameSite=Strict` cookies plus a same-origin-only API surface (no CORS layer) block
-  cross-site request forgery and cross-site WebSocket hijacking in current browsers.
+  cross-site request forgery and cross-site WebSocket hijacking in current browsers. Browsers count
+  another port or subdomain of the same host as the same site, so a WebSocket upgrade from a browser
+  also needs a ticket, which only Giskard's own page can read. The browser still sends the session
+  cookie to any server on the same hostname, whatever its port: give Giskard its own hostname if you
+  do not trust the others.
 
 Upgrade note: the session-token format changed when ticket/cookie domain separation was
 introduced — everyone is logged out once after upgrading across that change.
