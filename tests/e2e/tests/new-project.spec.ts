@@ -6,7 +6,7 @@ import { SCRIPTED_REPLY, login } from "./helpers";
 // real modal — folder picker, name field, Create button — rather than creating the project
 // server-side, so it guards the `newThread(id)` call in `$("pmCreate").onclick`.
 //
-// The replay server seeds one "Demo" project and configures no `browse.roots`, so the picker can
+// The replay server seeds one "Demo" project and leaves `browse.roots` unset, so the picker can
 // reach the whole filesystem and `/tmp` is a valid project directory (the server-side create
 // helpers in other specs use `dir: "/tmp"` for the same reason).
 test.describe("new-project modal", () => {

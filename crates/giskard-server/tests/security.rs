@@ -299,6 +299,27 @@ async fn create_project_is_confined_to_browse_roots() {
     assert_eq!(resp.status(), 200);
 }
 
+/// An empty list allows nothing; only leaving `browse.roots` out means the whole filesystem.
+#[tokio::test]
+async fn empty_browse_roots_allow_no_project_directory() {
+    let dir = tempfile::TempDir::new().unwrap();
+    for (config, expected) in [("[browse]\nroots = []\n", 403), ("", 200)] {
+        let server = start_server(config).await;
+        let body = serde_json::json!({ "name": "proj", "dir": dir.path() });
+        let created = post_project(&server, body).await;
+        assert_eq!(created.status(), expected, "create with {config:?}");
+
+        let browsed = server
+            .client
+            .get(server.url("/api/browse?path=/"))
+            .header("cookie", &server.cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(browsed.status(), expected, "browse with {config:?}");
+    }
+}
+
 /// A kind that records nothing and constructs nothing: these tests only create projects.
 struct StubKind(&'static str);
 

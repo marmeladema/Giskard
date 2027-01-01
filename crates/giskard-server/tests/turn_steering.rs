@@ -238,7 +238,7 @@ async fn create_project(client: &reqwest::Client, base: &str, cookie: &str) -> P
         .header("cookie", cookie)
         .json(&serde_json::json!({
             "name": "turn-steering",
-            "dir": "/tmp/turn-steering",
+            "dir": "/tmp",
         }))
         .send()
         .await

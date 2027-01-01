@@ -21,6 +21,7 @@ use syntect::highlighting::{Color, Theme, ThemeSet};
 use syntect::html::{IncludeBackground, styled_line_to_highlighted_html};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tracing::warn;
 
@@ -155,9 +156,26 @@ impl Highlighter {
             }
         }
 
-        let bytes = tokio::fs::read(path)
+        // The size checked above is only what the file reports: `/proc` files report zero, and some
+        // of them read without end. So the read is bounded too, and its length is the real size.
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(path)
+            .await
+            .map_err(|e| format!("cannot read file: {e}"))?
+            .take(self.max_size as u64 + 1)
+            .read_to_end(&mut bytes)
             .await
             .map_err(|e| format!("cannot read file: {e}"))?;
+        let file_size = bytes.len() as u64;
+        if bytes.len() > self.max_size {
+            return Ok(HighlightResult {
+                html: String::new(),
+                language: detect_language(path),
+                is_binary: false,
+                total_lines: 0,
+                file_size,
+            });
+        }
 
         if is_binary(&bytes) {
             let cached = Arc::new(CachedHighlight {
@@ -577,5 +595,27 @@ mod tests {
         let result = h.highlight_file(tmp.path(), None, None).await.unwrap();
         assert!(result.html.is_empty());
         assert_eq!(result.file_size, 200);
+    }
+
+    /// `/proc` files report no size, yet have content to show and to hold to the size limit.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_reporting_no_size_is_shown_and_still_limited() {
+        let path = Path::new("/proc/version");
+        let content = std::fs::read(path).unwrap();
+
+        let shown = Highlighter::new()
+            .highlight_file(path, None, None)
+            .await
+            .unwrap();
+        assert!(shown.html.contains("Linux"), "{}", shown.html);
+        assert_eq!(shown.file_size, content.len() as u64);
+
+        let limited = Highlighter::with_max_size(10)
+            .highlight_file(path, None, None)
+            .await
+            .unwrap();
+        assert!(limited.html.is_empty());
+        assert_eq!(limited.file_size, 11, "reads no further than the limit");
     }
 }

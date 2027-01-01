@@ -1581,7 +1581,7 @@ async fn create_project_only(client: &reqwest::Client, base: &str, cookie: &str)
         .header("cookie", cookie)
         .json(&serde_json::json!({
             "name": "thread-actions",
-            "dir": "/tmp/thread-actions",
+            "dir": "/tmp",
         }))
         .send()
         .await
@@ -6149,7 +6149,7 @@ async fn websocket_serializes_harness_error_events() {
         .header("cookie", &cookie)
         .json(&serde_json::json!({
             "name": "test-project",
-            "dir": "/tmp/test",
+            "dir": "/tmp",
         }))
         .send()
         .await
@@ -6268,7 +6268,7 @@ async fn subscribe_reopens_persisted_thread() {
         .header("cookie", &cookie)
         .json(&serde_json::json!({
             "name": "test-project",
-            "dir": "/tmp/test",
+            "dir": "/tmp",
         }))
         .send()
         .await
@@ -6382,7 +6382,7 @@ async fn persisted_thread_can_be_reopened_before_ws_send() {
         .header("cookie", &cookie)
         .json(&serde_json::json!({
             "name": "test-project",
-            "dir": "/tmp/test",
+            "dir": "/tmp",
         }))
         .send()
         .await
@@ -6520,7 +6520,7 @@ async fn replayed_persisted_turn_events_are_not_duplicated() {
         .header("cookie", &cookie)
         .json(&serde_json::json!({
             "name": "test-project",
-            "dir": "/tmp/test",
+            "dir": "/tmp",
         }))
         .send()
         .await
@@ -6726,7 +6726,7 @@ async fn replayed_persisted_turns_keep_reused_item_ids_separate() {
         .header("cookie", &cookie)
         .json(&serde_json::json!({
             "name": "test-project",
-            "dir": "/tmp/test",
+            "dir": "/tmp",
         }))
         .send()
         .await
@@ -6904,7 +6904,7 @@ async fn failed_turn_is_persisted_with_error_message() {
         .header("cookie", &cookie)
         .json(&serde_json::json!({
             "name": "test-project",
-            "dir": "/tmp/test",
+            "dir": "/tmp",
         }))
         .send()
         .await
@@ -7021,7 +7021,7 @@ async fn notice_event_is_delivered_to_client() {
         .header("cookie", &cookie)
         .json(&serde_json::json!({
             "name": "p",
-            "dir": "/tmp/test",
+            "dir": "/tmp",
         }))
         .send()
         .await
@@ -7120,7 +7120,7 @@ async fn open_thread_normalizes_stale_provider_from_configured_model() {
         .header("cookie", &cookie)
         .json(&serde_json::json!({
             "name": "test-project",
-            "dir": "/tmp/test",
+            "dir": "/tmp",
         }))
         .send()
         .await
@@ -7804,7 +7804,7 @@ async fn login_project_thread_message() {
         .header("cookie", &cookie_val)
         .json(&serde_json::json!({
             "name": "test-project",
-            "dir": "/tmp/test",
+            "dir": "/tmp",
         }))
         .send()
         .await

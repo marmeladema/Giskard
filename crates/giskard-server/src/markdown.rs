@@ -15,7 +15,7 @@
 //!   never passed through;
 //! - link/image URLs are checked against a scheme allowlist (`http`/`https`/`mailto`); anything
 //!   else renders as plain text with no `href`;
-//! - detected workspace paths become `<button class="path-link">` elements — the same affordance
+//! - detected file paths become `<button class="path-link">` elements — the same affordance
 //!   the client already wires up — instead of navigable links;
 //! - bare `http://` and `https://` URLs in prose become links (GFM's "extended autolinks", which
 //!   `pulldown-cmark` does not implement; its `www.` form is deliberately left out). Text inside a
@@ -25,18 +25,18 @@
 //! Rendering never interprets Markdown inside code spans or fenced code blocks (no linkify, no
 //! emphasis): code is shown verbatim.
 
-use std::path::Path;
 use std::sync::LazyLock;
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TextMergeStream};
 use regex::Regex;
 
+use crate::file_scope::FileScope;
 use crate::highlight::highlight_snippet;
 use crate::linkify::linkify_text;
 
-/// Render agent Markdown `text` to sanitized HTML, wrapping workspace paths (resolved against
-/// `workspace_root`) in `.path-link` buttons.
-pub fn render_markdown(text: &str, workspace_root: &Path) -> String {
+/// Render agent Markdown `text` to sanitized HTML, wrapping the paths that resolve in `scope` in
+/// `.path-link` buttons.
+pub fn render_markdown(text: &str, scope: &FileScope) -> String {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     // The parser may hand one prose run over as several adjacent `Text` events (it splits at
@@ -91,7 +91,7 @@ pub fn render_markdown(text: &str, workspace_root: &Path) -> String {
                 } else if link_depth > 0 {
                     push_escaped(&mut out, &t);
                 } else {
-                    push_linkified(&mut out, &t, workspace_root);
+                    push_linkified(&mut out, &t, scope);
                 }
             }
             // Inline code is literal: escape, never linkify.
@@ -397,9 +397,9 @@ fn trim_url(mut url: &str) -> &str {
     url
 }
 
-/// Escape a prose run, turning bare URLs into links and resolved workspace paths into
+/// Escape a prose run, turning bare URLs into links and resolved file paths into
 /// `.path-link` buttons. Paths are only looked for between URLs, so no part of a URL becomes one.
-fn push_linkified(out: &mut String, text: &str, workspace_root: &Path) {
+fn push_linkified(out: &mut String, text: &str, scope: &FileScope) {
     let mut pos = 0;
     for captures in URL_PATTERN.captures_iter(text) {
         let Some(mat) = captures.get(1) else {
@@ -407,7 +407,7 @@ fn push_linkified(out: &mut String, text: &str, workspace_root: &Path) {
         };
         // The pattern guarantees a host character after the scheme, which trimming never removes.
         let url = trim_url(mat.as_str());
-        push_paths(out, &text[pos..mat.start()], workspace_root);
+        push_paths(out, &text[pos..mat.start()], scope);
         out.push_str(&format!(
             "<a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">",
             escape_attr(url)
@@ -416,12 +416,12 @@ fn push_linkified(out: &mut String, text: &str, workspace_root: &Path) {
         out.push_str("</a>");
         pos = mat.start() + url.len();
     }
-    push_paths(out, &text[pos..], workspace_root);
+    push_paths(out, &text[pos..], scope);
 }
 
-/// Escape a text run and wrap any resolved workspace paths in `.path-link` buttons.
-fn push_paths(out: &mut String, text: &str, workspace_root: &Path) {
-    let spans = linkify_text(text, workspace_root);
+/// Escape a text run and wrap any resolved file paths in `.path-link` buttons.
+fn push_paths(out: &mut String, text: &str, scope: &FileScope) {
+    let spans = linkify_text(text, scope);
     let mut pos = 0;
     for span in spans {
         // `linkify_text` yields spans in order; skip any that overlap what we already emitted.
@@ -465,11 +465,16 @@ fn escape_attr(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use super::*;
 
+    fn unrestricted(workspace: &Path) -> FileScope {
+        FileScope::new(workspace, vec!["/".into()])
+    }
+
     fn render(text: &str) -> String {
-        render_markdown(text, Path::new("/nonexistent-root"))
+        render_markdown(text, &unrestricted(Path::new("/nonexistent-root")))
     }
 
     #[test]
@@ -557,7 +562,7 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         fs::write(root.join("main.rs"), "fn main() {}").unwrap();
 
-        let html = render_markdown("see main.rs:12 and `main.rs`", &root);
+        let html = render_markdown("see main.rs:12 and `main.rs`", &unrestricted(&root));
         assert!(html.contains(
             "<button type=\"button\" class=\"path-link\" data-path=\"main.rs\" data-line=\"12\">main.rs:12</button>"
         ));
@@ -600,7 +605,10 @@ mod tests {
         fs::create_dir(root.join("src")).unwrap();
         fs::write(root.join("src/lib.rs"), "").unwrap();
 
-        let html = render_markdown("[src/lib.rs](src/lib.rs) ![see src/lib.rs](x.png)", &root);
+        let html = render_markdown(
+            "[src/lib.rs](src/lib.rs) ![see src/lib.rs](x.png)",
+            &unrestricted(&root),
+        );
         assert_eq!(html.matches("class=\"path-link\"").count(), 2);
         assert!(!html.contains("<a "));
     }
@@ -680,7 +688,7 @@ mod tests {
 
         let html = render_markdown(
             "https://example.com/src/lib.rs src/lib.rs [src/lib.rs](https://e.org)",
-            &root,
+            &unrestricted(&root),
         );
         assert_eq!(html.matches("class=\"path-link\"").count(), 1);
         assert!(html.contains(&link(

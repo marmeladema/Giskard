@@ -2,7 +2,7 @@
 //!
 //! Scans free-form text for strings that look like file paths (e.g. `src/lib.rs`,
 //! `config.toml`, `src/lib.rs#42`, `src/lib.rs:42`) and returns byte-offset
-//! spans for those that resolve to existing files within the workspace root.
+//! spans for those that resolve to files the thread may open.
 //! The client renders these spans as clickable links that open the code overlay.
 //!
 //! ## Algorithm
@@ -10,23 +10,21 @@
 //! 1. A regex matches candidate tokens that look like absolute paths, explicit
 //!    relative paths, slash-containing paths, or bare filenames with a dot.
 //! 2. An optional `#<line>`, `:<line>`, or `:<line>:<column>` suffix is parsed
-//!    as a target line and removed before the path is resolved against the
-//!    workspace root.
-//! 3. Each candidate is resolved against the workspace root (relative paths
-//!    are joined, absolute paths are used as-is).
-//! 4. The resolved path is canonicalized and must start with the workspace
-//!    root — this prevents linkifying paths that escape via `..` or symlinks.
-//! 5. Only paths pointing to existing **files** (not directories) are returned.
+//!    as a target line and removed before the path is resolved.
+//! 3. Each candidate is resolved in the thread's [`FileScope`]: relative paths
+//!    against the workspace, absolute paths as-is. Only the regular files the
+//!    scope may open are returned, so a link never leads to a refusal.
 
-use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::file_scope::FileScope;
+
 /// A linkified span within agent text (spec §11.2).
 ///
 /// `start` and `end` are byte offsets into the original text. `path` is
-/// workspace-root-relative when possible.
+/// workspace-relative inside the workspace, absolute elsewhere.
 pub struct LinkSpan {
     pub start: usize,
     pub end: usize,
@@ -66,10 +64,9 @@ static PATH_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Scan `text` for file paths and return spans for those that exist on disk.
 ///
-/// Paths are resolved against `workspace_root`. Only files that (a) exist,
-/// (b) are regular files (not directories), and (c) are inside the workspace
-/// root after canonicalization are included in the result.
-pub fn linkify_text(text: &str, workspace_root: &Path) -> Vec<LinkSpan> {
+/// Paths are resolved in `scope`; only the regular files it may open are included
+/// in the result.
+pub fn linkify_text(text: &str, scope: &FileScope) -> Vec<LinkSpan> {
     let mut spans = Vec::new();
     for captures in PATH_PATTERN.captures_iter(text) {
         let Some(mat) = captures.get(1) else {
@@ -87,20 +84,11 @@ pub fn linkify_text(text: &str, workspace_root: &Path) -> Vec<LinkSpan> {
             continue;
         }
 
-        let resolved = resolve_path(path_str, workspace_root);
-        if let Some(full_path) = resolved
-            && full_path.exists()
-            && full_path.is_file()
-        {
-            let relative = full_path
-                .strip_prefix(workspace_root)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| full_path.to_string_lossy().to_string());
-
+        if let Some(full_path) = scope.resolve(path_str) {
             spans.push(LinkSpan {
                 start: mat.start(),
                 end,
-                path: relative,
+                path: scope.display_path(&full_path),
                 line,
             });
         }
@@ -144,33 +132,15 @@ fn parse_positive_usize(value: &str) -> Option<usize> {
     }
 }
 
-/// Resolve a candidate path string against the workspace root.
-///
-/// Returns the canonicalized path only if it falls within the workspace root
-/// after symlink resolution. Returns `None` for paths that escape.
-fn resolve_path(candidate: &str, workspace_root: &Path) -> Option<PathBuf> {
-    let path = Path::new(candidate);
-
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        workspace_root.join(path)
-    };
-
-    let canonical = resolved.canonicalize().ok()?;
-    let root_canonical = workspace_root.canonicalize().ok()?;
-
-    if canonical.starts_with(&root_canonical) {
-        Some(canonical)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::Path;
+
+    fn unrestricted(workspace: &Path) -> FileScope {
+        FileScope::new(workspace, vec!["/".into()])
+    }
 
     /// Linkify should find multiple existing files in a single text string.
     #[test]
@@ -182,7 +152,7 @@ mod tests {
         fs::write(root.join("src/lib.rs"), "pub fn lib() {}").unwrap();
 
         let text = "I'll modify src/lib.rs and main.rs";
-        let spans = linkify_text(text, &root);
+        let spans = linkify_text(text, &unrestricted(&root));
         assert_eq!(spans.len(), 2);
         assert!(spans[0].path.contains("lib.rs"));
         assert!(spans[1].path.contains("main.rs"));
@@ -195,21 +165,28 @@ mod tests {
         let root = tmp.path().to_path_buf();
 
         let text = "see nonexistent/file.rs for details";
-        let spans = linkify_text(text, &root);
+        let spans = linkify_text(text, &unrestricted(&root));
         assert!(spans.is_empty());
     }
 
-    /// Paths that escape the workspace root via `..` must not be linkified.
+    /// A path outside the workspace links with its absolute path, unless `browse.roots` leaves it
+    /// out of reach.
     #[test]
-    fn linkify_rejects_escape() {
+    fn linkify_follows_the_scope_outside_the_workspace() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path().to_path_buf();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        fs::create_dir(&root).unwrap();
+        let outside = base.join("outside.rs");
+        fs::write(&outside, "").unwrap();
+        let text = format!("see {}", outside.display());
 
-        let escaped = root.parent().unwrap().join("outside.rs");
-        fs::write(&escaped, "").unwrap();
-        let text = format!("see {}", escaped.display());
-        let spans = linkify_text(&text, &root);
-        assert!(spans.is_empty());
+        let spans = linkify_text(&text, &unrestricted(&root));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].path, outside.to_string_lossy());
+
+        let confined = FileScope::new(&root, Vec::new());
+        assert!(linkify_text(&text, &confined).is_empty());
     }
 
     /// The returned span byte-offsets must bracket exactly the path token (the client slices the
@@ -221,7 +198,7 @@ mod tests {
         fs::write(root.join("main.rs"), "").unwrap();
 
         let text = "edit main.rs now";
-        let spans = linkify_text(text, &root);
+        let spans = linkify_text(text, &unrestricted(&root));
         assert_eq!(spans.len(), 1);
         let s = &spans[0];
         assert_eq!(s.start, 5);
@@ -237,7 +214,7 @@ mod tests {
         fs::write(root.join("config.toml"), "").unwrap();
 
         let text = "update ./config.toml please";
-        let spans = linkify_text(text, &root);
+        let spans = linkify_text(text, &unrestricted(&root));
         assert_eq!(spans.len(), 1);
         assert!(spans[0].path.contains("config.toml"));
     }
@@ -253,7 +230,7 @@ mod tests {
         fs::write(&path, "fn main() {}").unwrap();
 
         let text = format!("Created the file at {}.", path.display());
-        let spans = linkify_text(&text, &root);
+        let spans = linkify_text(&text, &unrestricted(&root));
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, "src/main.rs");
         assert_eq!(&text[spans[0].start..spans[0].end], path.to_str().unwrap());
@@ -267,7 +244,7 @@ mod tests {
         fs::write(root.join("main.rs"), "").unwrap();
 
         let text = "Open main.rs.";
-        let spans = linkify_text(text, &root);
+        let spans = linkify_text(text, &unrestricted(&root));
         assert_eq!(spans.len(), 1);
         assert_eq!(&text[spans[0].start..spans[0].end], "main.rs");
     }
@@ -282,7 +259,7 @@ mod tests {
         fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
 
         let text = "Open src/main.rs#12 now";
-        let spans = linkify_text(text, &root);
+        let spans = linkify_text(text, &unrestricted(&root));
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, "src/main.rs");
         assert_eq!(spans[0].line, Some(12));
@@ -298,7 +275,7 @@ mod tests {
         fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
 
         let text = "Open main.rs:7 now";
-        let spans = linkify_text(text, &root);
+        let spans = linkify_text(text, &unrestricted(&root));
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, "main.rs");
         assert_eq!(spans[0].line, Some(7));
@@ -315,7 +292,7 @@ mod tests {
         fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
 
         let text = "Open src/main.rs:7:13 now";
-        let spans = linkify_text(text, &root);
+        let spans = linkify_text(text, &unrestricted(&root));
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].path, "src/main.rs");
         assert_eq!(spans[0].line, Some(7));
@@ -331,7 +308,7 @@ mod tests {
         fs::write(root.join("main.rs"), "").unwrap();
 
         for text in ["Open main.rs:abc", "Open main.rs:0", "Open main.rs#0"] {
-            let spans = linkify_text(text, &root);
+            let spans = linkify_text(text, &unrestricted(&root));
             assert_eq!(spans.len(), 1, "{text}");
             assert_eq!(spans[0].path, "main.rs", "{text}");
             assert_eq!(spans[0].line, None, "{text}");
@@ -347,7 +324,7 @@ mod tests {
         fs::write(root.join("main.rs"), "").unwrap();
 
         let text = "Open main.rs#3.";
-        let spans = linkify_text(text, &root);
+        let spans = linkify_text(text, &unrestricted(&root));
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].line, Some(3));
         assert_eq!(&text[spans[0].start..spans[0].end], "main.rs#3");

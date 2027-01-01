@@ -506,7 +506,7 @@ Read this section before exposing an instance beyond `localhost`. Full details i
 [§12 of the spec](specs/giskard-specification.md).
 
 **Threat model in one sentence:** an authenticated client can drive a coding agent (i.e. execute
-code) and read/write files inside project workspaces with the server user's privileges — so the
+code) and read files with the server user's privileges — so the
 shared password is guarding host access, not just a dashboard. Prefer keeping Giskard on a
 private network (VPN/WireGuard/Tailscale). If you do expose it publicly, always front it with a
 TLS-terminating reverse proxy, keep `bind` on `127.0.0.1`, set `secure_cookies = true`, and use a
@@ -536,13 +536,14 @@ What the server enforces itself:
   (`script-src 'self'` — the UI has no inline script, so even an HTML-injection bug cannot
   escalate to script execution), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` /
   `frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, and same-origin COOP/CORP.
-- **Workspace confinement.** File reads (`highlight`/`raw`/`image`), plan writes, and the browse picker
-  are confined to each project's workspace root with symlink-resolving canonicalization. File reads
-  also name the thread they are read for, and one that does not resolve within the project is
-  refused rather than answered from elsewhere. When
-  `[browse] roots` is set, it also constrains **project creation** — without it, an
-  authenticated client can create a project rooted anywhere the server user can read. Set
-  `roots` to your development directories on any exposed instance.
+- **Filesystem scope.** `[browse] roots` is the boundary of the HTTP API. File reads
+  (`highlight`/`raw`/`image`) and path links reach the thread's workspace and those roots only, and
+  the browse picker and **project creation** stay inside the roots; paths are canonicalized first, so
+  `..` and symlinks do not escape. Unset, it is `["/"]`: a logged-in client can open any regular file
+  the server user can read, and create a project anywhere. Set it to your development directories on
+  any exposed instance. An empty list allows nothing beyond the workspaces of existing projects. It
+  does not bind the agent, which reads whatever its own sandbox allows. Plan writes always stay
+  inside the thread's workspace.
 - **CSRF.** `SameSite=Strict` cookies plus a same-origin-only API surface (no CORS layer) block
   cross-site request forgery and cross-site WebSocket hijacking in current browsers.
 
@@ -643,6 +644,11 @@ with a message saying what to run, and the server logs how many there are when i
 server, run `giskard-admin migrate-storage`, then start it again. Migration stages the rebuild,
 verifies it before committing, and never deletes: the originals are moved to `legacy/`.
 `giskard-admin prune-legacy` removes the retained originals once you trust the new layout.
+
+`[browse] roots = []`, which earlier versions shipped in `config.example.toml`, used to mean the whole
+filesystem and now means nothing: the folder picker and project creation refuse every directory, and
+only files inside a workspace open. Write `roots = ["/"]`, or remove the key, to keep the old
+behaviour.
 
 ---
 

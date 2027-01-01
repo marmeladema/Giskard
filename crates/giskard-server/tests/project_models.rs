@@ -84,9 +84,7 @@ model_listing = true
         )
         .start()
         .await;
-    let project_id = server
-        .create_project_via_api("proj", "/tmp/giskard-project-models-test")
-        .await;
+    let project_id = server.create_project_via_api("proj", "/tmp").await;
     Fixture { server, project_id }
 }
 

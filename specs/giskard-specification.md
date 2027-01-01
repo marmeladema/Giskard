@@ -9,7 +9,13 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.117
+**Version:** 1.118
+
+> **Amendment — file views follow `browse.roots` (1.118).** A thread's file views (code overlay,
+> downloads, image previews, path links) are no longer confined to its workspace: they open any
+> regular file inside it or inside one of `browse.roots`. Those default to `["/"]` when unset, and an
+> empty list, which used to mean the whole filesystem, now allows nothing. See the
+> changelog (FR1–FR4).
 
 > **Amendment — workspace sizes in the browser (1.117).** The thread list shows each worktree's
 > size on its thread's row, archived rows included, and each project's checkout size on the project
@@ -450,6 +456,27 @@
 > the intended frontend for the foreseeable future; treat every Dioxus/WASM/`giskard-ui` reference
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
+
+**Changelog (1.117 → 1.118), file views follow `browse.roots`:**
+- **FR1:** `highlight`, `raw` and `image` open, and `linkify`, `command-output-links` and `render`
+  link to, any regular file inside the thread's workspace or one of `browse.roots`, which makes the
+  roots the boundary of the whole HTTP API. Confining them to the workspace protected nothing beyond
+  the roots: the same client can create a project anywhere inside them, and can have the agent read
+  the file. What it cost was the files an agent works with outside the workspace, such as its memory.
+  Writes are unchanged: a plan is saved
+  inside the workspace only.
+- **FR2:** A relative path still resolves in the thread's workspace. Links carry a workspace-relative
+  path inside the workspace and an absolute one elsewhere. Paths are canonicalized before the check.
+- **FR3:** Only regular files are opened; opening a FIFO blocks until something writes to it. A
+  missing file, one out of reach and one that is not regular get the same `403`, so the answer does
+  not tell what exists outside the roots. `raw` and `image` stream the file
+  instead of reading it into memory.
+- **FR4:** `browse.roots` means what it lists. Unset is `["/"]`, the whole filesystem; an empty list
+  allows nothing, where it used to be the same as unset, so an emptied list no longer opens
+  everything and a workspace-only configuration exists. This breaks configs carrying the old
+  example's `roots = []`, whose picker and project creation then refuse every directory. An entry
+  that does not resolve allows nothing, and the server logs a warning naming it at startup. A
+  project's directory must now always exist, since it is always checked against the roots.
 
 **Changelog (1.116 → 1.117), workspace sizes in the browser:**
 - **SZ9:** The browser keeps sizes beside the thread projection, never in it: thread id → worktree
@@ -3636,12 +3663,12 @@ project's harness is not running yet, so there is no catalog to choose from (§8
 - Backend-driven: the picker browses **the server machine's filesystem** (not the browser
   host). Endpoint returns directory entries (name, is_dir, size, mtime) for a given path.
 - **Access scope** is governed by config key `browse.roots` (§16.3):
-  - **unset / empty ⇒ full filesystem** is browsable (default).
-  - if set to a list of absolute paths ⇒ navigation is **confined** to those subtrees.
+  - a list of absolute paths; navigation is **confined** to those subtrees.
+  - **unset ⇒ `["/"]`**, the full filesystem. An **empty** list allows nothing (FR4).
+  - The same key bounds project creation (§12.1) and the files a thread's views open (§11.2).
 - **Security hardening (mandatory even though single-user):** the server canonicalizes every
-  requested path (resolve `.`/`..`/symlinks) and, when `browse.roots` is set, rejects any
-  path escaping the allowed roots. Never trust a client-supplied path verbatim. Hidden files
-  are listed but visually de-emphasized; the picker can filter to directories only when
+  requested path (resolve `.`/`..`/symlinks) and rejects any path escaping the allowed roots.
+  Never trust a client-supplied path verbatim. Hidden files are listed but visually de-emphasized; the picker can filter to directories only when
   choosing a project dir.
 
 ### 6.3 Workspace root
@@ -4469,9 +4496,10 @@ alongside raw token counts. Off by default; raw token counts are the primary met
 
 ### 11.2 Code overlay for referenced paths
 
-- When an agent message (or command output) mentions a **filesystem path** within the
-  workspace, Giskard makes it a clickable link. Clicking opens an **overlay/panel** showing
-  that file.
+- When an agent message (or command output) mentions a **filesystem path** in the allowed scope,
+  Giskard makes it a clickable link. Clicking opens an **overlay/panel** showing that file.
+- **Allowed scope (FR1):** the regular files inside the thread's workspace or one of
+  `browse.roots`, which is the whole filesystem by default.
 - **Server-side syntax highlighting** with `syntect`: the backend reads the file from the
   project filesystem, highlights based on extension/first line, and returns highlighted HTML
   (plus raw text for download). The frontend renders the trusted server HTML; no JS
@@ -4499,9 +4527,8 @@ alongside raw token counts. Off by default; raw token counts are the primary met
   virtualized line-range viewer in §11.3 is implemented.
 - **Title path truncation (L8):** the overlay title bar (the diff view and the code overlay) shows the workspace-relative path, stripping the checkout/worktree prefix the same way the transcript diff row does. The raw path is retained for the download/file API (`state.codePath`), so only the displayed title is affected.
 - **Image previews (IV1):** completed Codex `ImageView` activity rows render a thumbnail through
-  `GET /api/projects/{id}/threads/{thread_id}/image?path=…`. The endpoint uses the same workspace
-  confinement as
-  `highlight`/`raw`, serves only common raster image types with image MIME types, and rejects SVG
+  `GET /api/projects/{id}/threads/{thread_id}/image?path=…`. The endpoint uses the same allowed
+  scope as `highlight`/`raw`, serves only common raster image types with image MIME types, and rejects SVG
   for inline preview.
 - **Markdown rendering (M1–M3):** agent/reasoning text is Markdown, so finalized messages are sent
   to `POST /api/projects/{id}/threads/{thread_id}/render` instead of `/linkify`. The server parses
@@ -4573,10 +4600,11 @@ alongside raw token counts. Off by default; raw token counts are the primary met
   `X-Content-Type-Options: nosniff`,
   `X-Frame-Options: DENY` + `frame-ancestors 'none'`, `Referrer-Policy: no-referrer`,
   COOP/CORP `same-origin`, and a minimal `Permissions-Policy`.
-- **Workspace confinement (SEC6):** when `browse.roots` is configured it bounds not only the
+- **Filesystem scope (SEC6, FR1):** `browse.roots` bounds not only the
   filesystem picker but also `POST /api/projects` — the supplied `dir`/`workspace_root` must
-  canonicalize into an allowed root. With no roots configured the whole filesystem remains
-  reachable to an authenticated client (single-user default).
+  canonicalize into an allowed root — and the files a thread's views open outside its workspace
+  (§11.2). Unset, it is `["/"]`: the whole filesystem is reachable to an authenticated client
+  (single-user default).
 - TLS is terminated upstream (Nginx). Giskard assumes HTTPS in production; the `Secure`
   cookie flag is on by default and can be disabled via config for local HTTP dev.
 
@@ -5378,9 +5406,9 @@ password_hash = "$argon2id$v=19$m=…"    # or via env GISKARD_PASSWORD_HASH
 session_days = 30
 
 [browse]
-# empty/unset ⇒ entire filesystem browsable.
-# set to confine the file picker to these subtrees:
-roots = []                     # e.g. ["/home/user/dev"]
+# confines the picker, project creation and file views to these subtrees.
+# unset ⇒ ["/"], the entire filesystem; empty ⇒ nothing.
+roots = ["/"]                  # e.g. ["/home/user/dev"]
 
 [plan]
 default_dir = "docs"           # where "Save plan to project" writes
