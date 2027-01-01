@@ -9,7 +9,12 @@
 
 **Document status:** Implementation-ready specification.
 **Audience:** An AI coding agent (and its human reviewer) implementing the system.
-**Version:** 1.118
+**Version:** 1.119
+
+> **Amendment — Git status follows the workspace (1.119).** The Git status line refreshes when any
+> thread working in the workspace on screen may have changed it, not only the thread on screen, so a
+> sub-agent's edits show on its parent's line while it works. Finished shell commands now count. The
+> server announces the workspace to every browser; it keeps no status. See the changelog (GW1–GW3).
 
 > **Amendment — file views follow `browse.roots` (1.118).** A thread's file views (code overlay,
 > downloads, image previews, path links) are no longer confined to its workspace: they open any
@@ -457,6 +462,26 @@
 > the intended frontend for the foreseeable future; treat every Dioxus/WASM/`giskard-ui` reference
 > below as historical design context, not a current requirement. The wire contract (`giskard-proto`)
 > and all backend design remain authoritative.
+
+**Changelog (1.118 → 1.119), Git status follows the workspace:**
+- **GW1:** The server sends `GitWorkspaceChanged { project_id, worktree_thread_id? }` to every
+  connected client when a thread may have changed the files or commits of the workspace it works in:
+  a file change or a shell command finished, whatever the command was and however it ended, or a turn
+  ended, which covers what the agent did by other means. An item that arrives after its turn was
+  saved counts too, even when the transcript ignores it. The workspace is named by the thread that
+  owns the worktree, as resolved for the thread's cwd (§7.1), so a sub-agent names its parent's; no
+  thread means the project's checkout. The browser cannot learn this from events: it is subscribed
+  to the thread on screen only, and threads without a worktree all share the checkout. Messages take
+  the replacement lane, and one waiting for a slow socket absorbs later ones for its workspace.
+- **GW2:** The message carries no status and the server caches none. Changes made outside Giskard
+  are never announced, so a cached status could not be trusted when a thread opens or the user
+  refreshes. `GET .../git/status` reads the tree each time, and names the workspace it read with the
+  same `worktree_thread_id`.
+- **GW3:** A browser refetches when the message names the workspace on screen, once per window of
+  1.2 s that starts at the first message and is not extended by later ones, so an agent working
+  without a pause cannot postpone it. Reads do not overlap: a change announced during one causes
+  another after it. The line also refreshes once each time a socket opens, the first included, since
+  messages sent before that are not repeated. A browser showing another workspace, or none, asks for nothing.
 
 **Changelog (1.117 → 1.118), file views follow `browse.roots`:**
 - **FR1:** `highlight`, `raw` and `image` open, and `linkify`, `command-output-links` and `render`
@@ -4495,8 +4520,10 @@ alongside raw token counts. Off by default; raw token counts are the primary met
 - The base the commits are counted against is detected per read, as a ref, and named in the
   expanded list so a wrong detection is visible rather than silent. A branch is never its own base,
   and a branch that holds nothing above its base has no commit count and no commits section at all.
-- The line refreshes as the working tree changes — when a turn completes, and as file changes
-  stream during one — so it describes the tree now rather than when the thread was opened. Reading
+- The line refreshes as the working tree changes — when a file change, a shell command or a turn
+  finishes in any thread working in the same workspace, sub-agents included (GW1–GW3) — so it
+  describes the tree now rather than when the thread was opened. Changes made outside Giskard show
+  at the next refresh. Reading
   history does not make this a history editor: staging, committing, branch creation/switching, and
   hunk mutation stay out of scope.
 
@@ -4778,6 +4805,7 @@ than claiming that the current transitional stores already provide those clocks.
 | Requests | thread-owned runtime component | request state transition | ordered + runtime replacement |
 | Cross-thread runtime overview | root runtime overview projection | process-local overview revision | revisioned replacement |
 | Direct action result | action handler | domain identity | direct control response |
+| Workspace Git status | the workspace's files and repository | none: read anew each time | invalidation (GW1) + HTTP replacement |
 | Background notice | notice authority | notice identity/revision | revisioned replacement |
 
 The turn items route (LP3) is the first HTTP read of the Active transcript authority. It needs no
@@ -4939,6 +4967,8 @@ different authority and clock),
 `ThreadMetadataResult { request_id, ...ThreadMetadata }` (direct correlated result for a metadata
 action, including a no-op),
 `ThreadCatalogChanged` (coalescible invalidation for authoritative HTTP thread-list refetches),
+`GitWorkspaceChanged { project_id, worktree_thread_id? }` (coalescible notice, broadcast globally,
+that a workspace's Git status may have changed, GW1),
 `LiveTurnSnapshot { thread_id, turn_id, user_input?, accumulated,
 answered_approvals, answered_server_requests, omitted? }` (in-flight turn reconstruction on
 reconnect, carrying the turn input when the server synthesized the turn context, the

@@ -42,7 +42,8 @@ use crate::log_fields::{display_opt, rfc3339, rfc3339_opt};
 use crate::services::Services;
 use crate::thread_graph::{
     ExistingLinkDisposition, classify_existing_link, effective_thread_workspace_root,
-    load_thread_graph, parent_chain_is_valid, should_refresh_subagent_title,
+    inherited_git_workspace_owner, load_thread_graph, parent_chain_is_valid,
+    should_refresh_subagent_title,
 };
 use crate::thread_metadata::ThreadMetadataService;
 use crate::thread_runtime::{

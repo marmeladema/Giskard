@@ -155,6 +155,8 @@ pub fn parse_git_status(output: &[u8]) -> GitStatusResponse {
         .count();
     let untracked_count = files.iter().filter(|file| file.kind == "untracked").count();
     GitStatusResponse {
+        // Which workspace was read is the caller's knowledge, not Git's output.
+        worktree_thread_id: None,
         is_repository: true,
         branch,
         head,

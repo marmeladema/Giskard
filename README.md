@@ -168,7 +168,9 @@ Then open **http://127.0.0.1:8787**, log in, and:
    and copying always yields the whole note. When the project's workspace is a
    Git repository, a one-line **Git status** sits just above the composer — branch, ahead/behind,
    changed-file count and total diffstat — and expands in place into the changed files, each
-   opening its diff. It refreshes as the agent changes the tree, so it stays current during a turn.
+   opening its diff. It refreshes as the agent changes the tree, and as its sub-agents or any
+   other thread working in the same tree do, so it stays current during a turn. Changes made outside
+   Giskard show after its refresh button is pressed.
    For a thread isolated in a worktree, the row reports that worktree rather than the project's
    checkout.
 4. Linked child threads appear in the **Sub-agents** monitor and can be opened from their activity
