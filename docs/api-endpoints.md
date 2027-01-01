@@ -117,6 +117,10 @@ background walk. Neither takes a body; both answer `202` with no body.
 
 `GET /api/ws-ticket` returns only the short-lived `ticket`.
 
+`GET /api/ws` takes that ticket as `?ticket=`. A request with an `Origin` header, which every browser
+sends on an upgrade, is a `401` without a valid one even when it carries the session cookie; a client
+that sends no `Origin` may use the cookie alone.
+
 `GET /api/ws` sends a WebSocket protocol ping every `[websocket] keepalive_seconds` (25 by default;
 `0` sends none), which browsers answer with a pong on their own. An idle thread otherwise leaves the socket silent, and the proxies, tunnels and NATs
 on the way (Cloudflare after about 100 seconds) drop silent connections, which the browser reports
